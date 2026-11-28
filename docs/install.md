@@ -6,9 +6,8 @@ Windows ZIP.
 
 This repository is a fork of [gufo-org/gufo](https://github.com/gufo-org/gufo);
 see [FORK.md](../FORK.md). The container image, the Debian package and the
-prebuilt Nix package are upstream's, and they do not contain the models this
-fork adds. To run those, build from a checkout of this repository, either with
-Nix or from source as described below.
+prebuilt Nix package are upstream's and hold no fork models: build from a
+checkout of this repository, with Nix or from source, to run them.
 
 ## Prepare the host
 
@@ -117,16 +116,11 @@ gufo diagnose
 
 ## Nix
 
-Upstream's flake installs upstream's build:
+Upstream's flake installs upstream's build; a checkout of this repository
+builds the fork:
 
 ```sh
-nix profile install github:gufo-org/gufo#release
-gufo diagnose
-```
-
-From a checkout of this repository, `nix build` builds the fork:
-
-```sh
+nix profile install github:gufo-org/gufo#release   # upstream
 nix build .#release
 ./result/bin/gufo diagnose
 ```
@@ -176,13 +170,11 @@ cmake --install build/release
 - Add `-DGUFO_EXTENSIONS_FROM_LOCK=ON` to build only the official extensions,
   as releases do, or `-DGUFO_EXTENSIONS=<list>` to choose; each extension
   needs only its own libraries.
-- XRT has no distribution package. Build it with its plugin from
+- XRT has no distribution package and is optional: without it the build omits
+  the NPU module, and `gufo` runs on the GPU. Build XRT with its plugin from
   [xdna-driver](https://github.com/amd/xdna-driver), which installs to
-  `/opt/xilinx/xrt`; for another prefix, set `XILINX_XRT` to it. The Nix
-  build pins the pair in [`.devops/nix/xrt`](../.devops/nix/xrt/default.nix).
-  Only `lib/gufo/libgufo_npu_xrt.so`, which Gufo loads on first NPU use,
-  links XRT: `gufo` starts without XRT and runs on the GPU, and libraries
-  bundled in XRT's `lib` directory never replace the ones `gufo` links.
+  `/opt/xilinx/xrt`; for another prefix, set `XILINX_XRT` to it. The Nix build
+  pins the pair in [`.devops/nix/xrt`](../.devops/nix/xrt/default.nix).
 - If CMake can't find ROCm, pass `-DCMAKE_PREFIX_PATH=/opt/rocm`, and
   `-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++` if it picks a system Clang.
 - The Nix build applies a [ROCm runtime patch](../.devops/nix/patches/rocr-fixed-cwsr-rocm10.patch)
@@ -235,33 +227,5 @@ to the download servers it redirects to. `HF_ENDPOINT` selects a mirror.
 
 ## Scheduled models on NixOS
 
-Import `gufo.nixosModules.model-sync` from your Gufo flake input:
-
-```nix
-{
-  imports = [ gufo.nixosModules.model-sync ];
-  services.gufo-model-sync = {
-    enable = true;
-    models = [ "qwen27-q4" "qwen3-asr" ];
-    onCalendar = "daily";
-    randomizedDelaySec = "30m";
-  };
-}
-```
-
-Only the calendar timer starts sync; activation and boot do not start it or
-catch up missed runs. It installs missing models and calls `gufo model update`
-for installed ones, following the files pinned by their local extensions.
-It never installs extensions, deletes undeclared models or starts Gufo.
-llama-swap can launch Gufo independently using `--model <ID>`.
-
-The default account is `gufo` and the model directory is `/var/lib/gufo/models`.
-Set `user`, `group` and `directory` to share readable files with your inference
-process; give that process the same `GUFO_MODELS_DIR`.
-
-Evaluation rejects IDs that no extension built into `package` offers. To sync
-an external extension's model, [compile it in](extensions.md#compiling-an-extension-in)
-and pass that package as `package`. Each run still checks `gufo model list --json`
-before downloading. For custom deployment hooks, `gufo.lib.mkModelSync {
-inherit pkgs; models = [ "qwen27-q4" ]; }` returns the same executable without
-configuring a service or timer.
+Import `gufo.nixosModules.model-sync` to install and update models on a timer;
+see [scheduled model downloads](model-sync.md).

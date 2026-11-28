@@ -11,9 +11,12 @@
 
 namespace gufo::hip::detail {
 
-// Split-K attention partials for verification rows > 1, packaged as
-// three wave64 per pair of KV heads. Requires num_heads == 6 * num_kv_heads,
-// an even num_kv_heads and head_dim 256. Writes the scratch layout of
+// Split-K fp16/q8_0 attention partials for verification rows > 1 in wave64.
+// Two to eight FP16 rows share one block per KV head and split, so each KV
+// tile is read once for all rows; more rows, and every q8_0 row, use three
+// wave64 per pair of KV heads.
+// Requires num_heads == 6 * num_kv_heads, an even num_kv_heads and head_dim
+// 256. Writes the scratch layout of
 // QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16> with the same
 // per-head arithmetic, so QwenDecodeSplitKAttentionReduceKernel follows.
 //

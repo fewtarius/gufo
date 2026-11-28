@@ -65,6 +65,12 @@ Stage only task-owned paths before Nix builds; flakes include tracked files.
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 
+For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+`range` expands the IR and can make verification and generated C++ compilation
+expensive. Time a cold affected-design build as well as cache reuse. Preserve
+verification and compiler optimization; check phase layouts and emitted
+instructions against the original. See [docs/internal/npu.md](docs/internal/npu.md).
+
 ## Focused tests
 
 Formatting and Python repository checks may run on the editing host; they do
@@ -102,18 +108,18 @@ sweeps, video generation or duplicate suites for routine edits. A missing-model
 skip is not a quality pass. Broaden checks when shared behavior changes or
 failures expose risk.
 
-Text API functional/regression tests live in
-[tests/functional/](tests/functional/README.md). Select suites explicitly.
-Model-specific changes need the affected model/modes; use all four profiles
-only for shared behavior changes. Run correctness on the candidate; use main
-for matched affected timing controls and suspected regressions, not a duplicate
-full correctness run. Reuse baseline evidence only when revision, toolchain,
-harness, model, settings and cache history match. Include `long-context` and
-`cache` for continuation changes; verify loaded mode and actual drafts.
-Correctness and expected prefill/cache work are strict; timings are mandatory
-per request/phase at 5% and 10 ms, never averaged across requests. Run once,
-investigate flags, then alternate main/PR only for affected histories; use
-unchanged-main controls when needed and retain every result. Fix confirmed
+Text API functional/regression tests live in [tests/functional/](tests/functional/README.md);
+follow [tests/functional/AGENTS.md](tests/functional/AGENTS.md) when adding or changing them.
+Select suites explicitly. Model-specific changes need the affected model/modes;
+use all four profiles only for shared behavior changes. Run correctness on the
+candidate; use main for matched affected timing controls and suspected regressions,
+not a duplicate full correctness run. Reuse baseline evidence only when revision,
+toolchain, harness, model, settings and cache history match. Include `long-context`
+and `cache` for continuation changes; verify loaded mode and actual drafts.
+Correctness and expected prefill/cache work are strict; timings are
+mandatory per request/phase at 5% and 10 ms, never averaged across requests.
+Run once, investigate flags, then alternate main/PR only for affected histories;
+use unchanged-main controls when needed and retain every result. Fix confirmed
 regressions before publishing. Noisy evidence stays visibly inconclusive and
 unqualified; do not widen margins or stop at reporting failures. Devlab keeps
 inconclusive timing advisory on both ordinary and release PRs. Use the code
@@ -145,6 +151,8 @@ quality; successful optimizations become the default, without extra switches.
 - Fork-only models live entirely under their own `src/models/<model>/`
   directory. When a fork model needs a change in an upstream file, keep the
   change minimal and record it in [FORK.md](FORK.md).
+- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
+- Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
   [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their
   definitions when reviewing or changing behavior, and keep reference fixtures
@@ -177,20 +185,22 @@ quality; successful optimizations become the default, without extra switches.
 - The source extension API is versioned independently from Gufo. Public headers
   under `include/gufo/ext/`, their transitive `SURFACE` closure (including
   forwarded core/cache headers), the metadata schema and public CMake contracts
-  require an `ext-api` PR label and one new, uniquely named Markdown record
-  under `include/gufo/ext/changes/<major>.<minor>/` when declarations/contracts
-  change. Records are permanent and immutable. CMake derives the API revision
-  from the active series in `include/gufo/ext/api-series.json` plus its
-  revision-record count. The `baseline.md` record documents the initial
-  contracts without advancing it. Do not manually bump versions for additive
-  changes. Run `python3 tools/ci/check-extension-api.py --write` after
-  header/include changes; the PR diff gate also checks forwarded declarations.
-  Before 1.0, a minor bump may break extensions; revision bumps are additive.
-  Fix in-tree users together. The guarantee is source compatibility after
-  rebuilding, never binary ABI. Breaking changes explicitly advance the
-  compatibility series in api-series.json and add a record in the new series,
-  retaining all historical records. Extension API and the future experimental
-  flake `extensions` argument are excluded from Gufo's release compatibility
-  surface; CLI/HTTP/public existing flake breaks still require `!`. See
-  [the release policy](docs/internal/releasing.md).
+  require an `ext-api` PR label and one new, uniquely named Markdown record under
+  `include/gufo/ext/changes/<major>.<minor>/` when declarations/contracts change.
+  Paths reachable only through the no-promise `experimental/` and `families/`
+  headers (generated `include/gufo/ext/NO_PROMISE`) stay in `SURFACE` and the
+  build ID but need no label or record; shared paths keep the rule.
+  Records are permanent and immutable. CMake derives the API revision from the
+  active series in `include/gufo/ext/api-series.json` plus its revision-record
+  count. The `baseline.md` record documents the initial contracts without advancing
+  it. Do not manually bump versions for additive changes.
+  Run `python3 tools/ci/check-extension-api.py --write` after header/include
+  changes; the PR diff gate also checks forwarded declarations. Before 1.0, a minor bump
+  may break extensions; revision bumps are additive. Fix in-tree users together.
+  The guarantee is source compatibility after rebuilding, never binary ABI.
+  Breaking changes explicitly advance the compatibility series in api-series.json
+  and add a record in the new series, retaining all historical records. Extension
+  API and the future experimental flake `extensions` argument are excluded from Gufo's
+  release compatibility surface; CLI/HTTP/public existing flake breaks still
+  require `!`. See [the release policy](docs/internal/releasing.md).
 - Follow the user's remote workflow and preserve unrelated work.

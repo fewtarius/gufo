@@ -109,7 +109,10 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
     inv.gpu.pci_id = primary_gpu.pci_id;
     inv.gpu.pci_slot = primary_gpu.pci_slot;
     inv.gpu.power_mode = primary_gpu.power_mode;
+    inv.gpu.gtt = primary_gpu.gtt;
     inv.gpu.temperatures = primary_gpu.hwmon_sensors;
+    if (primary_gpu.compute_units != 0)
+      inv.gpu.compute_units = primary_gpu.compute_units;
 
     // The HIP query below reports the authoritative architecture: a PCI id
     // alone cannot separate architectures that share silicon. The table is
@@ -134,8 +137,12 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
       inv.gpu.name = prop.name;
       inv.gpu.raw_arch_name = prop.gcnArchName;
       inv.gpu.total_memory_bytes = prop.totalGlobalMem;
-      inv.gpu.compute_units =
-          static_cast<std::uint32_t>(prop.multiProcessorCount);
+      // multiProcessorCount counts WGPs (two CUs each) when HIP runs in WGP
+      // mode, the RDNA default; prefer the KFD CU count rocminfo reports.
+      if (gpus.empty() || gpus[0].compute_units == 0) {
+        inv.gpu.compute_units =
+            static_cast<std::uint32_t>(prop.multiProcessorCount);
+      }
 
       // The architecture the HIP runtime reports is authoritative.
       const std::string_view raw_view(prop.gcnArchName);

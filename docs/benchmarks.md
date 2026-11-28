@@ -17,10 +17,14 @@ of memory, and each one carries the date it was measured.
 - **Depth** rows start from a long conversation already in the context, because
   decoding slows as the context grows.
 
-Measurements go through the HTTP server, as a client would see them. The tables
-report Gufo's own throughput, not a comparison against another engine: a
-comparison has to be re-measured whenever either engine changes, so each table
-carries Gufo's results and the revision that produced them.
+Measurements go through the HTTP server, as a client would see them. Upstream's
+published tables repeat each workload on the reference project of each model -
+llama.cpp for the Qwen models and Inkling 2 Mini, and antirez/ds4 for DeepSeek -
+and mark a comparison the reference cannot run N/A and a cell still being
+measured TODO. This fork's tables report Gufo's own throughput instead, which
+this tree's harness writes: a comparison has to be re-measured whenever either
+engine changes, so each of these tables carries Gufo's results and the revision
+that produced them.
 
 Each table names the device and the revision it was measured on, and the
 artifact beside it under `docs/internal/models/<model>/artifacts/` records the

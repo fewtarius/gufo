@@ -9,15 +9,17 @@ names start with a verb; a reusable workflow's jobs appear as
 | --- | --- | --- | --- | --- |
 | `checks.yml` | Repository checks | Run CPU and repository checks | GitHub Ubuntu | PRs to `unstable`, pushes to `unstable`, manual. Bounded CPU, repository and functional-harness tests. |
 | `checks.yml` | Repository checks | Warm Linux package cache | GitHub Ubuntu, via `linux-build.yml` | Not on a pull request. Builds the production package to fill the shared cache. |
-| `linux-build.yml` | Linux build | Linux package | GitHub Ubuntu | Reusable. Cache warming from `checks.yml`, and candidate and baseline packages for comparisons. |
+| `warm-caches.yml` | Compiler cache warming | Warm check compiler caches | GitHub Ubuntu | Pushes to `unstable`, nightly, manual. Compiles the CPU and Rust checks without running them to fill `unstable`'s compiler caches. Blocks nothing. |
+| `linux-build.yml` | Linux build | Linux package, Linux checked package | GitHub Ubuntu | Reusable. Cache warming from `checks.yml`, candidate and baseline packages for comparisons, and on request the candidate's assertion-enabled `.#checked` package. |
 | `windows-build.yml` | Windows build | Windows package | GitHub Windows | Reusable. Builds the native application, runs CPU contracts and verifies the bundle. Called by Windows validation. |
 | `devlab-windows.yml` | Windows validation | Build, then Run Windows model checks | GitHub Windows, then Devlab Windows Strix Halo | PRs to `unstable`, pushes to `unstable`, manual. GPU diagnostics and model smoke checks on the same run's bundle. |
 | `devlab-linux.yml` | Linux validation | Authorize and select checks | GitHub Ubuntu | Any non-draft PR update and manual runs, on upstream's repository only. Pins revisions and plans the affected checks. |
-| `devlab-linux.yml` | Linux validation | Build | GitHub Ubuntu, via `linux-build.yml` | When the plan selects work. Builds the candidate and baseline packages. |
+| `devlab-linux.yml` | Linux validation | Build | GitHub Ubuntu, via `linux-build.yml` | When the plan selects work. Builds the candidate and `unstable` packages, and the checked candidate that correctness runs on. |
 | `devlab-linux.yml` | Linux validation | Run Linux model checks | Devlab Linux Strix Halo | Prepares while the hosted build runs, then tests once the packages arrive. |
 | `devlab-linux.yml` | Linux validation | Publish results | GitHub Ubuntu | After testing, failures included. Publishes the report and the `devlab/functional` status. |
 | `devlab-comment.yml` | Functional reporting | Update PR comment | GitHub Ubuntu | When Linux validation starts or ends. Keeps the PR comment current, also for forks, without running PR code. |
-| `pr-title.yml` | PR title | Validate PR title | GitHub Ubuntu | PR opened, edited, reopened, relabeled or updated against `unstable`. |
+| `caches.yml` | Actions caches | Prune caches | GitHub Ubuntu | Reusable after each cache-saving workflow, on PR close, nightly and manual. Deletes closed PRs' caches, superseded per-run entries and, over budget, other refs' large idle entries. |
+| `pr-title.yml` | PR title | Validate PR title | GitHub Ubuntu | PR opened, edited, reopened or updated against `unstable`. |
 
 This fork does not run upstream's `release-please.yml` or `docs-website.yml`.
 Both drove upstream's release pull requests and its website, and the fork has
@@ -55,12 +57,69 @@ the same change.
 
 ## Caches
 
+Compiler and dependency caches restore and save in separate steps. Saves run
+even when the build fails, is cancelled or times out, so a cold run seeds the
+cache for its rerun. Long steps have their own time limits below the job's,
+which leaves time for the saves.
+
+The Actions cache holds 10 GB per repository and evicts the least recently used
+entries. A pull request restores only its own entries and `unstable`'s, so PRs
+avoid saving copies of `unstable`'s caches, and `caches.yml` keeps the total
+below `unstable`'s eviction point:
+
+- After each run, only the newest per-run entry (keys ending in
+  `-<run id>-<attempt>`) of each key per branch or PR remains.
+- Then entries of refs other than `unstable` are deleted, largest and longest
+  idle first (size times idle time), until the cache is below 7 GiB. Thousands
+  of tiny Magic Nix Cache entries go last. `unstable`'s entries are never deleted
+  this way.
+- A closed PR's entries are deleted. Nightly, every ref is swept again, and
+  entries of other refs that no run has used for 2 days are deleted.
+- An entry created or restored in the last 15 minutes is never pruned, since a
+  concurrent run may be downloading it.
+- One run deletes at most 100 entries, one per second; the next run or the
+  nightly sweep continues. A rate limit (HTTP 429, or a 403 reporting one) is
+  retried after `Retry-After`, or `X-RateLimit-Reset` once the hourly quota is
+  spent, else after 60 s, doubling. Retries take up to 4 minutes in total, then
+  the prune stops with a warning. Any other failed delete, such as
+  a missing permission, fails the job; an entry already gone does not.
+
+`tools/ci/prune_caches.py` implements this; its tests stub `gh`.
+
+Which runs save each cache:
+
+| Cache | Key | Pushes to `unstable`, schedule, dispatch | Pull requests |
+| --- | --- | --- | --- |
+| TheRock SDK, IRON, compiled NPU designs, Loom runtime, Linux NPU designs | Exact content | On a miss | On a miss, which means the PR changed the inputs |
+| `gufo-vcpkg` | Manifest, TheRock SDK and toolchain file, per run | Always | When the run built a new archive, or without a measurement, when nothing for these inputs was restored |
+| `gufo-windows-extension-vcpkg` | Manifest, per run | Always | Only when nothing for this `vcpkg.json` was restored |
+| Windows NPU design cache (`gufo-npu-windows`) | IRON pins, per run | Always | Never; the compiled designs above cover the rerun |
+| Check compiler caches (`gufo-ccache`, `gufo-rust`) | Toolchain, per run | `warm-caches.yml`, when the run added at least 32 MiB or nothing was restored | `checks.yml`, when the run added at least 32 MiB |
+| Other compiler caches (`gufo-package-ccache`, `gufo-checked-ccache`, `gufo-windows-ccache`) | Toolchain, per run | Always | When the run added at least 32 MiB |
+
+`tools/ci/cache_growth.py` measures what a run added: new files, or files whose
+size changed, since the restore. A failed measurement saves. Outside a pull
+request, a Linux build saves only when it built the calling ref's own revision:
+a dispatched Devlab run builds a PR from `unstable`'s ref and must not fill
+`unstable`'s cache. Toolboxes calls `windows-build.yml` from `repository_dispatch`,
+`schedule` and `workflow_dispatch`, so its runs save as `unstable` does, in the
+Toolboxes cache.
+
 - **Repository checks** use the compiler cache, Cachix and the Magic Nix Cache.
-  Each run saves under a fresh key, so the Actions cache stays current.
+  On `unstable` every check comes from Cachix and compiles nothing, so
+  `warm-caches.yml` fills `unstable`'s check compiler caches instead. It builds
+  `.#check-tests-compile` and `.#check-rust-compile`, which compile what
+  `check-tests` and `check-rust` compile, with the same compilers, flags, cache
+  settings and sandbox paths, and run no tests. Their objects are therefore the
+  cache entries a PR's checks look up. The workflow pulls from Cachix and never
+  pushes, and a newer push to `unstable` cancels its run after saving what it
+  compiled. The Rust cache only ever gains objects, so past 1 GiB the workflow
+  clears it before building, and a PR keeps its restored Rust cache instead of
+  saving.
 - **Linux package builds** use the package compiler cache and Cachix. The
   warming job exists because pull request builds don't push to Cachix.
-- **Windows builds** cache the SDK archive, the compiler cache and the vcpkg
-  binary cache.
+- **Windows builds** cache the SDK archive, IRON, NPU designs, the Loom runtime,
+  the compiler cache and the vcpkg binary cache.
 - **Devlab runners** download the verified bundles that the hosted builds
   produce; Windows uses the bundle from the same workflow run.
 

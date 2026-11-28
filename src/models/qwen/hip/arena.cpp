@@ -3,10 +3,13 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <exception>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/snapshot_transfer.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -146,6 +149,16 @@ void ThrowOnHipError(hipError_t error, std::string_view operation) {
                              hipGetErrorString(error));
   }
 }
+
+// Keep borrowed snapshot storage alive until any submitted pieces finish.
+struct DrainOnRestoreError {
+  hipStream_t stream;
+  int exceptions{std::uncaught_exceptions()};
+  ~DrainOnRestoreError() {
+    if (std::uncaught_exceptions() > exceptions)
+      (void)hipStreamSynchronize(stream);
+  }
+};
 
 template<typename T>
   requires(std::is_unsigned_v<T>)
@@ -463,7 +476,6 @@ std::uint32_t QwenGpuArena::ResolveMoeScratchRows(
 QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
-  const std::size_t context = std::max(max_context, 1U);
   const std::uint32_t moe_rows = ScratchRows(config, policy);
   const std::size_t batch = PromptBatchRows(config, max_context, moe_rows);
   const std::size_t hidden = config.hidden_size;
@@ -543,17 +555,48 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   }
 
   auto& state = usage.request_state_bytes;
-  // One row per (layer, position) in each of the K and V planes.
-  const std::size_t kv_row_bytes = QwenKvRowBytes(policy.kv_cache_storage, kv);
-  CheckedAdd(CheckedMultiply(
-                 CheckedMultiply(
-                     CheckedMultiply(config.FullAttentionLayerCount(), context),
-                     kv_row_bytes),
-                 2),
-             &state);
+  CheckedAdd(KvBytes(config, max_context, policy), &state);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;
+}
+
+gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
+    const core::ModelConfig& config, std::uint32_t max_context,
+    QwenExecutionPolicy policy) {
+  // Charges the region's pages to the shared state budget (#715);
+  // EnsureKvRows backs a tile past the frontier, which its margin covers.
+  gufo::mem::StateDeclaration state(kKvTileRows);
+  const std::size_t planes =
+      CheckedMultiply(2, config.FullAttentionLayerCount());
+  // The canonical FP16 and q8_0 planes are token-major: one segment per
+  // plane, and a row holds the whole K/V width in its storage format. The
+  // FP32 reference plane is head-major.
+  if (QwenKvCacheIsTokenMajor(policy.kv_cache_storage)) {
+    (void)state.Context(
+        {.row_bytes = QwenKvRowBytes(
+             policy.kv_cache_storage,
+             CheckedMultiply(config.num_key_value_heads, config.head_dim)),
+         .rows = std::max(max_context, 1U),
+         .segments = planes});
+  } else {
+    (void)state.Context(
+        {.row_bytes = CheckedMultiply(config.head_dim, sizeof(float)),
+         .rows = std::max(max_context, 1U),
+         .segments = CheckedMultiply(planes, config.num_key_value_heads)});
+  }
+  // The whole span must be addressable: overflow throws here, not later.
+  const auto& shape = state.buffer(0).shape;
+  (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
+                        shape.row_bytes);
+  return state;
+}
+
+std::size_t QwenGpuArena::KvBytes(const core::ModelConfig& config,
+                                  std::uint32_t max_context,
+                                  QwenExecutionPolicy policy) {
+  return DeclareState(config, max_context, policy)
+      .ContextBytes(gufo::mem::StateBytes::kSize);
 }
 
 std::size_t QwenGpuArena::RecurrentStateBytes(const core::ModelConfig& config,
@@ -601,6 +644,41 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
                       kv_row_bytes),
       2);
   return GetMemoryUsage().request_state_bytes - unused;
+}
+
+void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
+                std::size_t src_pitch, std::size_t width, std::size_t rows,
+                hipMemcpyKind kind, hipStream_t stream) {
+  auto* dst = static_cast<std::byte*>(destination);
+  auto* src = static_cast<const std::byte*>(source);
+  auto page_left = [](const void* p) {
+    return mem::kPageBytes -
+           reinterpret_cast<std::uintptr_t>(p) % mem::kPageBytes;
+  };
+  for (std::size_t row = 0; row < rows;) {
+    auto* out = dst + row * dst_pitch;
+    auto* in = src + row * src_pitch;
+    const auto src_left = page_left(in);
+    const auto dst_left = page_left(out);
+    if (width > std::min(src_left, dst_left)) {
+      for (std::size_t offset = 0; offset < width;) {
+        const auto part = std::min(
+            {width - offset, page_left(in + offset), page_left(out + offset)});
+        HIP_CHECK(
+            hipMemcpyAsync(out + offset, in + offset, part, kind, stream));
+        offset += part;
+      }
+      ++row;
+    } else {
+      // The last row must fit at its pitched offset on both sides.
+      const auto count =
+          std::min({rows - row, 1 + (src_left - width) / src_pitch,
+                    1 + (dst_left - width) / dst_pitch});
+      HIP_CHECK(hipMemcpy2DAsync(out, dst_pitch, in, src_pitch, width, count,
+                                 kind, stream));
+      row += count;
+    }
+  }
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
@@ -669,7 +747,14 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
          d_ssm_deltanet_state == d_ssm_deltanet_buffers_[live_recurrent_]);
   ThrowOnHipError(hipStreamSynchronize(stream),
                   "failed to synchronize Qwen snapshot capture");
-  SnapshotTransfer transfer;
+  // CopyKvRows needs the stream. Create it here because exposing
+  // SnapshotTransfer's internal stream would change the extension API.
+  hipStream_t capture_stream;
+  HIP_CHECK(hipStreamCreateWithFlags(&capture_stream, hipStreamNonBlocking));
+  SnapshotTransfer transfer(
+      capture_stream, +[](hipStream_t finished) {
+        LogCleanupError(hipStreamDestroy(finished));
+      });
   if (kv_bytes != 0) {
     const auto geometry = KvPlaneCopyGeometry(
         policy_.kv_cache_storage, snapshot->attention_layers_,
@@ -688,10 +773,12 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
         policy_.UsesFp16AttentionKv() ? snapshot->d_kv_f16_
         : policy_.UsesQ8AttentionKv() ? snapshot->d_kv_q8_
                                       : snapshot->d_kv_f32_);
-    for (std::size_t plane = 0; plane < 2; ++plane)
-      transfer.Copy2D(destination + plane * target_plane, target_pitch,
-                      source + plane * source_plane, source_pitch, target_pitch,
-                      rows, hipMemcpyDeviceToDevice);
+    for (std::size_t plane = 0; plane < 2; ++plane) {
+      CopyKvRows(destination + plane * target_plane, target_pitch,
+                 source + plane * source_plane, source_pitch, target_pitch,
+                 rows, hipMemcpyDeviceToDevice, capture_stream);
+      transfer.Finish();
+    }
   }
   transfer.Copy(snapshot->d_ssm_conv_, d_ssm_conv_state, conv_bytes,
                 hipMemcpyDeviceToDevice);
@@ -722,7 +809,9 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
     throw std::invalid_argument("Qwen snapshot is incompatible with the arena");
   }
 
+  const DrainOnRestoreError drain{stream};
   Reset();
+  EnsureKvRows(snapshot.valid_context_);
   const std::size_t kv_row_bytes =
       QwenKvRowBytes(policy_.kv_cache_storage, kv_width);
   const std::size_t kv_bytes = CheckedMultiply(
@@ -746,11 +835,9 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
         : policy_.UsesQ8AttentionKv() ? d_attention_kv_q8
                                       : static_cast<void*>(d_kv_cache));
     for (std::size_t plane = 0; plane < 2; ++plane)
-      ThrowOnHipError(
-          hipMemcpy2DAsync(destination + plane * target_plane, target_pitch,
-                           source + plane * source_plane, source_pitch,
-                           source_pitch, rows, hipMemcpyDeviceToDevice, stream),
-          "failed to restore Qwen KV snapshot");
+      CopyKvRows(destination + plane * target_plane, target_pitch,
+                 source + plane * source_plane, source_pitch, source_pitch,
+                 rows, hipMemcpyDeviceToDevice, stream);
   }
   ThrowOnHipError(hipMemcpyAsync(d_ssm_conv_state, snapshot.d_ssm_conv_,
                                  snapshot.conv_elements_ * sizeof(float),
@@ -794,7 +881,9 @@ void QwenGpuArena::RestoreCompactSnapshot(
         "Qwen compact snapshot is incompatible with the arena");
   }
 
+  const DrainOnRestoreError drain{stream};
   Reset();
+  EnsureKvRows(layout.valid_context);
   if (layout.live_kv_bytes_per_plane != 0) {
     const auto geometry = KvPlaneCopyGeometry(
         policy_.kv_cache_storage, attention_layers, kv_width,
@@ -809,16 +898,11 @@ void QwenGpuArena::RestoreCompactSnapshot(
                                       : static_cast<void*>(d_kv_cache));
     const std::size_t full_plane_bytes =
         CheckedMultiply(destination_pitch, rows);
-    ThrowOnHipError(
-        hipMemcpy2DAsync(destination, destination_pitch,
-                         payload.data() + layout.k_offset, source_pitch,
-                         source_pitch, rows, hipMemcpyHostToDevice, stream),
-        "failed to restore compact Qwen K cache");
-    ThrowOnHipError(
-        hipMemcpy2DAsync(destination + full_plane_bytes, destination_pitch,
-                         payload.data() + layout.v_offset, source_pitch,
-                         source_pitch, rows, hipMemcpyHostToDevice, stream),
-        "failed to restore compact Qwen V cache");
+    CopyKvRows(destination, destination_pitch, payload.data() + layout.k_offset,
+               source_pitch, source_pitch, rows, hipMemcpyHostToDevice, stream);
+    CopyKvRows(destination + full_plane_bytes, destination_pitch,
+               payload.data() + layout.v_offset, source_pitch, source_pitch,
+               rows, hipMemcpyHostToDevice, stream);
   }
   if (layout.conv_bytes != 0)
     ThrowOnHipError(
@@ -937,22 +1021,21 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(
         hipMalloc(&d_weights_bf16, max_weight_elems * sizeof(hip_bfloat16)));
 
-    const std::size_t kv_width =
-        static_cast<std::size_t>(config_.num_key_value_heads) *
-        config_.head_dim;
-    const std::size_t kv_bytes = CheckedMultiply(
-        CheckedMultiply(
-            static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
-                max_context_,
-            QwenKvRowBytes(policy_.kv_cache_storage, kv_width)),
-        2);
-    if (policy_.UsesFp16AttentionKv()) {
-      HIP_CHECK(hipMalloc(&d_attention_kv_f16, kv_bytes));
-    } else if (policy_.UsesQ8AttentionKv()) {
-      HIP_CHECK(hipMalloc(&d_attention_kv_q8, kv_bytes));
-    } else {
-      HIP_CHECK(hipMalloc(&d_kv_cache, kv_bytes));
-    }
+    // Rows grow from the start of every segment: FP16 and q8_0 planes are
+    // [layer][position][width], FP32 planes [layer][head][position][dim].
+    std::string kv_error;
+    state_ = gufo::mem::SessionState::Create(
+        DeclareState(config_, max_context_, policy_), &kv_error);
+    if (!state_)
+      throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
+    account_ = state_->account();
+    kv_region_ = state_->region(0);
+    if (policy_.UsesFp16AttentionKv())
+      d_attention_kv_f16 = kv_region_->data();
+    else if (policy_.UsesQ8AttentionKv())
+      d_attention_kv_q8 = kv_region_->data();
+    else
+      d_kv_cache = static_cast<float*>(kv_region_->data());
 
     const std::size_t total_conv =
         num_layers * ssm_qkv_size * config_.ssm_conv_kernel;
@@ -1184,6 +1267,9 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_attention_kv_f16 = other.d_attention_kv_f16;
   d_attention_kv_q8 = other.d_attention_kv_q8;
   d_kv_cache = other.d_kv_cache;
+  state_ = std::move(other.state_);
+  account_ = std::move(other.account_);
+  kv_region_ = std::move(other.kv_region_);
   d_ssm_conv_state = other.d_ssm_conv_state;
   d_ssm_deltanet_state = other.d_ssm_deltanet_state;
   d_prompt_tokens = other.d_prompt_tokens;
@@ -1295,6 +1381,9 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_attention_kv_f16 = other.d_attention_kv_f16;
     d_attention_kv_q8 = other.d_attention_kv_q8;
     d_kv_cache = other.d_kv_cache;
+    state_ = std::move(other.state_);
+    account_ = std::move(other.account_);
+    kv_region_ = std::move(other.kv_region_);
     d_ssm_conv_state = other.d_ssm_conv_state;
     d_ssm_deltanet_state = other.d_ssm_deltanet_state;
     d_prompt_tokens = other.d_prompt_tokens;
@@ -1413,6 +1502,16 @@ void QwenGpuArena::Reset() {
   has_saved_state_ = false;
 }
 
+void QwenGpuArena::EnsureKvRows(std::uint32_t end) {
+  if (!kv_region_)
+    return;
+  // The pool thread maps a prompt pass further ahead.
+  constexpr std::size_t kAheadRows = 8192;
+  if (!kv_region_->Ensure(std::size_t{end} + kKvTileRows))
+    throw std::bad_alloc();
+  kv_region_->MapAhead(std::size_t{end} + kAheadRows);
+}
+
 void QwenGpuArena::FreeAll() noexcept {
   if (d_hidden != nullptr)
     LogCleanupError(hipFree(d_hidden));
@@ -1452,16 +1551,16 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_ssm_alpha_beta));
   if (d_logits != nullptr)
     LogCleanupError(hipFree(d_logits));
-  if (d_attention_kv_f16 != nullptr)
-    LogCleanupError(hipFree(d_attention_kv_f16));
-  if (d_attention_kv_q8 != nullptr)
-    LogCleanupError(hipFree(d_attention_kv_q8));
+  d_attention_kv_f16 = nullptr;
+  d_attention_kv_q8 = nullptr;
+  d_kv_cache = nullptr;
+  kv_region_.reset();
+  account_.reset();
+  state_.reset();
   if (d_target_layer_features != nullptr) {
     LogCleanupError(hipFree(d_target_layer_features));
     d_target_layer_features = nullptr;
   }
-  if (d_kv_cache != nullptr)
-    LogCleanupError(hipFree(d_kv_cache));
   for (float* buffer : d_ssm_conv_buffers_)
     if (buffer != nullptr)
       LogCleanupError(hipFree(buffer));

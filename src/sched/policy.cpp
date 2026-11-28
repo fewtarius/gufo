@@ -7,27 +7,36 @@
 namespace gufo::sched {
 
 Policy::Policy(PolicyOptions options) : options_(options) {
-  if (options_.decode_active_tokens == 0)
+  if (options_.unit_tokens == 0)
+    throw std::invalid_argument("prefill unit must be at least one token");
+  const auto& profile = options_.profile;
+  if (profile.pass_tokens == 0)
     throw std::invalid_argument(
-        "active-decode prefill budget must be at least one token");
-  if (const auto& profile = options_.profile) {
-    if (!options_.incremental_prefill)
-      throw std::invalid_argument(
-          "a scheduling profile requires incremental prefill");
-    if (profile->pass_tokens == 0 || profile->max_layer_groups == 0 ||
-        profile->max_yield_decode_width == 0)
-      throw std::invalid_argument("invalid text scheduling profile");
-  }
+        "text runner declares no scheduling profile "
+        "(TextRunnerDescriptor::scheduling)");
+  if (profile.max_layer_groups == 0 || profile.max_yield_decode_width == 0)
+    throw std::invalid_argument("invalid text scheduling profile");
 }
 
 std::size_t Policy::LayerGroups(const PrefillRate& rate,
-                                std::size_t remaining_tokens) const {
-  const auto& profile = *options_.profile;
+                                const PrefillingRequest& request) const {
+  const auto& profile = options_.profile;
+  const std::size_t remaining_tokens = request.remaining_tokens;
   // A short remainder, such as a cached continuation, is a short pass: each
-  // group adds a decode round to its time to first token. One within the
-  // legacy budget runs unsplit, as it would without a profile.
-  if (remaining_tokens <= options_.decode_active_tokens)
-    return 1;
+  // group adds a decode round to its time to first token, and a unit of
+  // tokens is what one group may carry, so its tokens never split it. Its
+  // context can: deep in a long one the pass reads every attention row for
+  // those few tokens. A group carries at most the decoders' wait of that
+  // time, once few-token passes measured it; until then it runs unsplit.
+  if (remaining_tokens <= options_.unit_tokens) {
+    const auto context = rate.EstimateContext(request.position);
+    if (!context)
+      return 1;
+    return std::clamp<std::size_t>(
+        static_cast<std::size_t>(std::ceil(
+            *context / PrefillRate::Milliseconds(kTargetDecoderWait))),
+        1, profile.max_layer_groups);
+  }
   const std::size_t tokens = std::min(remaining_tokens, profile.pass_tokens);
   const auto pass = rate.Estimate(tokens);
   // Until a lone pass has been measured, assume a full pass needs the most
@@ -37,26 +46,24 @@ std::size_t Policy::LayerGroups(const PrefillRate& rate,
            : std::ceil(static_cast<double>(profile.max_layer_groups) *
                        static_cast<double>(tokens) /
                        static_cast<double>(profile.pass_tokens));
-  // At most one group per legacy chunk of these tokens, which is how
-  // arXiv 2510.08055 (section 4.4) sizes its groups: every group adds a
-  // decode round to the prompt's time to first token. A dense model's full
-  // pass saves too little over legacy chunks to pay for more rounds; a deep
-  // pass still gets groups no longer than a legacy chunk at that depth.
-  const std::size_t legacy_chunks =
-      (tokens + options_.decode_active_tokens - 1) /
-      options_.decode_active_tokens;
-  return std::clamp<std::size_t>(
-      static_cast<std::size_t>(groups), 1,
-      std::min(profile.max_layer_groups, legacy_chunks));
+  // At most one group per unit of these tokens, which is how arXiv
+  // 2510.08055 (section 4.4) sizes its groups: every group adds a decode
+  // round to the prompt's time to first token. A dense model's full pass
+  // saves too little over unit-sized passes to pay for more rounds; a deep
+  // pass still gets groups no longer than a unit-sized pass at that depth.
+  const std::size_t units =
+      (tokens + options_.unit_tokens - 1) / options_.unit_tokens;
+  return std::clamp<std::size_t>(static_cast<std::size_t>(groups), 1,
+                                 std::min(profile.max_layer_groups, units));
 }
 
 std::optional<DecodeWork> Policy::BetweenGroups(
     std::span<const DecodingRequest> decoding) const {
   if (decoding.empty())
     return std::nullopt;
-  const std::size_t width =
-      options_.profile ? options_.profile->max_yield_decode_width : 1;
-  return DecodeWork{.candidates = std::min(decoding.size(), width)};
+  return DecodeWork{
+      .candidates =
+          std::min(decoding.size(), options_.profile.max_yield_decode_width)};
 }
 
 Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
@@ -74,32 +81,28 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
       std::ranges::none_of(queues.decoding, &DecodingRequest::started);
   if (!queues.prefilling.empty() && !queues.decoding.empty() &&
       (due == 0 || assemble_initial_batch)) {
-    // A profiled runner keeps its efficient pass width and splits the pass
-    // by layers instead, so decoders wait for one group, not one pass.
-    if (options_.profile) {
-      // Full passes would make a prompt that one pass finishes wait a whole
-      // pass of each longer peer per turn (chunks of the legacy budget
-      // interleaved them). It goes first, in queue order; a longer prompt
-      // waits at most one pass per such peer.
-      const auto fits = std::ranges::find_if(
-          queues.prefilling, [&](const PrefillingRequest& request) {
-            return request.remaining_tokens <= options_.profile->pass_tokens;
-          });
-      const std::size_t index =
-          fits == queues.prefilling.end()
-              ? 0
-              : static_cast<std::size_t>(fits - queues.prefilling.begin());
-      return PrefillWork{.request = index,
-                         .beside_decoders = true,
-                         .max_tokens = options_.profile->pass_tokens,
-                         .layer_groups = LayerGroups(
-                             rate, queues.prefilling[index].remaining_tokens)};
-    }
+    // A runner that cannot stop a prompt mid-way runs all of it.
+    if (!options_.incremental_prefill)
+      return PrefillWork{.beside_decoders = true};
+    // The runner keeps its efficient pass width and splits the pass by
+    // layers, so decoders wait for one group, not one pass. Full passes would
+    // make a prompt that one pass finishes wait a whole pass of each longer
+    // peer per turn; it goes first, in queue order, and a longer prompt waits
+    // at most one pass per such peer.
+    const auto& profile = options_.profile;
+    const auto fits = std::ranges::find_if(
+        queues.prefilling, [&](const PrefillingRequest& request) {
+          return request.remaining_tokens <= profile.pass_tokens;
+        });
+    const std::size_t index =
+        fits == queues.prefilling.end()
+            ? 0
+            : static_cast<std::size_t>(fits - queues.prefilling.begin());
     return PrefillWork{
+        .request = index,
         .beside_decoders = true,
-        .max_tokens = options_.incremental_prefill
-                          ? std::optional(options_.decode_active_tokens)
-                          : std::nullopt};
+        .max_tokens = profile.pass_tokens,
+        .layer_groups = LayerGroups(rate, queues.prefilling[index])};
   }
 
   if (!queues.decoding.empty()) {
@@ -109,16 +112,20 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
   }
 
   // Bound work for short waiting prefills and captures as well as decoders.
-  // Long prefills alone retain the model's efficient chunk size.
+  // A long prefill alone keeps the profile's pass width while a free session
+  // could admit an arrival, which then waits for one such pass, not a wider
+  // one the runner takes when nobody can join (#470). Otherwise it retains
+  // the runner's own widest pass.
   const bool peer_waiting =
       queues.capturing ||
       std::any_of(queues.prefilling.begin() + 1, queues.prefilling.end(),
                   [&](const auto& peer) { return Short(peer); });
-  return PrefillWork{
-      .peer_waiting = peer_waiting,
-      .max_tokens = options_.incremental_prefill && peer_waiting
-                        ? std::optional(options_.decode_active_tokens)
-                        : std::nullopt};
+  std::optional<std::size_t> max_tokens;
+  if (options_.incremental_prefill && peer_waiting)
+    max_tokens = options_.unit_tokens;
+  else if (options_.incremental_prefill && queues.admission_open)
+    max_tokens = options_.profile.pass_tokens;
+  return PrefillWork{.peer_waiting = peer_waiting, .max_tokens = max_tokens};
 }
 
 }  // namespace gufo::sched

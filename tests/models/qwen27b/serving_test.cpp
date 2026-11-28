@@ -43,7 +43,8 @@ bool LoadBackend(
     gufo::server::InferenceBackend& backend,
     std::shared_ptr<const gufo::hip::QwenGpuModel> model, std::string* error,
     std::uint32_t max_context = 0, std::size_t session_count = 1,
-    gufo::server::TextPrefillPolicy prefill_policy = {},
+    // Zero keeps the scheduler's prompt unit.
+    std::size_t prefill_unit_tokens = 0,
     gufo::server::TextSchedulerPolicy scheduler_policy = {},
     gufo::server::TextSpeculativeConfig speculative_config = {},
     gufo::server::TextDiskCacheConfig disk_cache_config = {},
@@ -110,8 +111,10 @@ bool LoadBackend(
       model, max_context, dflash_model, spec_opts, dflash_policy,
       disk_cache_config.model_artifact_fingerprint,
       disk_cache_config.draft_model_artifact_fingerprint);
-  return backend.load(std::move(runner), error, session_count, prefill_policy,
-                      scheduler_policy, disk_cache_config, ram_cache_config);
+  if (prefill_unit_tokens != 0)
+    scheduler_policy.prefill_unit_tokens = prefill_unit_tokens;
+  return backend.load(std::move(runner), error, session_count, scheduler_policy,
+                      disk_cache_config, ram_cache_config);
 }
 
 std::vector<TokenId> GenerateDirect(gufo::hip::QwenGpuExecutor& executor,
@@ -146,11 +149,10 @@ void CheckLogprobs(const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
       mode.draft_model_path = draft_path;
     }
     gufo::server::InferenceBackend backend;
-    Expect(
-        LoadBackend(backend, model, &error, 256, 2, {.decode_active_tokens = 8},
-                    {.max_pending_requests_per_client = 2}, mode, {},
-                    {.capacity_bytes = std::size_t{1} << 30}),
-        error);
+    Expect(LoadBackend(backend, model, &error, 256, 2, 8,
+                       {.max_pending_requests_per_client = 2}, mode, {},
+                       {.capacity_bytes = std::size_t{1} << 30}),
+           error);
     for (const float temperature : {0.F, 0.7F}) {
       gufo::sampling::SamplingConfig config;
       config.temperature = temperature;
@@ -585,9 +587,7 @@ void CheckCompletedPrefillRetention(
         .draft_model_path = draft_path == nullptr ? "" : draft_path,
     };
     Backend backend;
-    Expect(LoadBackend(backend, model, &error, 256, 2,
-                       {.decode_active_tokens = 8}, {}, draft),
-           error);
+    Expect(LoadBackend(backend, model, &error, 256, 2, 8, {}, draft), error);
     std::string prompt = "Cancelled prefill retention: ";
     while (backend.count_tokens(prompt) < 160)
       prompt += "red blue green orange violet. ";
@@ -749,8 +749,7 @@ int main(int argc, const char* const* argv) {
       } else {
         gufo::server::InferenceBackend speculative_backend;
         Expect(LoadBackend(
-                   speculative_backend, model, &error, context, state_count,
-                   {.decode_active_tokens = 8},
+                   speculative_backend, model, &error, context, state_count, 8,
                    {.max_pending_requests_per_client = 8},
                    {.backend = gufo::server::TextSpeculativeBackend::kDFlash,
                     .draft_model_path = draft_model_path,
@@ -811,8 +810,7 @@ int main(int argc, const char* const* argv) {
     if (draft_model_path != nullptr) {
       gufo::server::InferenceBackend speculative_backend;
       Expect(LoadBackend(
-                 speculative_backend, model, &error, context, state_count,
-                 {.decode_active_tokens = 8},
+                 speculative_backend, model, &error, context, state_count, 8,
                  {.max_pending_requests_per_client = 8},
                  gufo::server::TextSpeculativeConfig{
                      .backend = gufo::server::TextSpeculativeBackend::kDFlash,
@@ -1310,9 +1308,7 @@ int main(int argc, const char* const* argv) {
     // completes. Eight outputs can finish before that peer reaches decode.
     // Small chunks also cover bounded prefill before the concurrent decode.
     constexpr std::uint32_t concurrent_output_tokens = 32;
-    Expect(LoadBackend(backend, model, &error, context, 2,
-                       {.decode_active_tokens = 8}),
-           error);
+    Expect(LoadBackend(backend, model, &error, context, 2, 8), error);
     gufo::server::ChatRequest concurrent_a({
         {gufo::tokenization::ChatRole::kUser,
          "The quick brown fox jumps over the lazy dog. Explain why this "

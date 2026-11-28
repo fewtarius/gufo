@@ -6,6 +6,19 @@ a JSON file behind it.
 
 ## Gufo is compared against itself
 
+- [DeepSeek V4 Flash](models/deepseek-v4-flash/BENCHMARKS.md)
+- [EmbeddingGemma 2](models/embeddinggemma-2/BENCHMARKS.md)
+- [Inkling 2 Mini](models/inkling-2-mini/BENCHMARKS.md)
+- [Laguna S 2.1](models/laguna/BENCHMARKS.md)
+- [Loom packages](models/loom/BENCHMARKS.md)
+- [MiniMax H3](models/minimax-h3/BENCHMARKS.md)
+- [Qwen-Image-2.1](models/qwen-image-2.1/BENCHMARKS.md)
+- [Qwen3.6 35B-A3B](models/qwen3.6-35b-a3b/BENCHMARKS.md)
+- [Qwen3.8 27B](models/qwen3.8-27b/BENCHMARKS.md)
+- [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/BENCHMARKS.md)
+- [Qwen3-ASR](models/qwen3-asr/BENCHMARKS.md)
+- [Qwen3-TTS](models/qwen3-tts/BENCHMARKS.md)
+
 These pages report Gufo throughput, not Gufo against another engine. A
 comparison table has to be re-measured whenever either engine changes, and the
 reference build has to be kept in step by hand. That cost buys a number nobody
@@ -128,6 +141,24 @@ model is recorded as such rather than left blank.
 The other model pages describe models whose weights are not installed on either
 device. They carry identity and method only. Measure one and its tables fill in
 from the same harness.
+
+`tools/serving/gufo-interface-bench.py` measures the serving interface rather
+than the model. It speaks raw HTTP/1.1 to report connect, first response byte,
+first SSE event, client TTFT, inter-token gaps with p99 and >10/30/100 ms
+counts, events and bytes per read, and the delta between client TTFT and the
+server's `usage.gufo.ttft_ms`. That server clock runs from backend entry to
+the first selected token, so the delta also holds request parsing, admission
+and SSE emission. A small overhead request compares fresh and reused
+connections; each stream opens its own. A client-visible stall can then be
+attributed to the interface before it is treated as a model regression. It
+uses the serving benchmark's prompt, sampling, cache policy and concurrency
+levels. The artifact records the served model ID, the source revision and a
+prompt SHA-256, and omits hosts, base paths, prompts, generated text, token
+IDs and timestamps.
+
+`tools/bench/speculative-corpus.py` compares direct autoregressive and
+speculative token traces. Request correctness, acceptance, and end-to-end
+speed are separate requirements.
 
 ## Adding a model
 

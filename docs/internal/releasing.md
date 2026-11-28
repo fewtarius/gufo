@@ -94,8 +94,11 @@ the `upstream` remote, and a mirror branch only invited the two to disagree.
 ## Extension API
 
 The extension API is versioned separately from Gufo and does not follow these
-tags. CMake derives its revision from the active series in
-`include/gufo/ext/api-series.json` plus the count of records under
+tags. Its version is `0.MINOR.REVISION`: a revision only adds, and a minor bump
+may break source compatibility. CMake derives the revision from the active
+series in `include/gufo/ext/api-series.json` plus the count of records under
 `include/gufo/ext/changes/<major>.<minor>/`; a change to a public contract adds a
-record. See [the extension API](../extension-api.md#versions) for what that
-promises.
+record. The extension API and the experimental `extensions` flake argument sit
+outside Gufo's release surface, so an extension API break alone needs no `!`,
+while a CLI, HTTP or public flake break does. See
+[the extension API](../extension-api.md#versions) for what that promises.

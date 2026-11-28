@@ -46,12 +46,13 @@ struct TieredFixture {
   ExecutionHistory history{ExecutionHistory::Cold(
       ledger, adapter.Components(), adapter.CompatibilityIdentity())};
   CompatibilityDigest digest{};
-  DiskStore disk{ledger, directory.path, 1 << 24};
+  DiskStore disk;
   PrefixIndex index{ledger};
   DiskCatalog catalog{ledger, disk, index};
   StreamedStore streams{ledger, disk, 16, TieredStaging,
                         [] { return std::make_unique<FakeStream>(true); }};
-  TieredFixture() {
+  explicit TieredFixture(DiskTokenStorage storage = DiskTokenStorage::kManifest)
+      : disk(ledger, directory.path, 1 << 24, storage) {
     digest[0] = 42;
     index.Register(adapter.CompatibilityIdentity(), adapter.Components(),
                    digest);
@@ -64,10 +65,11 @@ struct TieredFixture {
     tokens.insert(tokens.end(), suffix.begin(), suffix.end());
     drafts.insert(drafts.end(), draft_suffix.begin(), draft_suffix.end());
   }
-  std::shared_ptr<const Checkpoint> Capture() {
+  std::shared_ptr<const Checkpoint> Capture(
+      CheckpointPurpose purpose = CheckpointPurpose::kPrompt) {
     return history.Capture(
         {tokens, InputIdentity(tokens.size()), adapter.Positions(*slot),
-         CheckpointPurpose::kPrompt, 1},
+         purpose, 1},
         [&](const PayloadRequest& request) {
           auto admission =
               ledger.Reserve(ResourceCategory::kBackingFree, request.bytes);
@@ -90,6 +92,8 @@ struct TieredFixture {
     DiskManifest manifest;
     manifest.checkpoint = checkpoint.Id();
     manifest.lineage = checkpoint.Lineage();
+    manifest.purpose = checkpoint.Purpose();
+    manifest.rank = checkpoint.Rank();
     manifest.compatibility = digest;
     manifest.input = checkpoint.Input();
     manifest.tokens.assign(checkpoint.Tokens().begin(),

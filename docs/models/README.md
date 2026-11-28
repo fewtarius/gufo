@@ -10,7 +10,9 @@ the rest come from upstream.
 | --- | --- | --- |
 | DeepSeek V4 Flash | Flash 0731 mixed IQ2/Q2/Q8 GGUF; text | [Usage and modes](deepseek-v4-flash.md) |
 | EmbeddingGemma 2 | BF16 safetensors; text/image to embeddings | [Usage](embeddinggemma-2.md) |
+| Inkling 2 Mini | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
 | Laguna S 2.1 | Sharded Q4_K_XL GGUF; text | [Usage](laguna.md) |
+| Loom packages | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
 | MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
 | Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
 | Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
@@ -20,9 +22,10 @@ the rest come from upstream.
 | Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
 <!-- END GENERATED MODEL TABLE -->
 
-Gufo doesn't ship weights; download them from Hugging Face as each page shows,
-except Laguna S 2.1, whose weights are not publicly released. Every speed on
-these pages was measured on Strix Halo, on the date given next to it.
+Install a model's weights with `gufo model install <id>`, as each page shows;
+see [model files](../install.md#model-files). Laguna S 2.1 is the exception:
+its weights are not publicly released. Every speed on these pages was measured
+on Strix Halo with 128 GB of memory, on the date given next to it.
 
 Community extensions add other models and variants; see
 [extensions](../extensions.md).

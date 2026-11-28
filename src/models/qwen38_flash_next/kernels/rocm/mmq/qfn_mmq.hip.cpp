@@ -638,6 +638,8 @@ extern "C" int qfn_mmq_dense_vec(int weight_type, const void* W,
     return -3;
   }
   return 0;
+}
+
 extern "C" int qfn_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8,
                                            float* out_f32, int M, int N, int K,
                                            hipStream_t stream) {

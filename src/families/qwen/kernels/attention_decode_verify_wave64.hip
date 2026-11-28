@@ -157,8 +157,12 @@ __launch_bounds__(Rows * 6 * Lanes) __global__
   const std::size_t query_offset =
       ((static_cast<std::size_t>(row) * num_heads) + head) * head_dim;
   state.LoadQuery(reinterpret_cast<const float4*>(q + query_offset), lane);
-  const auto score_of = [&](const __half* key) {
-    const float partial = state.Partial(key, lane);
+  // The staged rows are FP16, which is this kernel's canonical plane.
+  const auto staged = [](const __half* row) {
+    return KvElements<QwenKvFormat::kFp16>{.base = row};
+  };
+  const auto score_of = [&, staged](const __half* key) {
+    const float partial = state.Partial(staged(key), lane);
     if constexpr (Lanes == 8) {
       return HalfRowSumDpp(partial) * scale;
     } else {

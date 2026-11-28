@@ -72,7 +72,7 @@ gufo_extension_target(
     gufo::qwen_family
     # The richer MMQ surface the Qwen and Laguna Mixture-of-Experts paths use;
     # the family target carries the rest of the shared Qwen kernels.
-    gufo_qwen38_flash_next_mmq
+    gufo::qwen38_flash_next_mmq
     gufo_compare
     hip::host
 )

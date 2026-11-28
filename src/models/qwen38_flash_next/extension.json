@@ -102,6 +102,11 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_qwen38_flash_next_mmq": {
+      "requires": [
+        "hip"
+      ]
     }
   },
   "production_paths": {

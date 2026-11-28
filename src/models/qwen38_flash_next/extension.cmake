@@ -61,7 +61,12 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_MMQ_DIR}/moe_wave32.hip.cpp
     ${QFN_MMQ_DIR}/quantize.hip.cpp)
 
-  add_library(gufo_qwen38_flash_next_mmq STATIC ${QFN_MMQ_SOURCES})
+  gufo_extension_target(
+    NAME gufo_qwen38_flash_next_mmq
+    SOURCES ${QFN_MMQ_SOURCES}
+    LINK_LIBRARIES
+      hip::host
+      roc::hipblas)
   set_source_files_properties(${QFN_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
   set_target_properties(gufo_qwen38_flash_next_mmq PROPERTIES
     HIP_STANDARD 17
@@ -72,7 +77,10 @@ if (ENGINE_ENABLE_HIP)
   target_compile_options(gufo_qwen38_flash_next_mmq PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen38_flash_next_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
-  target_link_libraries(gufo_qwen38_flash_next_mmq PUBLIC hip::host roc::hipblas)
+  # The Qwen and Laguna extensions use this MMQ surface for their own
+  # mixture-of-experts projections, so it is part of this extension's exports.
+  gufo_extension_export(TARGET gufo_qwen38_flash_next_mmq
+    NAME qwen38_flash_next_mmq)
 endif()
 
 gufo_extension_target(

@@ -81,6 +81,9 @@ gufo_extension_target(
     provider.cpp
   LINK_LIBRARIES
     gufo_embedding_gemma2
+    # The NPU encoder, audio tower and vision tower above call the host
+    # operators in gufo_npu.
+    gufo_npu
     hip::host
     roc::hipblas
     roc::hipblaslt

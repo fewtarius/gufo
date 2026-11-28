@@ -42,8 +42,8 @@ gufo_extension_target(
     provider.cpp
   LINK_LIBRARIES
     gufo_laguna
-    gufo_qwen38_flash_next
-    gufo_qwen38_flash_next_mmq
+    gufo::qwen38_flash_next
+    gufo::qwen38_flash_next_mmq
     gufo_qwen_text
     gufo_cache_hip
     gufo_compare

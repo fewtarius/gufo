@@ -635,24 +635,26 @@ struct ComponentTextCache::Impl {
           SaturatingAdd(SaturatingAdd(measured, owned / 2), borrowable);
       const auto host_ceiling =
           claim.retained_snapshot_ceiling_bytes.value_or(measured);
+      // An automatic budget is half the post-slot host, which already leaves
+      // the other half as the reserve, so the fixed 4 GiB explicit-budget
+      // floor must not shrink it a second time: a host a few GiB short of that
+      // floor turned a small automatic cache into a disabled one instead of a
+      // trimmed one. It takes the larger of the two, and the automatic figure
+      // below still clamps it.
+      const auto budget_ceiling =
+          automatic_ram ? std::max(host_ceiling, measured) : host_ceiling;
       const auto ceiling =
-          SaturatingAdd(SaturatingAdd(host_ceiling, owned), borrowable);
+          SaturatingAdd(SaturatingAdd(budget_ceiling, owned), borrowable);
       automatic_bytes =
           std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes, automatic);
       // Staging is pinned host memory too, so the host keeps its reserve
-      // only if both fit under the limit that applies.
+      // only if both fit under the ceiling.
       const auto staging = ledger.Limits().staging_bytes;
       const auto requested = ram;
-      // An automatic budget is already half the post-slot host, so it leaves
-      // the OS half the remaining RAM. The fixed 4 GiB floor belongs to an
-      // explicit budget, which asks for a specific amount and must not
-      // encroach on the reserve. Applying the fixed floor to the automatic
-      // budget turned a host with a few GiB free into a zero-byte cache and
-      // disabled checkpoints entirely instead of trimming them. Pins are
-      // charged on top of the budget, so the cap for both is budget + pins.
-      const auto cap = automatic_ram ? automatic_bytes + pinned : ceiling;
-      max_bytes = cap > staging ? cap - staging : 0;
+      max_bytes = ceiling > staging ? ceiling - staging : 0;
       ram = std::min(ram, max_bytes);
+      if (automatic_ram)
+        ram = std::min(ram, automatic);
       // Within the host ceiling and the limit the slots allocated under. Other
       // charges above the budget are refused here, as without pins.
       limit = std::min(

@@ -153,6 +153,12 @@ struct ScheduledRequest {
   std::optional<TextRunnerToken> preview_token;
   bool advance_pending{false};
   bool preview_stops{false};
+  // A capture that never settles parks its request in `capturing` forever.
+  // Completing it there would join the capture on the scheduler thread, so
+  // the only safe action is to report it. Only the scheduler thread touches
+  // these.
+  std::optional<TextGenerationScheduler::Clock::time_point> capture_park_start;
+  bool capture_stall_logged{false};
   std::size_t generated_output_bytes{0};
   StopSequenceFilter stop_filter;
   LogprobDecoder logprob_decoder;
@@ -1998,6 +2004,47 @@ struct TextGenerationScheduler::Impl {
 
   /// Moves requests whose capture has finished back to their queue. Without
   /// `prefilling` (inside a pass), a prompt's capture stays in `capturing`.
+  ///
+  /// A capture that never settles leaves its request parked here forever:
+  /// completing it would join the capture on this thread. Report it once so a
+  /// wedge is visible in the log instead of showing up as a resident request
+  /// that halves every peer's throughput.
+  static void ReportCaptureStall(
+      const std::shared_ptr<ScheduledRequest>& request) noexcept {
+    // A deep-prompt capture over a large K/V is seconds, not minutes.
+    constexpr std::chrono::milliseconds kCaptureStallReport{60'000};
+    if (request->capture_stall_logged)
+      return;
+    const auto now = Clock::now();
+    if (!request->capture_park_start.has_value()) {
+      request->capture_park_start = now;
+      return;
+    }
+    const auto parked = now - *request->capture_park_start;
+    if (parked < kCaptureStallReport)
+      return;
+    request->capture_stall_logged = true;
+    try {
+      Logger::Warn(
+          "scheduler",
+          "event=capture_stall request=" + std::to_string(request->id) +
+              " parked_ms=" +
+              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 parked)
+                                 .count()) +
+              " prompt_tokens=" + std::to_string(request->prompt.size()) +
+              " prefill_tokens=" +
+              std::to_string(request->result.prefill_tokens) +
+              " generated_tokens=" +
+              std::to_string(request->result.tokens.size()) +
+              " Suggestion: a capture that never settles holds this session "
+              "and halves every peer; capture a stack from the process and "
+              "restart once it is idle.");
+    } catch (...) {
+      // Reporting must never disturb the scheduler.
+    }
+  }
+
   void ResumeCaptured(
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
@@ -2008,9 +2055,12 @@ struct TextGenerationScheduler::Impl {
       if (request->runner_request.SnapshotPending() ||
           (prefilling == nullptr &&
            !request->runner_request.prefill_complete())) {
+        ReportCaptureStall(request);
         capturing.push_back(std::move(request));
         continue;
       }
+      request->capture_park_start.reset();
+      request->capture_stall_logged = false;
       progress.fetch_add(1, std::memory_order_relaxed);
       if (!CompleteIfStopped(request)) {
         if (request->runner_request.prefill_complete()) {

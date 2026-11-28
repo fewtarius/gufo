@@ -195,6 +195,8 @@ inline std::string GenerationLogDetails(
         << " ngram_disk_reads=" << result.ngram_disk_reads;
   if (result.cache_snapshot_bytes > 0)
     out << " cache_snapshot_bytes=" << result.cache_snapshot_bytes;
+  if (result.cache_snapshot_ms > 0.0)
+    out << " cache_snapshot_ms=" << result.cache_snapshot_ms;
   if (result.cache_disk_queued_bytes > 0)
     out << " cache_disk_queued_bytes=" << result.cache_disk_queued_bytes;
   if (!result.cache_hit && !result.cache_miss_reason.empty())

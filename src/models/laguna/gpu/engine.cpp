@@ -1531,7 +1531,17 @@ bool Session::Impl::Forward(std::span<const std::int32_t> input, bool all_rows,
   // Attention() dispatch is a host-side decision baked into the recorded
   // graph, so a graph captured at shallow depth would replay the non-split
   // kernel forever, exactly where split-K starts mattering.
-  const bool graphable = all_rows && n <= Session::kMaxVerifyRows && steady &&
+  //
+  // LAGUNA_DECODE_GRAPH=0 disables replay. Anything that varies per call
+  // inside the recorded sequence invalidates a graph, so a batched decode
+  // path cannot replay one; measuring the graph's own contribution is what
+  // decides whether giving it up is affordable.
+  static const bool kDecodeGraphEnabled = [] {
+    const char* v = std::getenv("LAGUNA_DECODE_GRAPH");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  const bool graphable = kDecodeGraphEnabled && all_rows &&
+                         n <= Session::kMaxVerifyRows && steady &&
                          position + n >= kSplitAttnMinDepth;
   std::uint32_t enq_tap_rows = tap_rows, enq_tap_first = tap_first;
   if (graphable)
@@ -1932,8 +1942,13 @@ bool Session::SaveKvRows(std::uint32_t il, bool value_cache,
     return Fail(error_msg, "Laguna: row capture range is invalid");
   if (out.size() != std::size_t{end - first} * kv_row_bytes)
     return Fail(error_msg, "Laguna: row capture buffer has the wrong size");
-  if (hipStreamSynchronize(impl_->stream) != hipSuccess)
-    return Fail(error_msg, "Laguna: device synchronization failed");
+  // Rows below the session position are final: Forward() drains the stream
+  // before it advances the position, and an in-flight forward only writes rows
+  // at or past it. The capture path calls this once per 256-row chunk, so a
+  // synchronization here serialized every checkpoint against the peer
+  // request's prefill.
+  if (end > impl_->position)
+    return Fail(error_msg, "Laguna: row capture past the session position");
   const auto& cache = value_cache ? impl_->v_cache[il] : impl_->k_cache[il];
   if (end == first)
     return true;

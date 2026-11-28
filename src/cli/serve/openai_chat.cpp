@@ -513,7 +513,7 @@ private:
 };
 
 HttpResponse NonStreamingResponse(
-    const ParsedChatRequest& request, TextGenerationBackend& /*backend*/,
+    const ParsedChatRequest& request, TextGenerationBackend& backend,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   (void)backend;
@@ -574,7 +574,7 @@ HttpResponse NonStreamingResponse(
 }
 
 HttpResponse StreamingResponse(
-    const ParsedChatRequest& request, TextGenerationBackend& /*backend*/,
+    const ParsedChatRequest& request, TextGenerationBackend& backend,
     std::shared_ptr<TextGenerationBackend::GenerationRequest> generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   (void)backend;

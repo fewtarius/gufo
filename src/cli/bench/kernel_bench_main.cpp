@@ -436,6 +436,10 @@ gufo::bench::KernelBenchResult BenchmarkDecodeAttention(
   FillBytes(key_cache_f16, 0, stream);
   FillBytes(value_cache_f16, 0, stream);
   HIP_CHECK(hipStreamSynchronize(stream));
+  const gufo::hip::QwenCompactKv compact_f16{
+      .k = key_cache_f16.Get(),
+      .v = value_cache_f16.Get(),
+      .format = gufo::hip::QwenKvFormat::kFp16};
 
   const std::uint32_t split_count =
       gufo::hip::detail::SelectDecodeAttentionSplitCount(context);
@@ -449,8 +453,8 @@ gufo::bench::KernelBenchResult BenchmarkDecodeAttention(
   const auto launch = [&] {
     gufo::hip::LaunchAttention(
         query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
-        value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
-        output.Get(), 0, static_cast<std::uint32_t>(context - 1),
+        value_cache.Get(), compact_f16, output.Get(), 0,
+        static_cast<std::uint32_t>(context - 1),
         static_cast<std::uint32_t>(context), kAttentionHeads, kAttentionKvHeads,
         kAttentionHeadDim, stream, split_k_scratch.Get());
   };
@@ -705,6 +709,10 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
   FillBytes(value_cache, 0, stream);
   FillBytes(key_cache_f16, 0, stream);
   FillBytes(value_cache_f16, 0, stream);
+  const gufo::hip::QwenCompactKv compact_f16{
+      .k = key_cache_f16.Get(),
+      .v = value_cache_f16.Get(),
+      .format = gufo::hip::QwenKvFormat::kFp16};
 
   std::string selected_backend;
   std::vector<std::string> rejected_fast_paths;
@@ -714,8 +722,8 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
   const auto launch = [&] {
     if (gufo::hip::LaunchQwenWmmaAttention(
             query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
-            value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
-            output.Get(), 0, 0, context, static_cast<std::uint32_t>(context),
+            value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
+            static_cast<std::uint32_t>(context),
             kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream)) {
       selected_backend = "wmma";
       return;
@@ -724,15 +732,15 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
       selected_backend = "baseline";
       gufo::hip::LaunchBatchedAttention(
           query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
-          value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
-          output.Get(), 0, 0, context, static_cast<std::uint32_t>(context),
+          value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
+          static_cast<std::uint32_t>(context),
           kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream);
       return;
     }
     if (gufo::hip::LaunchBatchedAttentionTile(
             query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
-            value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
-            output.Get(), 0, 0, context, static_cast<std::uint32_t>(context),
+            value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
+            static_cast<std::uint32_t>(context),
             kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream)) {
       selected_backend = "tiled";
       return;
@@ -744,8 +752,8 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
     selected_backend = "baseline";
     gufo::hip::LaunchBatchedAttention(
         query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
-        value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
-        output.Get(), 0, 0, context, static_cast<std::uint32_t>(context),
+        value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
+        static_cast<std::uint32_t>(context),
         kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream);
   };
   auto samples_us = MeasureKernel(options, marker, stream, launch);

@@ -416,7 +416,7 @@ void CheckDsparkServing(const char* model_path, const char* support_path) {
         served_autoregressive;
     {
       InferenceBackend backend;
-      Expect(Load(backend, model, &error, 4096, 1), error);
+      Expect(LoadBackend(backend, model, &error, 4096, 1), error);
       Expect(backend.chat(prompt, 32, 0.0F).draft_tokens == 0,
              "C1 AR serving does not draft");
       for (std::size_t i = 0; i < samplings.size(); ++i)

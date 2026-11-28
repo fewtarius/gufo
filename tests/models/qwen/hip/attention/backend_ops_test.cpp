@@ -415,6 +415,8 @@ void TestVerificationAttentionMatchesScalarRows() {
                       hipMemcpyHostToDevice));
 
   std::vector<float> scalar(h_q.size()), batched(h_q.size());
+  const gufo::hip::QwenCompactKv compact{
+      .k = d_k, .v = d_v, .format = gufo::hip::QwenKvFormat::kFp16};
   std::size_t checked = 0;
   for (const std::uint32_t start : {100U, 509U, 511U, 512U, 777U, 2047U, 3000U})
     for (std::uint32_t rows = 1; rows <= max_rows; ++rows) {
@@ -425,12 +427,12 @@ void TestVerificationAttentionMatchesScalarRows() {
       for (std::uint32_t row = 0; row < rows; ++row) {
         gufo::hip::LaunchAttention(
             d_q + row * width, nullptr, nullptr, d_gate + row * width, nullptr,
-            nullptr, d_k, d_v, d_scalar + row * width, layer, start + row,
+            nullptr, compact, d_scalar + row * width, layer, start + row,
             max_context, num_heads, num_kv_heads, head_dim, nullptr, d_scratch,
             true);
       }
       gufo::hip::LaunchCausalDecodeAttention(
-          d_q, d_gate, nullptr, nullptr, d_k, d_v, d_batched, layer, start,
+          d_q, d_gate, nullptr, nullptr, compact, d_batched, layer, start,
           rows, max_context, num_heads, num_kv_heads, head_dim, nullptr,
           {d_scratch, scratch_elements});
       HIP_CHECK(hipDeviceSynchronize());

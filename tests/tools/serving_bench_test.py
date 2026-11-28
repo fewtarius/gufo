@@ -875,7 +875,73 @@ with patch("gufo.model_bench.charts.chart_for", return_value=True) as draw:
 
 # Grouped comparisons retain separate workloads and never rerun AR performance.
 with tempfile.TemporaryDirectory() as directory:
-    config = load_config(ROOT, "qwen3.8-27b")
+    # The layout contract belongs to the harness, not to one model page's
+    # measured data, so the fixture declares its own grouped tables.
+    config = BenchConfig("qwen3.8-27b", ROOT, {
+        "category": "text",
+        "sampling": {"temperature": 0, "top_k": 1},
+        "model": {"id": "Qwen27B", "docs": "qwen3.8-27b", "label": "Qwen27B"},
+        "reference": {"name": "llama.cpp", "server": "llama-server",
+                      "args": ["--jinja"], "endpoint_profile": "openai",
+                      "readiness": "/health"},
+        "speculative": {"mode": "dflash2", "label": "DFlash2",
+                        "gufo_args": ["--speculative", "dflash2"],
+                        "reference": {"args": ["--spec-type", "draft-dflash"]}},
+        "variants": {"q4": {"label": "Q4", "requires": ["gguf"]},
+                     "q8": {"label": "Q8", "requires": ["gguf"]}},
+        "tables": {
+            "multi-ar": {
+                "title": "Multiple users, autoregressive",
+                "per_variant": True,
+                "modes": ["ar"],
+                "suite": "speculative-corpus.json",
+                "cases": ["repetition_word"],
+                "concurrency": [1, 2, 4, 6, 8],
+                "context": 4096,
+                "output_tokens": 128,
+                "metric": "tok/s",
+                "better": "higher",
+            },
+            "multi-dflash2": {
+                "title": "Multiple users, DFlash2",
+                "per_variant": True,
+                "modes": ["dflash2"],
+                "suite": "speculative-corpus.json",
+                "concurrency": [1, 2, 4, 6, 8],
+                "context": 4096,
+                "output_tokens": 128,
+                "metric": "tok/s",
+                "better": "higher",
+                "workloads": {
+                    "multi-mixed": {"label": "mixed",
+                                    "cases": ["expository_pangram"],
+                                    "corpus_layout": "distinct"},
+                    "multi-repetition": {"label": "repetitive",
+                                         "cases": ["repetition_word"],
+                                         "corpus_layout": "homogeneous"},
+                },
+            },
+            "single-dflash2": {
+                "title": "Single user, DFlash2",
+                "per_variant": True,
+                "speculative": True,
+                "prompt_tokens": 2048,
+                "output_tokens": 128,
+                "depths": [0, 4096],
+                "context": 133760,
+                "depth_tolerance": 0.005,
+                "prefix": {"generator": "synthetic-paragraphs", "seed": 1},
+                "repetitions": 1,
+                "metric": "tok/s",
+                "better": "higher",
+                "workloads": {
+                    "single-dflash2": {"label": "mixed", "workload": "prose"},
+                    "single-dflash2-repetition": {"label": "repetitive",
+                                                  "workload": "repetition"},
+                },
+            },
+        },
+    })
     config.artifacts_override = Path(directory)
     config.files = {"gguf": {quant: Path(__file__) for quant in ("q4", "q8")}}
     for quant in ("q4", "q8"):
@@ -1032,8 +1098,81 @@ with tempfile.TemporaryDirectory() as directory:
                   "single-user refresh writes the original workload artifact")
 
 # Loading provenance must identify the actual speculative reference binary.
+def speculative_config(model: str):
+    """A config with a reference engine and an MTP speculative mode.
+
+    The layout and loading contracts are the harness's; a model page that
+    reports Gufo alone still has to satisfy them.
+    """
+    return BenchConfig(model, ROOT, {
+        "category": "llm",
+        "sampling": {"temperature": 0, "seed": 1},
+        "model": {"id": "Qwen3.8 Flash-Next", "docs": model,
+                  "label": "Qwen3.8 Flash-Next"},
+        "variants": {"default": {"label": "Q4", "requires": ["gguf"]}},
+        "gufo": {"serve": [], "llm": ["--think", "off"], "readiness": "/ready"},
+        "reference": {"name": "llama.cpp", "server": "llama-server",
+                      "args": ["--jinja"], "endpoint_profile": "openai",
+                      "readiness": "/health"},
+        "speculative": {
+            "mode": "mtp", "label": "MTP",
+            "gufo_args": ["--speculative", "mtp", "--mtp-model", "{mtp}"],
+            "reference": {"args": ["--spec-type", "draft-mtp"],
+                          "server": "llama-server-mtp"},
+        },
+        "tables": {
+            "single-ar": {
+                "title": "Single user", "per_variant": False,
+                "prompt_tokens": 2048, "output_tokens": 128,
+                "depths": [0], "context": 262144, "repetitions": 1,
+                "metric": "tok/s", "better": "higher",
+                "prefix": {"generator": "synthetic-paragraphs", "seed": 1},
+            },
+            "single-mtp": {
+                "title": "Single user, MTP", "per_variant": False,
+                "speculative": True, "prompt_tokens": 2048,
+                "output_tokens": 128, "depths": [0], "context": 262144,
+                "repetitions": 1, "metric": "tok/s", "better": "higher",
+                "prefix": {"generator": "synthetic-paragraphs", "seed": 1},
+            },
+            "multi-ar": {
+                "title": "Multiple users, autoregressive",
+                "per_variant": False, "modes": ["ar"],
+                "concurrency": [1, 2, 4, 6, 8], "context": 4096,
+                "output_tokens": 128, "metric": "tok/s", "better": "higher",
+                "prompt_tokens": 2048, "workload": "prose",
+                "prefill_first": True,
+            },
+            "multi-mtp": {
+                "title": "Multiple users, MTP", "per_variant": False,
+                "modes": ["mtp"], "concurrency": [1, 2, 4, 6, 8],
+                "context": 4096, "output_tokens": 128,
+                "metric": "tok/s", "better": "higher",
+                "prompt_tokens": 2048, "workload": "prose",
+                "prefill_first": True,
+            },
+            "loading": {
+                "title": "Loading time", "per_variant": False,
+                "context": 262144, "sessions": 1, "repetitions": 1,
+                "metric": "seconds", "better": "lower", "rows": "variants",
+            },
+            "memory": {
+                "title": "Memory", "per_variant": False,
+                "context": 133121, "metric": "GiB", "better": "lower",
+                "mode": "ar",
+                "workloads": [
+                    {"id": "pp2048 + tg128", "depth": 0,
+                     "prompt_tokens": 2048, "output_tokens": 128},
+                    {"id": "16K prefix, pp4096 + tg128", "depth": 16384,
+                     "prompt_tokens": 4096, "output_tokens": 128},
+                ],
+            },
+        },
+    })
+
+
 with tempfile.TemporaryDirectory() as directory:
-    config = load_config(ROOT, "qwen3.8-flash-next")
+    config = speculative_config("qwen3.8-flash-next")
     config.artifacts_override = Path(directory)
     config.files = {"gguf": {"default": Path(__file__)}}
     session = Session(
@@ -1057,7 +1196,7 @@ with tempfile.TemporaryDirectory() as directory:
 # A model without a speculative mode omits the block: its loading table
 # loads autoregressively and its cards still render.
 with tempfile.TemporaryDirectory() as directory:
-    config = load_config(ROOT, "qwen3.8-flash-next")
+    config = speculative_config("qwen3.8-flash-next")
     del config.data["speculative"]
     config.artifacts_override = Path(directory)
     config.files = {"gguf": {"default": Path(__file__)}}
@@ -1083,7 +1222,7 @@ with tempfile.TemporaryDirectory() as directory:
 
 # Single-user d0 and concurrency C1 must send the same pp2048 prompt.
 with tempfile.TemporaryDirectory() as directory:
-    config = load_config(ROOT, "qwen3.8-flash-next")
+    config = speculative_config("qwen3.8-flash-next")
     config.artifacts_override = Path(directory)
     config.files = {"gguf": {"default": Path(__file__)}}
     table = config.table("multi-ar")
@@ -1221,7 +1360,7 @@ with tempfile.TemporaryDirectory() as directory:
           "the artifact records the prefill arithmetic control")
 
 # An AR-only benchmark must not require the optional MTP build on PATH.
-config = load_config(ROOT, "qwen3.8-flash-next")
+config = speculative_config("qwen3.8-flash-next")
 config.files = {"gguf": {"default": Path("target.gguf")}}
 session = Session(
     config, "reference", gufo_binary=Path("gufo"), reference_binary="llama-server",

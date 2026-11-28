@@ -95,8 +95,8 @@ small and self-contained:
 | File | Why |
 |---|---|
 | `src/core/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization upstream does not have. |
-| `src/ext/text.hpp` | A `prefill_grid_tokens` capability, so a model whose prefill chunks are wider than the default aligns its checkpoints to them. Upstream hardcodes 2048. The dialect contract also carries the per-argument and per-call scan offsets the recovery path needs. |
-| `src/cli/serve/text_model_runner.cpp` | Consumes that capability. |
+| `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
+| `src/cli/serve/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. |
 | `src/cli/serve/openai_chat.cpp` | The Laguna parser reaches the model's scanner through the dialect contract instead of naming the model. |
 | `src/models/qwen/hip/dflash.hpp`, `src/models/qwen/hip/dflash/{executor.cpp,model.cpp}` | Device-side target-context injection, a rewind of the injected frontier, a persistent snapshot of that frontier, and a creation overload for a target that is not a `QwenGpuModel`. |
 | `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 support, which upstream dropped. The Laguna drafter is a v1 model. |

@@ -44,6 +44,18 @@ int main() {
             "second argument");
     }
     Check(scan.end == text.size(), "scan consumed the call");
+    Check(scan.progress == text.size(), "complete call resumes after its end");
+    // Recovery from a rejected argument resumes after that argument's closing
+    // tag, so the scan does not replay the arguments it already accepted.
+    const auto closing = std::string_view("</arg_value>");
+    if (call.arguments.size() == 2) {
+      Check(call.arguments[0].progress ==
+                text.find(closing) + closing.size(),
+            "first argument progress is its closing tag");
+      Check(call.arguments[1].progress ==
+                text.size() - LagunaToolSyntax::kCallClose.size(),
+            "last argument progress stops before the closing call tag");
+    }
   }
 
   {
@@ -64,6 +76,33 @@ int main() {
             call.arguments[0].name == "good" && call.arguments[0].value == "ok",
             "the well-formed argument is intact");
       }
+      // A value cut off by the next key is malformed, not unfinished: the
+      // scan resumes at that key so recovery can read the rest of the call.
+      Check(!call.unfinished.has_value(),
+            "a value cut off by the next key is not unfinished");
+      Check(scan.progress == text.find("<arg_key>path</arg_key>"),
+            "malformed value resumes at the next argument key");
+    }
+  }
+
+  {
+    // A value that runs to the end of the scanned text is unfinished: the
+    // argument reports every byte it consumed, and so does the scan.
+    const std::string text =
+        "<tool_call>f<arg_key>operation</arg_key><arg_value>partial";
+    const auto scan = laguna::ScanLagunaToolCall(text);
+    Check(scan.matched && scan.call.has_value(), "unfinished value matched");
+    if (scan.call) {
+      Check(!scan.call->complete, "unfinished value is not complete");
+      Check(scan.call->arguments.empty(),
+            "an unfinished value yields no accepted argument");
+      Check(scan.call->unfinished.has_value() &&
+                scan.call->unfinished->name == "operation" &&
+                scan.call->unfinished->value == "partial",
+            "unfinished argument keeps the bytes it read");
+      Check(scan.call->unfinished->progress == text.size() &&
+                scan.progress == text.size(),
+            "unfinished argument and scan report every consumed byte");
     }
   }
 

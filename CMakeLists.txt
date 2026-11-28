@@ -90,27 +90,38 @@ endif()
 if(DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
   list(PREPEND _GUFO_XRT_PREFIXES "$ENV{XILINX_XRT}")
 endif()
+# XRT is optional: it is the only dependency of the NPU module, and a host
+# without an NPU has no reason to install it. Without XRT the build omits that
+# module, and NPU probing reports no device; everything else is unaffected.
 find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
-  HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include REQUIRED)
+  HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include)
 if(WIN32)
   find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
-  add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
 else()
   # Production XRT is dynamically linked; do not fall back to a static archive.
   set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
   set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
   find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
   set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
   unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
-  add_library(XRT::xrt_coreutil SHARED IMPORTED)
 endif()
-set_target_properties(XRT::xrt_coreutil PROPERTIES
-  IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIBRARY}"
-  INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
-if(NOT WIN32)
-  set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
+if(GUFO_XRT_INCLUDE_DIR AND GUFO_XRT_COREUTIL_LIBRARY)
+  if(WIN32)
+    add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+  else()
+    add_library(XRT::xrt_coreutil SHARED IMPORTED)
+  endif()
+  set_target_properties(XRT::xrt_coreutil PROPERTIES
+    IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
+  if(NOT WIN32)
+    set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
+  endif()
+  message(STATUS "gufo: NPU acceleration enabled (XRT at ${GUFO_XRT_INCLUDE_DIR})")
+else()
+  message(STATUS "gufo: XRT not found, building without NPU acceleration")
 endif()
 unset(_GUFO_XRT_PREFIXES)
 unset(_GUFO_XRT_CONFIG_PREFIX)

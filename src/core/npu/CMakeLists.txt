@@ -9,7 +9,11 @@ add_library(gufo_npu STATIC common.cpp xrt.cpp q8_gemm.cpp bfp_gemm.cpp host_ops
 target_include_directories(gufo_npu PRIVATE ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_npu PUBLIC cxx_std_20)
 target_link_libraries(gufo_npu PUBLIC gufo_platform)
-if(WIN32)
+# XRT is optional; without it there is no backend module to load, and probing
+# reports no device.
+if(NOT TARGET XRT::xrt_coreutil)
+  # Nothing to build: the runtime reports an absent NPU.
+elseif(WIN32)
   # Use the xrt_coreutil.dll the NPU driver installs in System32; a copy
   # beside gufo.exe cannot find the driver's device shim. Delay-loaded, so
   # Gufo starts without the driver (xrt_load.hpp).

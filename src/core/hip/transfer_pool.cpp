@@ -35,16 +35,8 @@ struct TransferPoolState {
   std::size_t native_streams{};
   bool shared{};
   CopyEngine* engine{};
-  int priority{};
   std::atomic<bool> degraded{false};
   std::vector<Slot> slots;
-  /// Creates the lane's stream on first use. A HIP stream reserves a command
-  /// buffer in the device heap, and a pool sized for the worst case would hold
-  /// hundreds of megabytes that a server with a handful of sessions never
-  /// uses.
-  void EnsureLane(std::size_t index);
-  /// Creates the slot's event and fence on first use, for the same reason.
-  void EnsureSlot(std::size_t index);
   ~TransferPoolState() {
     for (std::size_t i = 0; i < native_streams; ++i) {
       if (lanes[i].stream) {
@@ -344,32 +336,27 @@ TransferPool::TransferPool(std::size_t capacity, std::size_t native_streams,
   state->native_streams = native_streams;
   state->shared = native_streams < capacity;
   state->engine = engine;
-  state->priority = priority;
   state->slots.resize(capacity);
-  state_ = std::move(state);
-}
-
-void detail::TransferPoolState::EnsureLane(std::size_t index) {
-  auto& lane = lanes[index];
-  if (lane.stream)
-    return;
-  Check(priority == 0
-            ? hipStreamCreateWithFlags(&lane.stream, hipStreamNonBlocking)
-            : hipStreamCreateWithPriority(&lane.stream, hipStreamNonBlocking,
-                                          priority));
-}
-
-void detail::TransferPoolState::EnsureSlot(std::size_t index) {
-  auto& slot = slots[index];
-  if (slot.event == nullptr) {
+  // One stream per lane (a shared pool has fewer lanes than slots) and one
+  // event and fence per slot: a handful of streams, not one per session.
+  for (std::size_t i = 0; i < capacity; ++i) {
+    // Keep the creation order so a partial failure is cleaned by state
+    // ownership whether it leaves a stream or only events.
+    if (i < native_streams)
+      Check(priority == 0
+                ? hipStreamCreateWithFlags(&state->lanes[i].stream,
+                                           hipStreamNonBlocking)
+                : hipStreamCreateWithPriority(&state->lanes[i].stream,
+                                              hipStreamNonBlocking, priority));
     const unsigned flags =
-        hipEventDisableTiming | (shared ? hipEventReleaseToSystem : 0);
-    Check(hipEventCreateWithFlags(&slot.event, flags));
+        hipEventDisableTiming | (state->shared ? hipEventReleaseToSystem : 0);
+    Check(hipEventCreateWithFlags(&state->slots[i].event, flags));
+    if (engine) {
+      state->slots[i].fence = engine->CreateFence();
+      state->slots[i].has_fence = true;
+    }
   }
-  if (engine != nullptr && !slot.has_fence) {
-    slot.fence = engine->CreateFence();
-    slot.has_fence = true;
-  }
+  state_ = std::move(state);
 }
 bool TransferPool::HasEngine() const noexcept {
   return state_->engine != nullptr;
@@ -382,8 +369,6 @@ std::unique_ptr<TransferStream> TransferPool::TryAcquire(bool on_engine) {
       continue;
     if (slot.busy)
       continue;
-    state_->EnsureLane(i % state_->native_streams);
-    state_->EnsureSlot(i);
     auto lease = std::make_shared<detail::TransferLease>(state_, i);
     // An unclaimed lease has no return-to-pool action on allocation failure.
     auto stream = std::unique_ptr<TransferStream>(new TransferStream(lease));

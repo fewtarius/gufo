@@ -82,5 +82,45 @@ int main() {
                   json::Value(actual).dump().c_str());
     }
   }
+
+  // A tool the client sent without a description renders without one. The
+  // artifact's template writes `tool | tojson`, so an invented
+  // `"description": ""` is a function the model reads as uncallable and never
+  // calls. Both the request's own tool JSON and the rebuilt fallback are
+  // checked, because the prompt path uses whichever one the host filled in.
+  {
+    const std::string parameters =
+        R"({"type":"object","properties":{"value":{"type":"string"}},)"
+        R"("required":["value"],"additionalProperties":false})";
+    laguna::ChatMessage message;
+    message.role = "user";
+    message.content = "Call record_0.";
+    for (const bool defined : {true, false}) {
+      laguna::ChatTool tool;
+      tool.name = "record_0";
+      tool.parameters_json = parameters;
+      if (defined) {
+        tool.definition_json =
+            R"({"type":"function","function":{"name":"record_0",)"
+            R"("parameters":)" +
+            parameters + "}}";
+      }
+      laguna::ChatTemplateOptions options;
+      options.tools.push_back(tool);
+      const auto actual = laguna::RenderPrompt({message}, options);
+      const bool named =
+          actual.find("\"name\": \"record_0\"") != std::string::npos;
+      const bool invented =
+          actual.find("\"description\": \"\"") != std::string::npos;
+      const bool ok = named && !invented;
+      std::printf("%-28s %s\n",
+                  defined ? "tool: request JSON" : "tool: rebuilt fallback",
+                  ok ? "OK" : "FAIL");
+      if (!ok) {
+        ++failures;
+        std::printf("  actual: %s\n", json::Value(actual).dump().c_str());
+      }
+    }
+  }
   return failures == 0 ? 0 : 1;
 }

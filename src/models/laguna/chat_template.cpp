@@ -30,14 +30,28 @@ std::string PythonJson(std::string_view text) {
 }
 
 // The tool object the template's `tool | tojson` writes.
+//
+// The request's own JSON is authoritative. The artifact's template renders
+// `tool | tojson` of the object it was given, so a member the client omitted
+// stays omitted and the members it sent keep their order. Rebuilding the
+// object instead would invent `"description": ""` for a client that sent no
+// description, and the model reads an empty description as a function it
+// cannot call.
 std::string ToolJson(const ChatTool& tool) {
+  if (!tool.definition_json.empty()) {
+    return PythonJson(tool.definition_json);
+  }
   std::string out =
       "{\"type\": \"function\", \"function\": {\"name\": " +
-      json::Value(tool.name).tojson() +
-      ", \"description\": " + json::Value(tool.description).tojson() +
-      ", \"parameters\": " +
-      PythonJson(tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
-      "}}";
+      json::Value(tool.name).tojson();
+  // Only the members the caller actually filled in, as the template would
+  // omit them.
+  if (!tool.description.empty()) {
+    out += ", \"description\": " + json::Value(tool.description).tojson();
+  }
+  out += ", \"parameters\": " +
+         PythonJson(tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
+         "}}";
   return out;
 }
 

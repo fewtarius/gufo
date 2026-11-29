@@ -421,7 +421,8 @@ public:
     chat_options.tools.reserve(request.tools.size());
     for (const auto& tool : request.tools) {
       chat_options.tools.push_back(
-          {tool.name, tool.description, tool.parameters_json});
+          {tool.name, tool.description, tool.parameters_json,
+           tool.definition_json});
     }
     tokenization::TokenizerOptions options;
     options.parse_special_tokens = true;

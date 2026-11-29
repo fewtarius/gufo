@@ -43,6 +43,10 @@ struct ChatTool {
   std::string name;
   std::string description;
   std::string parameters_json{"{}"};
+  /// The request's own tool object, `{"type": "function", "function": ...}`.
+  /// The artifact's template renders `tool | tojson` of what the client sent,
+  /// so this is what the prompt gives the model when it is set.
+  std::string definition_json;
 };
 
 struct ChatTemplateOptions {

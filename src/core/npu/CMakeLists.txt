@@ -9,9 +9,9 @@ add_library(gufo_npu STATIC common.cpp xrt.cpp q8_gemm.cpp bfp_gemm.cpp host_ops
 target_include_directories(gufo_npu PRIVATE ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_npu PUBLIC cxx_std_20)
 target_link_libraries(gufo_npu PUBLIC gufo_platform)
-# XRT is optional; without it there is no backend module to load, and probing
-# reports no device.
-if(NOT TARGET XRT::xrt_coreutil)
+# A GPU-only tree (GUFO_ENABLE_NPU=OFF) builds no backend module to load, and
+# probing reports no device.
+if(NOT GUFO_ENABLE_NPU)
   # Nothing to build: the runtime reports an absent NPU.
 elseif(WIN32)
   # Use the xrt_coreutil.dll the NPU driver installs in System32; a copy

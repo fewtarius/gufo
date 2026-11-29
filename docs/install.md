@@ -170,8 +170,9 @@ cmake --install build/release
 - Add `-DGUFO_EXTENSIONS_FROM_LOCK=ON` to build only the official extensions,
   as releases do, or `-DGUFO_EXTENSIONS=<list>` to choose; each extension
   needs only its own libraries.
-- XRT has no distribution package and is optional: without it the build omits
-  the NPU module, and `gufo` runs on the GPU. Build XRT with its plugin from
+- XRT has no distribution package and the build requires it, as upstream does.
+  A tree that runs only GPU models configures with `-DGUFO_ENABLE_NPU=OFF`,
+  which omits the NPU module; `gufo` then runs on the GPU alone. Build XRT with its plugin from
   [xdna-driver](https://github.com/amd/xdna-driver), which installs to
   `/opt/xilinx/xrt`; for another prefix, set `XILINX_XRT` to it. The Nix build
   pins the pair in [`.devops/nix/xrt`](../.devops/nix/xrt/default.nix).

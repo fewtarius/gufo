@@ -90,9 +90,13 @@ endif()
 if(DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
   list(PREPEND _GUFO_XRT_PREFIXES "$ENV{XILINX_XRT}")
 endif()
-# XRT is optional: it is the only dependency of the NPU module, and a host
-# without an NPU has no reason to install it. Without XRT the build omits that
-# module, and NPU probing reports no device; everything else is unaffected.
+# The NPU module is part of the build by default, as upstream requires, so a
+# tree without XRT fails here instead of silently shipping without NPU
+# support. A host that runs only GPU models (this fork's Laguna and
+# Qwen3.6-35B-A3B among them) configures with -DGUFO_ENABLE_NPU=OFF, which
+# omits the module; NPU probing then reports no device and nothing else
+# changes.
+option(GUFO_ENABLE_NPU "Build the NPU module (requires XRT)" ON)
 find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
   HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include)
 if(WIN32)
@@ -120,8 +124,14 @@ if(GUFO_XRT_INCLUDE_DIR AND GUFO_XRT_COREUTIL_LIBRARY)
     set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
   endif()
   message(STATUS "gufo: NPU acceleration enabled (XRT at ${GUFO_XRT_INCLUDE_DIR})")
+elseif(GUFO_ENABLE_NPU)
+  message(FATAL_ERROR
+    "XRT was not found, and GUFO_ENABLE_NPU is ON. Build XRT with its "
+    "amdxdna plugin from https://github.com/amd/xdna-driver (it installs to "
+    "/opt/xilinx/xrt; set XILINX_XRT for another prefix), or configure with "
+    "-DGUFO_ENABLE_NPU=OFF to build a GPU-only tree.")
 else()
-  message(STATUS "gufo: XRT not found, building without NPU acceleration")
+  message(STATUS "gufo: NPU disabled (GUFO_ENABLE_NPU=OFF), GPU only")
 endif()
 unset(_GUFO_XRT_PREFIXES)
 unset(_GUFO_XRT_CONFIG_PREFIX)

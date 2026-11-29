@@ -107,7 +107,7 @@ small and self-contained:
 | `src/models/qwen/extension.cmake`, `extension.json` | Lists `qwen38_flash_next` in `depends` and links that extension's two exports. |
 | `src/models/qwen/hip/arena.cpp` | The q8_0 plane lives in upstream's page-backed state region, so `d_attention_kv_q8` points into it instead of its own allocation; the plane geometry is shared by the snapshot copies; a purely recurrent model declares and snapshots no plane. |
 | `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
-| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and fixes to upstream's own link errors (see below). XRT is found when present instead of required, so a host without an NPU builds no NPU module and runs on the GPU. |
+| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and fixes to upstream's own link errors (see below). XRT stays required by default, as upstream has it; `-DGUFO_ENABLE_NPU=OFF` builds a GPU-only tree for the fork's GPU models, which the test presets set. |
 | `tests/models/deepseek_v4_flash/CMakeLists.txt` | A fix to upstream's own link error. |
 | `tests/models/qwen27b/serving_test.cpp` | A fix to upstream's own API drift. |
 

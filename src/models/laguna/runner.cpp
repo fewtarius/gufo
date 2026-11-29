@@ -342,6 +342,16 @@ public:
                 .multi_token_decode = max_draft_tokens_ != 0,
                 .prefix_reuse = true,
             },
+        // One pass covers 4096 prompt tokens, the bucket the routed expert
+        // GEMM tiles without padding, so a peer's decode round runs between
+        // passes instead of waiting out the whole prefill. The engine does not
+        // split a pass into layer groups.
+        .scheduling =
+            TextSchedulingProfile{
+                .pass_tokens = std::min<std::size_t>(max_context_, 4096),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 

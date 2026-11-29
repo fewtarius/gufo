@@ -698,9 +698,6 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   snapshot->max_context_ = max_context_;
   snapshot->valid_context_ = valid_context;
   snapshot->kv_storage_ = policy_.kv_cache_storage;
-  // Reading the live plane needs its rows mapped; the restore side does the
-  // same before it writes them.
-  EnsureKvRows(valid_context);
   snapshot->recurrent_state_storage_ = policy_.recurrent_state_storage;
   snapshot->kv_elements_per_plane_ = CheckedMultiply(
       CheckedMultiply(snapshot->attention_layers_, valid_context),

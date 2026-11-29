@@ -103,7 +103,11 @@ small and self-contained:
 | `src/families/qwen/kernels/dflash_kernels.{hpp,hip}` | The v1 attention gate and the per-tap RMSNorm. |
 | `src/families/qwen/text/tokenizer.{hpp,cpp}` | The Laguna control tokens and the Laguna pre-tokenizer, both of which upstream's tokenizer rewrite dropped. |
 | `src/models/qwen38_flash_next/kernels/rocm/**` | The richer MMQ surface the Laguna engine uses, the paired routed gate/up GEMM with a selectable tile width, and the routed GEMM tile widths the Laguna experts ask for. |
-| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and fixes to upstream's own link errors (see below). |
+| `src/models/qwen38_flash_next/extension.cmake`, `extension.json` | The MMQ kernel library is declared as an extension target and exported as `gufo::qwen38_flash_next_mmq`, because the Qwen and Laguna extensions link it and upstream's extension gate requires a declared dependency and a namespaced export. |
+| `src/models/qwen/extension.cmake`, `extension.json` | Lists `qwen38_flash_next` in `depends` and links that extension's two exports. |
+| `src/models/qwen/hip/arena.cpp` | The q8_0 plane lives in upstream's page-backed state region, so `d_attention_kv_q8` points into it instead of its own allocation; the plane geometry is shared by the snapshot copies; a purely recurrent model declares and snapshots no plane. |
+| `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
+| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and fixes to upstream's own link errors (see below). XRT is found when present instead of required, so a host without an NPU builds no NPU module and runs on the GPU. |
 | `tests/models/deepseek_v4_flash/CMakeLists.txt` | A fix to upstream's own link error. |
 | `tests/models/qwen27b/serving_test.cpp` | A fix to upstream's own API drift. |
 

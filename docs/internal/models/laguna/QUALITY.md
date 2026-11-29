@@ -59,3 +59,10 @@ of them from the restored state.
 - The q8_0 KV cache has no measured KL divergence against F16 for this model. The
   codec contract is shared and cross-checked against its own upstream, but the
   per-model quality cost is unmeasured.
+
+- Tool calls need a description. The artifact's template renders `tool | tojson`
+  of what the client sent, and a function sent without a description is called
+  far less reliably under `tool_choice: "auto"`: the model answers in prose
+  instead ("I don't have access to a function called ...") for some names, on
+  the fork and on upstream's code alike, while `tool_choice: "required"` calls
+  it. Every client that builds tool definitions from a schema sends one.

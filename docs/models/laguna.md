@@ -114,3 +114,7 @@ reference in `src/models/laguna/reference.cpp` is the intended oracle, but no
 test wires it to the GPU path yet. Speculative decoding works from `gufo prompt`
 and `gufo serve`, on greedy and sampled requests. `gufo serve` reuses work
 through the component cache, so a repeated prompt continues from its own state.
+
+Serving caveats - tool descriptions, and how many sessions a cache suite
+needs - are in [the cache notes](../internal/models/laguna/CACHE.md) and
+[the quality report](../internal/models/laguna/QUALITY.md).

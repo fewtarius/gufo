@@ -622,6 +622,13 @@ checkpoints can shrink under a smaller budget, so it may take another step.
 LFM3 1.7B fills 268435456 bytes for `cache-bridge` and 134217728 for
 `cache-pressure`.
 
+`--sessions` defaults to 4. A model whose live state is large keeps no room for
+checkpoints at that count: Laguna's session is most of a gigabyte at 32768
+tokens, so the cache refuses every capture with
+`event=capture_refused reason=byte_capacity` and the cache suites report misses.
+Pass `--sessions 1` (or 2) in the server command for those models; the runner
+keeps an explicit value.
+
 Each invocation tests **one model and one mode**. Model-specific changes need
 only the affected target/modes. For shared text changes, run the affected suites
 once per row/mode below; no full benchmark sweep is needed.

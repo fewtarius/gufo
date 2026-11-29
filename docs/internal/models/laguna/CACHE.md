@@ -115,3 +115,13 @@ the KV format and the achieved occupancy.
   prefill in the runs above, but it does not overlap with other work.
 - The SWA rings are one private component rather than a `kWindowRows`
   component, because a ring wraps and the row API takes a contiguous range.
+
+## Session count
+
+One checkpoint is most of a gigabyte at a long context, so the cache needs
+several times a session's live state to keep checkpoints beside it. Four
+sessions at 32768 tokens on a 128 GiB host leave no room, and every capture is
+refused (`event=capture_refused reason=byte_capacity`), which shows up as a
+cache miss on the next request. `--sessions 1` or `2`, or a shorter context,
+leaves room. A single session at 32768 tokens keeps checkpoints and restores
+them after an edit.

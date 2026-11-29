@@ -108,6 +108,9 @@ void TestArenaRestoresOnlyMutableRecurrentState() {
   HIP_CHECK(hipMemcpy(arena.d_ssm_deltanet_state, deltanet_initial.data(),
                       deltanet_initial.size() * sizeof(float),
                       hipMemcpyHostToDevice));
+  // The K/V region is mapped as positions are written; this test writes the
+  // plane directly instead of running a pass.
+  arena.EnsureKvRows(static_cast<std::uint32_t>(config.context_length));
   HIP_CHECK(hipMemcpy(arena.d_kv_cache, kv_initial.data(),
                       kv_initial.size() * sizeof(float),
                       hipMemcpyHostToDevice));

@@ -569,6 +569,9 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   gufo::mem::StateDeclaration state(kKvTileRows);
   const std::size_t planes =
       CheckedMultiply(2, config.FullAttentionLayerCount());
+  // A purely recurrent model has no K/V plane to declare.
+  if (planes == 0)
+    return state;
   // The canonical FP16 and q8_0 planes are token-major: one segment per
   // plane, and a row holds the whole K/V width in its storage format. The
   // FP32 reference plane is head-major.
@@ -695,6 +698,9 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   snapshot->max_context_ = max_context_;
   snapshot->valid_context_ = valid_context;
   snapshot->kv_storage_ = policy_.kv_cache_storage;
+  // Reading the live plane needs its rows mapped; the restore side does the
+  // same before it writes them.
+  EnsureKvRows(valid_context);
   snapshot->recurrent_state_storage_ = policy_.recurrent_state_storage;
   snapshot->kv_elements_per_plane_ = CheckedMultiply(
       CheckedMultiply(snapshot->attention_layers_, valid_context),
@@ -1029,13 +1035,17 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (!state_)
       throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
     account_ = state_->account();
-    kv_region_ = state_->region(0);
-    if (policy_.UsesFp16AttentionKv())
-      d_attention_kv_f16 = kv_region_->data();
-    else if (policy_.UsesQ8AttentionKv())
-      d_attention_kv_q8 = kv_region_->data();
-    else
-      d_kv_cache = static_cast<float*>(kv_region_->data());
+    // A purely recurrent model declares no K/V plane, so there is no region
+    // to own and nothing to grow. Its cache pointer stays null.
+    if (account_ != nullptr) {
+      kv_region_ = state_->region(0);
+      if (policy_.UsesFp16AttentionKv())
+        d_attention_kv_f16 = kv_region_->data();
+      else if (policy_.UsesQ8AttentionKv())
+        d_attention_kv_q8 = kv_region_->data();
+      else
+        d_kv_cache = static_cast<float*>(kv_region_->data());
+    }
 
     const std::size_t total_conv =
         num_layers * ssm_qkv_size * config_.ssm_conv_kernel;

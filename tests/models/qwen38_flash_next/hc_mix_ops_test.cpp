@@ -28,6 +28,39 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
+// Host-pinned storage for an output the test reads back and compares. Reading a
+// device allocation back was unreliable on this UMA part: the download sometimes
+// returned contents a kernel had already replaced, and the symptom moved to a
+// different side output when one buffer's allocation changed, while atomic
+// counters in both writers showed every element stored exactly once. Pinned
+// memory is the memory the GPU wrote, so the comparison sees the arithmetic
+// instead of the copy path.
+template <typename V>
+class HipHostBuffer {
+public:
+  explicit HipHostBuffer(std::size_t count) : count_(count) {
+    void* allocation = nullptr;
+    CheckHip(hipHostMalloc(&allocation, bytes(), hipHostMallocDefault),
+             "hipHostMalloc");
+    data_ = static_cast<V*>(allocation);
+  }
+  ~HipHostBuffer() {
+    if (data_ != nullptr) {
+      (void)hipFreeHost(data_);
+    }
+  }
+
+  HipHostBuffer(const HipHostBuffer&) = delete;
+  HipHostBuffer& operator=(const HipHostBuffer&) = delete;
+
+  [[nodiscard]] V* get() noexcept { return data_; }
+  [[nodiscard]] std::size_t bytes() const noexcept { return count_ * sizeof(V); }
+
+private:
+  V* data_{nullptr};
+  std::size_t count_{0};
+};
+
 template<typename T>
 class HipBuffer {
 public:
@@ -123,9 +156,9 @@ void CheckFusedProjection(std::uint32_t tokens) {
   HipBuffer<__half> d_low(low.size()), d_norm(norm.size());
   HipBuffer<float> d_inject_w(kStreams * kDim);
   HipBuffer<float> d_gate(norm.size()), d_ref(mixed_count), d_out(mixed_count);
-  HipBuffer<__half> d_ref_half(mixed_count), d_out_half(mixed_count);
-  HipBuffer<std::uint8_t> d_ref_q8(q8_bytes), d_out_q8(q8_bytes);
-  HipBuffer<float> d_ref_inject(inject_count), d_out_inject(inject_count);
+  HipHostBuffer<__half> d_ref_half(mixed_count), d_out_half(mixed_count);
+  HipHostBuffer<std::uint8_t> d_ref_q8(q8_bytes), d_out_q8(q8_bytes);
+  HipHostBuffer<float> d_ref_inject(inject_count), d_out_inject(inject_count);
   CheckHip(hipMemcpy(d_up.get(), weights.data(), d_up.bytes(),
                      hipMemcpyHostToDevice),
            "up weights");

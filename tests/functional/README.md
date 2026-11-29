@@ -622,12 +622,17 @@ checkpoints can shrink under a smaller budget, so it may take another step.
 LFM3 1.7B fills 268435456 bytes for `cache-bridge` and 134217728 for
 `cache-pressure`.
 
-`--sessions` defaults to 4. A model whose live state is large keeps no room for
-checkpoints at that count: Laguna's session is most of a gigabyte at 32768
-tokens, so the cache refuses every capture with
-`event=capture_refused reason=byte_capacity` and the cache suites report misses.
-Pass `--sessions 1` (or 2) in the server command for those models; the runner
-keeps an explicit value.
+`--sessions` defaults to 4, and a pressure suite needs a `--cache-ram-bytes`,
+unless the model declares what it needs. `model_defaults.py` holds those
+values per GGUF architecture, and the runner applies them only where the server
+command states nothing, recording whatever it applied in the report's command.
+Laguna declares one session and a 2.5 GB budget: its session is most of a
+gigabyte at 32768 tokens, so four sessions leave the cache no room and every
+capture is refused with `event=capture_refused reason=byte_capacity`, which the
+cache suites then report as misses. An explicit flag always wins, so a run can
+still override a declaration. A model absent from that table keeps the old
+contract, and a pressure suite without a budget in the command is refused before
+the server starts.
 
 Each invocation tests **one model and one mode**. Model-specific changes need
 only the affected target/modes. For shared text changes, run the affected suites

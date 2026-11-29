@@ -37,11 +37,32 @@ import cache_persist
 from cache_growth import check_cache_growth
 from cache_depth import check_cache_depth
 from cache_rotation import check_cache_rotation, check_snapshot_budget, host_available_bytes
+import model_defaults
 from server_metrics import (COUNTERS, TYPES, PROMPT, GENERATED, PROCESSING,
                             CACHED, MAX_SEQUENCE, DRAFT_ROUNDS, DRAFTS, ACCEPTED, PROMPT_SECONDS,
                             GENERATED_SECONDS, KV_USAGE, assert_slots,
                             parse_metrics, assert_accounting, validate_metrics_report,
                             PROMPT_BUDGET, PROMPT_RESERVED, PROMPT_AVAILABLE)
+
+
+class ServerStarted(BaseException):
+    """Raised by a patched `server` to stop the runner once it has a command.
+
+    It derives from BaseException because the runner catches Exception around
+    the whole run and records it as a failed suite, which would hide the
+    command this test is inspecting.
+    """
+
+
+def write_gguf(path, architecture):
+    """A GGUF header holding nothing but `general.architecture`."""
+    import struct
+    key = b"general.architecture"
+    value = architecture.encode()
+    path.write_bytes(b"".join((
+        b"GGUF", struct.pack("<I", 3), struct.pack("<Q", 0), struct.pack("<Q", 1),
+        struct.pack("<Q", len(key)), key, struct.pack("<I", 8),
+        struct.pack("<Q", len(value)), value)))
 
 
 class FunctionalRunnerTest(unittest.TestCase):
@@ -293,6 +314,81 @@ class FunctionalRunnerTest(unittest.TestCase):
                 functional.main()
             self.assertEqual(error.exception.code, 2)
             start.assert_not_called()
+
+    def start_and_capture(self, directory, suites, extra, model):
+        """Run the runner with a patched server and return the command it built."""
+        argv = ["run.py", "--output", str(Path(directory) / "out"),
+                "--sampling-preset", "provider", "--suite", suites,
+                "--record-baseline", "--", "gufo", "serve", "llm",
+                "--model", str(model), "--context", "32768", *extra]
+        captured = {}
+
+        def start(command, log_path, startup_timeout, environment=None):
+            captured["command"] = list(command)
+            raise ServerStarted
+
+        with patch.object(sys, "argv", argv), \
+                patch.object(functional, "server", start), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(ServerStarted):
+            functional.main()
+        return captured["command"]
+
+    def test_model_defaults_supply_the_session_count_and_cache_budget(self):
+        # Laguna holds most of a gigabyte per checkpoint, so four sessions on a
+        # 128 GiB host leave the cache no room to capture anything and the cache
+        # suites report misses that are about the budget. The declared values
+        # apply where the caller states nothing.
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "laguna.gguf"
+            write_gguf(model, "laguna")
+            command = self.start_and_capture(directory, "cache-pressure", [], model)
+        self.assertEqual(functional.option(command, "--sessions"), "1")
+        self.assertEqual(functional.option(command, "--cache-ram-bytes"), "2500000000")
+
+    def test_model_defaults_leave_a_stated_flag_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "laguna.gguf"
+            write_gguf(model, "laguna")
+            command = self.start_and_capture(
+                directory, "cache-pressure",
+                ["--sessions", "2", "--cache-ram-bytes", "123456"], model)
+        self.assertEqual(functional.option(command, "--sessions"), "2")
+        self.assertEqual(functional.option(command, "--cache-ram-bytes"), "123456")
+
+    def test_undeclared_model_still_requires_a_cache_budget(self):
+        # A model that declares nothing keeps the old contract: the caller says
+        # what the pressure suites get, rather than the harness guessing.
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "qwen.gguf"
+            write_gguf(model, "qwen35")
+            argv = ["run.py", "--output", str(Path(directory) / "out"),
+                    "--sampling-preset", "provider", "--suite", "cache-pressure",
+                    "--record-baseline", "--", "gufo", "serve", "llm",
+                    "--model", str(model), "--context", "32768"]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(functional, "server") as start, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                functional.main()
+            self.assertEqual(error.exception.code, 2)
+            start.assert_not_called()
+
+    def test_model_architecture_reader_ignores_what_it_cannot_read(self):
+        self.assertIsNone(model_defaults.architecture(Path("/nonexistent.gguf")))
+        self.assertIsNone(model_defaults.architecture(None))
+        with tempfile.TemporaryDirectory() as directory:
+            foreign = Path(directory) / "foreign.gguf"
+            foreign.write_bytes(b"NOTAGGUF" * 4)
+            self.assertIsNone(model_defaults.architecture(foreign))
+            truncated = Path(directory) / "truncated.gguf"
+            truncated.write_bytes(b"GGUF" + b"\x03\x00\x00\x00")
+            self.assertIsNone(model_defaults.architecture(truncated))
+            read = Path(directory) / "read.gguf"
+            write_gguf(read, "laguna")
+            self.assertEqual(model_defaults.architecture(read), "laguna")
+            self.assertEqual(model_defaults.defaults_for(read)["sessions"], 1)
+            self.assertEqual(model_defaults.defaults_for(Path(directory) / "absent.gguf"), {})
 
     def test_image_inputs_cover_real_formats_and_require_the_correct_color(self):
         def image(color):

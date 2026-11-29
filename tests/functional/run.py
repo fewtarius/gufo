@@ -28,6 +28,7 @@ import time
 import traceback
 import zlib
 from metrics import compare, comparison_status, join_server_timings, timing_measurement
+from model_defaults import defaults_for, model_file
 from suites import INCLUDED_IN, MIN_CONTEXT, NEEDS_CACHE_RAM, NOT_IN_ALL, SUITES, VISION
 
 TESTS = Path(__file__).resolve().parent
@@ -301,6 +302,9 @@ def main():
             parser.error(f"the test runner owns {reserved}; omit it from the server command")
     if set(args.suite) & set(VISION) and option(command, "--mmproj") is None:
         parser.error("image-inputs, image-count, tool-images, and image-detail require --mmproj in the server command")
+    # What the model itself needs, applied where the command states nothing.
+    model_path = model_file(command, option)
+    model_values = defaults_for(model_path)
     selected = args.suite
     if "all" in selected:
         if len(selected) != 1:
@@ -315,15 +319,24 @@ def main():
     try:
         pressure = [suite for suite in NEEDS_CACHE_RAM if suite in selected]
         if pressure and option(command, "--cache-ram-bytes") is None:
-            raise ValueError(f"{' and '.join(pressure)} require --cache-ram-bytes in the server "
-                             "command, small enough that their background requests fill it")
+            budget = model_values.get("cache_ram_bytes")
+            if budget is None:
+                raise ValueError(f"{' and '.join(pressure)} require --cache-ram-bytes in the server "
+                                 "command, small enough that their background requests fill it")
+            # The model declares what its checkpoints need; say so, because the
+            # budget it picked is a property of the weights, not of the suite.
+            label = model_path.name if model_path else "model"
+            print(f"{label}: using --cache-ram-bytes {budget} declared for this "
+                  f"model", file=sys.stderr, flush=True)
+            command += ["--cache-ram-bytes", str(budget)]
         if option(command, "--context") is not None and \
                 int(option(command, "--context")) < context_needed:
             raise ValueError(", ".join(f"{suite} needs --context {MIN_CONTEXT[suite]}"
                                        for suite in selected
                                        if MIN_CONTEXT.get(suite, 0) > int(option(command, "--context"))))
         overrides = sampling_overrides(command)
-        sessions = int(option(command, "--sessions", "4"))
+        sessions = int(option(command, "--sessions",
+                             str(model_values.get("sessions", 4))))
         if not 1 <= sessions <= 8:
             raise ValueError("use --sessions 1 through 8 for functional checks")
         if args.startup_timeout <= 0 or args.suite_timeout <= 0:
@@ -346,7 +359,7 @@ def main():
         port = reserve.getsockname()[1]
     command = [command[0], "serve", "--host", "127.0.0.1", "--port", str(port),
                *command[2:]]
-    for flag, default in (("--sessions", "4"), ("--context", str(context_needed)),
+    for flag, default in (("--sessions", str(sessions)), ("--context", str(context_needed)),
                           ("--served-model-name", "functional-test"),
                           ("--max-pending-per-client", str(max(4, sessions)))):
         if option(command, flag) is None:

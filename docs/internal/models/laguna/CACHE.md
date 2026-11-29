@@ -122,6 +122,11 @@ One checkpoint is most of a gigabyte at a long context, so the cache needs
 several times a session's live state to keep checkpoints beside it. Four
 sessions at 32768 tokens on a 128 GiB host leave no room, and every capture is
 refused (`event=capture_refused reason=byte_capacity`), which shows up as a
-cache miss on the next request. `--sessions 1` or `2`, or a shorter context,
-leaves room. A single session at 32768 tokens keeps checkpoints and restores
-them after an edit.
+cache miss on the next request. One session, or a shorter context, leaves room:
+a single session at 32768 tokens keeps checkpoints and restores them after an
+edit, from the 2048-token grid as well as from the full prompt.
+
+`tests/functional/model_defaults.py` declares that for the functional harness,
+keyed by `general.architecture`, so `cache-edits` and `cache-pressure` run on
+Laguna without either flag. Serving outside the harness needs the same values
+stated on the command line.

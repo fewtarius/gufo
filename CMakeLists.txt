@@ -90,26 +90,36 @@ endif()
 if(DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
   list(PREPEND _GUFO_XRT_PREFIXES "$ENV{XILINX_XRT}")
 endif()
-# The NPU module is part of the build by default, as upstream requires, so a
-# tree without XRT fails here instead of silently shipping without NPU
-# support. A host that runs only GPU models (this fork's Laguna and
-# Qwen3.6-35B-A3B among them) configures with -DGUFO_ENABLE_NPU=OFF, which
-# omits the module; NPU probing then reports no device and nothing else
-# changes.
-option(GUFO_ENABLE_NPU "Build the NPU module (requires XRT)" ON)
-find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
-  HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include)
-if(WIN32)
-  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
-else()
-  # Production XRT is dynamically linked; do not fall back to a static archive.
-  set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
-  set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
-  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
-  set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
-  unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
+# XRT is the NPU module's only dependency, and no distribution packages it, so
+# the default is to build the module wherever XRT is present rather than to
+# require XRT of every host. This fork's own models run on the GPU: Laguna and
+# Qwen3.6-35B-A3B work on a machine with no NPU driver at all, and requiring
+# XRT to build them would lock out hosts that can run every model here. ON
+# restores upstream's stricter contract and fails the configure without XRT;
+# OFF skips the probe and builds a GPU-only tree.
+set(GUFO_ENABLE_NPU "AUTO" CACHE STRING
+  "Build the NPU module: AUTO (when XRT is found), ON (require XRT), or OFF")
+set_property(CACHE GUFO_ENABLE_NPU PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${GUFO_ENABLE_NPU}" _gufo_npu_mode)
+if(NOT _gufo_npu_mode MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR
+    "GUFO_ENABLE_NPU must be AUTO, ON or OFF; got '${GUFO_ENABLE_NPU}'")
+endif()
+if(NOT _gufo_npu_mode STREQUAL "OFF")
+  find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include)
+  if(WIN32)
+    find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+      HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
+  else()
+    # Production XRT is dynamically linked; do not fall back to a static archive.
+    set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
+    find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+      HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
+    unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
+  endif()
 endif()
 if(GUFO_XRT_INCLUDE_DIR AND GUFO_XRT_COREUTIL_LIBRARY)
   if(WIN32)
@@ -123,16 +133,24 @@ if(GUFO_XRT_INCLUDE_DIR AND GUFO_XRT_COREUTIL_LIBRARY)
   if(NOT WIN32)
     set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
   endif()
+  set(GUFO_NPU_ENABLED ON)
   message(STATUS "gufo: NPU acceleration enabled (XRT at ${GUFO_XRT_INCLUDE_DIR})")
-elseif(GUFO_ENABLE_NPU)
+elseif(_gufo_npu_mode STREQUAL "ON")
   message(FATAL_ERROR
-    "XRT was not found, and GUFO_ENABLE_NPU is ON. Build XRT with its "
+    "XRT was not found and GUFO_ENABLE_NPU=ON requires it. Build XRT with its "
     "amdxdna plugin from https://github.com/amd/xdna-driver (it installs to "
     "/opt/xilinx/xrt; set XILINX_XRT for another prefix), or configure with "
-    "-DGUFO_ENABLE_NPU=OFF to build a GPU-only tree.")
-else()
+    "-DGUFO_ENABLE_NPU=OFF for a GPU-only tree.")
+elseif(_gufo_npu_mode STREQUAL "OFF")
+  set(GUFO_NPU_ENABLED OFF)
   message(STATUS "gufo: NPU disabled (GUFO_ENABLE_NPU=OFF), GPU only")
+else()
+  set(GUFO_NPU_ENABLED OFF)
+  message(STATUS
+    "gufo: XRT not found, so the NPU module is skipped and the GPU is "
+    "unaffected (set -DGUFO_ENABLE_NPU=ON to require XRT)")
 endif()
+unset(_gufo_npu_mode)
 unset(_GUFO_XRT_PREFIXES)
 unset(_GUFO_XRT_CONFIG_PREFIX)
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING

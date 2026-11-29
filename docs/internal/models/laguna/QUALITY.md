@@ -66,3 +66,13 @@ of them from the restored state.
   instead ("I don't have access to a function called ...") for some names, on
   the fork and on upstream's code alike, while `tool_choice: "required"` calls
   it. Every client that builds tool definitions from a schema sends one.
+
+- **UI side requests get a label prefix.** Asked to reply with only `TITLE`,
+  Laguna answers `TITLE: Blue Lantern and Empty Shelf`; asked for only `TAGS`
+  it lists them after the label. The suite that checks this
+  (`pressure_ui_title`, `pressure_ui_tags`) expects the single word, which
+  Qwen3.8-27B returns. The rest of `cache-pressure` passes for Laguna once the
+  budget matches what its checkpoints publish (`--sessions 1` and
+  `--cache-ram-bytes` at about half the bytes 48 background requests publish).
+  Parse the first line or the value after the label rather than expecting an
+  exact reply.

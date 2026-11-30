@@ -1,8 +1,10 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <gufo/ext/experimental/dispatch_telemetry.hpp>
 #include <gufo/ext/experimental/hip_utils.hpp>
+#include <sstream>
 #include <stdexcept>
 
 #include "gufo/ext/experimental/hip_profile.hpp"
@@ -174,9 +176,185 @@ public:
     }
   }
 
+  /// Scan a whole row range, not just the row the sampler reads.
+  ///
+  /// A poisoned residual carries forward through every later layer, so the
+  /// first report with a non-finite value is the layer that produced it and
+  /// the rest only relay it. Scanning stops reporting after that layer, which
+  /// keeps the download to one chunk's worth of traffic per run.
+  void ReportRows(std::string_view phase, const float* device_base,
+                  std::size_t rows, std::size_t row_elements,
+                  std::uint32_t first_position, std::int32_t layer,
+                  hipStream_t stream) {
+    if (!on_ || poisoned_ || device_base == nullptr || rows == 0 ||
+        row_elements == 0) {
+      return;
+    }
+    const std::size_t elements = rows * row_elements;
+    host_.resize(elements);
+    if (hipStreamSynchronize(stream) != hipSuccess ||
+        hipMemcpy(host_.data(), device_base, elements * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      return;
+    }
+    std::size_t non_finite = 0;
+    std::size_t last_row_non_finite = 0;
+    std::size_t first_row = 0;
+    std::size_t first_element = 0;
+    float low = 0.0F;
+    float high = 0.0F;
+    bool any = false;
+    for (std::size_t row = 0; row < rows; ++row) {
+      for (std::size_t i = 0; i < row_elements; ++i) {
+        const float value = host_[(row * row_elements) + i];
+        if (!std::isfinite(value)) {
+          if (non_finite++ == 0) {
+            first_row = row;
+            first_element = i;
+          }
+          if (row + 1 == rows) {
+            ++last_row_non_finite;
+          }
+          continue;
+        }
+        if (!any) {
+          low = value;
+          high = value;
+          any = true;
+          continue;
+        }
+        low = std::min(low, value);
+        high = std::max(high, value);
+      }
+    }
+    if (non_finite != 0) {
+      poisoned_ = true;
+    }
+    {
+      const std::scoped_lock lock{detail::DispatchTelemetryOutputMutex()};
+      std::clog << "{\"component\":\"gufo.numeric\",\"event\":\"" << phase
+                << "\",\"layer\":" << layer << ",\"rows\":" << rows
+                << ",\"rowElements\":" << row_elements
+                << ",\"firstRow\":" << first_row
+                << ",\"firstPosition\":" << (first_position + first_row)
+                << ",\"firstNonFinite\":" << first_element
+                << ",\"nonFinite\":" << non_finite << ",\"min\":" << low
+                << ",\"max\":" << high
+                << ",\"lastRowNonFinite\":" << last_row_non_finite << "}\n";
+      std::clog.flush();
+    }
+  }
+
+  /// Queue one row for a single download at the end of the chunk.
+  ///
+  /// A copy followed by a synchronise per layer drains the pipeline and hides
+  /// the ordering faults this audit exists to find, so the rows are collected
+  /// on the device and downloaded once, in Flush().
+  void Record(std::string_view phase, const float* device_row,
+              std::size_t elements, std::uint32_t position,
+              std::int32_t layer, hipStream_t stream) {
+    if (!on_ || device_row == nullptr || elements == 0)
+      return;
+    // Every record is one row, so the slot width is fixed once and can never
+    // invalidate the rows already queued behind a different-width record.
+    if (elements > slot_elements_)
+      return;
+    constexpr std::size_t kSlots = 128;
+    if (slab_ == nullptr) {
+      if (hipMalloc(&slab_, kSlots * slot_elements_ * sizeof(float)) !=
+          hipSuccess) {
+        slab_ = nullptr;
+        return;
+      }
+      host_.resize(kSlots * slot_elements_);
+    }
+    if (rows_.size() >= kSlots)
+      return;
+    auto* slot = static_cast<float*>(slab_) +
+                 (rows_.size() * slot_elements_);
+    if (hipMemcpyAsync(slot, device_row, elements * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess)
+      return;
+    rows_.push_back(Row{std::string{phase}, position, layer, elements});
+  }
+
+  /// Download and report the rows Record() queued, then empty the slab.
+  void Flush(hipStream_t stream) {
+    if (!on_ || rows_.empty())
+      return;
+    if (slab_ == nullptr ||
+        hipMemcpyAsync(host_.data(), slab_,
+                       rows_.size() * slot_elements_ * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      rows_.clear();
+      return;
+    }
+    for (std::size_t r = 0; r < rows_.size(); ++r) {
+      const Row& row = rows_[r];
+      ReportValues(row.phase, host_.data() + (r * slot_elements_), row.elements,
+                   row.position, row.layer);
+    }
+    rows_.clear();
+  }
+
 private:
+  struct Row {
+    std::string phase;
+    std::uint32_t position = 0;
+    std::int32_t layer = -1;
+    std::size_t elements = 0;
+  };
+
+  void ReportValues(std::string_view phase, const float* values,
+                    std::size_t elements, std::uint32_t position,
+                    std::int32_t layer) {
+    std::size_t non_finite = 0;
+    std::size_t first = 0;
+    float low = 0.0F;
+    float high = 0.0F;
+    bool any = false;
+    for (std::size_t i = 0; i < elements; ++i) {
+      const float value = values[i];
+      if (!std::isfinite(value)) {
+        if (non_finite++ == 0)
+          first = i;
+        continue;
+      }
+      if (!any) {
+        low = value;
+        high = value;
+        any = true;
+        continue;
+      }
+      low = std::min(low, value);
+      high = std::max(high, value);
+    }
+    const std::scoped_lock lock{detail::DispatchTelemetryOutputMutex()};
+    std::clog << "{\"component\":\"gufo.numeric\",\"event\":\"" << phase
+              << "\",\"position\":" << position << ",\"layer\":" << layer
+              << ",\"elements\":" << elements
+              << ",\"nonFinite\":" << non_finite
+              << ",\"firstNonFinite\":" << first << ",\"min\":" << low
+              << ",\"max\":" << high << "}\n";
+    if (non_finite != 0 && std::getenv("GUFO_NUMERIC_AUDIT_DUMP") != nullptr) {
+      std::ostringstream path;
+      path << "/tmp/gufo_audit_" << phase << "_" << layer << "_" << position
+           << ".bin";
+      std::ofstream out{path.str(), std::ios::binary};
+      out.write(reinterpret_cast<const char*>(values),
+                static_cast<std::streamsize>(elements * sizeof(float)));
+    }
+    std::clog.flush();
+  }
+
   bool on_ = false;
+  bool poisoned_ = false;
   std::vector<float> host_;
+  void* slab_ = nullptr;
+  // One row of any buffer this audit records fits well inside this width.
+  std::size_t slot_elements_ = 65536;
+  std::vector<Row> rows_;
 };
 
 }  // namespace
@@ -356,6 +534,18 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   clock.SetStream(arena_.stream);
   clock.Mark();
   NumericAudit audit;
+  static const bool audit_layers =
+      std::getenv("GUFO_NUMERIC_AUDIT_LAYERS") != nullptr;
+  static const bool audit_rows =
+      std::getenv("GUFO_NUMERIC_AUDIT_ROWS") != nullptr;
+  // One layer can be watched step by step: GUFO_NUMERIC_AUDIT_LAYER names its
+  // index, and the mixer sub-steps of that layer are recorded before the
+  // residual add reports the layer as a whole.
+  static const std::int32_t audit_layer = [] {
+    const char* value = std::getenv("GUFO_NUMERIC_AUDIT_LAYER");
+    return value == nullptr ? std::int32_t{-1}
+                            : static_cast<std::int32_t>(std::atoi(value));
+  }();
   const std::uint32_t last_position =
       start_pos + static_cast<std::uint32_t>(batch_size) - 1;
   SubStageClock mixer_clock("GUFO_PROFILE_SSM");
@@ -393,6 +583,25 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         "prefill", l, layer.is_full_attention ? "attention" : "ssm",
         route_plan.Fingerprint(),
         static_cast<std::uint32_t>(route_resolution.rejected));
+
+    // First and last row of one mixer stage of the watched layer.
+    const auto audit_mixer = [&](std::string_view phase, const float* base,
+                                 std::size_t row_elements) {
+      if (!audit || static_cast<std::int32_t>(l) != audit_layer ||
+          base == nullptr || row_elements == 0 || batch_size == 0) {
+        return;
+      }
+      audit.Record(phase, base, row_elements, start_pos,
+                   static_cast<std::int32_t>(l), arena_.stream);
+      if (batch_size > 1) {
+        audit.Record(phase,
+                     base + static_cast<std::size_t>(batch_size - 1) *
+                                row_elements,
+                     row_elements,
+                     start_pos + static_cast<std::uint32_t>(batch_size - 1),
+                     static_cast<std::int32_t>(l), arena_.stream);
+      }
+    };
 
     // opt-q4kxl: "reads the tiled Q8_1 activation" is the property every gate
     // below actually cares about, and it is no longer synonymous with Q8_0.
@@ -460,10 +669,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                   arena_.d_k, kv_size, hidden_size, arena_.d_scratch_q8_act);
       gemm_weight(layer.attn_v, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_v, kv_size, hidden_size, arena_.d_scratch_q8_act);
+      audit_mixer("attn_normed", arena_.d_normed, hidden_size);
+      audit_mixer("attn_qkv_out", arena_.d_ssm_qkv, q_projection_size);
 
       LaunchBatchedUnpackQG(arena_.d_ssm_qkv, arena_.d_q, arena_.d_ssm_gate,
                             batch_size, config.num_attention_heads,
                             config.head_dim, arena_.stream);
+      audit_mixer("attn_q", arena_.d_q, attention_size);
+      audit_mixer("attn_k", arena_.d_k, kv_size);
+      audit_mixer("attn_v", arena_.d_v, kv_size);
 
       const std::size_t total_k = arena_.GetAttentionKvPlaneElements();
       const std::uint32_t attn_layer_idx = l / config.full_attention_interval;
@@ -572,6 +786,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
       }
 
+      audit_mixer("attn_out", arena_.d_ssm_out, attention_size);
+
       // opt-c172-fp32-quant: the Q8_0 route reads only the quantized
       // activation, so the BF16 staging buffer is dead. Quantizing straight
       // from FP32 drops one launch and one round trip (about 75 MB per layer
@@ -602,6 +818,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                     arena_.d_attn_out, hidden_size, attention_size,
                     arena_.d_scratch_q8_act);
       }
+      audit_mixer("attn_proj_out", arena_.d_attn_out, hidden_size);
     } else {
       mixer_clock.Mark();
       if (!half_prefill && !norm_feeds_q8_only) {
@@ -625,6 +842,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                   arena_.d_beta_buf, time_step_rank, hidden_size,
                   arena_.d_scratch_q8_act);
       mixer_clock.Mark();
+      audit_mixer("ssm_qkv", arena_.d_ssm_qkv, ssm_qkv_size);
+      audit_mixer("ssm_gate", arena_.d_ssm_gate, ssm_inner_size);
+      audit_mixer("ssm_alpha", arena_.d_alpha_buf, time_step_rank);
+      audit_mixer("ssm_beta", arena_.d_beta_buf, time_step_rank);
       if (arena_.IsSsmReplayCaptureActive()) {
         LaunchCaptureBatchedSsmReplay(
             arena_.d_ssm_qkv, arena_.d_alpha_buf, arena_.d_beta_buf,
@@ -671,6 +892,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       }
 
       mixer_clock.Mark();
+      audit_mixer("ssm_conv_out", arena_.d_conv_out, ssm_qkv_size);
+      audit_mixer("ssm_recur_out", arena_.d_ssm_out, ssm_inner_size);
       if (half_prefill) {
         if (!ssm_row_split) {
           LaunchFloatToFp16(arena_.d_ssm_out, arena_.d_scratch_bf16,
@@ -701,6 +924,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                     arena_.d_scratch_q8_act);
       }
       mixer_clock.Mark();
+      audit_mixer("ssm_proj_out", arena_.d_attn_out, hidden_size);
     }
 
     clock.Mark();
@@ -862,13 +1086,24 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
       }
     }
-    if (audit && compute_logits) {
-      audit.Report("prefill_layer",
-                   arena_.d_hidden + (batch_size - 1) * hidden_size,
+    if (audit && audit_layers) {
+      audit.Record("prefill_layer",
+                   arena_.d_hidden + static_cast<std::size_t>(batch_size - 1) *
+                                         hidden_size,
                    hidden_size, last_position, static_cast<std::int32_t>(l),
                    arena_.stream);
+      audit.Record("prefill_layer_first", arena_.d_hidden, hidden_size,
+                   start_pos, static_cast<std::int32_t>(l), arena_.stream);
+      if (compute_logits && audit_rows) {
+        audit.ReportRows("prefill_layer_rows", arena_.d_hidden, batch_size,
+                         hidden_size, start_pos, static_cast<std::int32_t>(l),
+                         arena_.stream);
+      }
     }
   }
+
+  if (audit && audit_layers)
+    audit.Flush(arena_.stream);
 
   if (capture_prompt_hidden_) {
     if (target_layer_count == 0) {
@@ -889,9 +1124,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   last_hidden_offset_ = (batch_size - 1) * hidden_size;
 
   if (audit) {
-    audit.Report("prefill_chunk",
+    audit.Report("prefill_tail",
                  arena_.d_hidden + static_cast<std::size_t>(last_hidden_offset_),
                  hidden_size, last_position, -1, arena_.stream);
+    audit.ReportRows("prefill_chunk", arena_.d_hidden, batch_size, hidden_size,
+                     start_pos, -1, arena_.stream);
   }
 
   if (!compute_logits) {

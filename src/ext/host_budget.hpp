@@ -58,6 +58,9 @@ struct HostMemorySample {
   std::uint64_t cgroup_available{std::numeric_limits<std::uint64_t>::max()};
   /// State promised to sessions but not yet committed (mem::LessOutstanding).
   std::uint64_t outstanding{};
+  /// State the engine holds and could give back: the mapped and pooled pages
+  /// of mem::StateLedger::Process().
+  std::uint64_t state_resident{};
 };
 
 /// MemAvailable and CmaFree from /proc/meminfo text; nullopt when MemAvailable

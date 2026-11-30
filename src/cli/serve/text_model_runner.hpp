@@ -186,15 +186,18 @@ public:
   /// margin that names another process. A runner that streams experts fills
   /// the host down to its expert store's floor, which then replaces the
   /// reserve: below it, the expert cache gives memory back first
-  /// (Store::Release), and is restored once memory is back.
+  /// (Store::Release), and is restored once memory is back. Outside that
+  /// path, the reserve also gives up the state the engine already claims,
+  /// mapped and promised alike: those pages are its own, not a loss.
   void Idle() const;
   /// The host's shortfall below its reserve when it is too short to admit new
   /// work: more than the loss margin, which is kAdmissionShortfallBytes of a
   /// full headroom and min(kAdmissionShortfallBytes, headroom / 2) of a
   /// smaller one. The reserve is max(free CMA pages, the headroom the load
-  /// left) (ext::HostHeadroomBytes, sampled once after it), so a host that
-  /// keeps 4 GiB free across a load refuses below 2 GiB, and one the load left
-  /// 512 MiB refuses only once it loses 256 MiB of that. Running work then
+  /// left) (ext::HostHeadroomBytes, sampled once after it), less the state the
+  /// engine holds and has promised (TextRunnerPool::SettledReserve), so a host
+  /// that keeps 4 GiB free across a load refuses below 2 GiB, and one the load
+  /// left 512 MiB refuses only once it loses 256 MiB of that. Running work then
   /// finishes, the scheduler goes idle and the RAM cache gives memory back. A
   /// runner that streams experts refuses below half its expert store's floor
   /// instead.

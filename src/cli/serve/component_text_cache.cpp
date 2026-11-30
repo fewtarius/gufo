@@ -629,8 +629,14 @@ struct ComponentTextCache::Impl {
       const auto measured = AutomaticRetainedBytes(claim, count);
       const auto owned = SaturatingAdd(pinned, owned_manifest_bytes);
       // Promised but unwritten session state the cache may borrow; its
-      // pages go back to the sessions on demand. Zero without lending.
-      borrowable = mem::StateLedger::Process().BorrowableBytes();
+      // pages go back to the sessions on demand. Zero without lending, and
+      // zero on a unified host: there the pages a host cache pins are the
+      // pages the sessions write, so borrowing them is a double-book. It
+      // does not fail as a cache pin either; it fails later, as an arena
+      // allocation that aborts a load which had already fit.
+      borrowable = claim.unified_host_and_device
+                       ? 0
+                       : mem::StateLedger::Process().BorrowableBytes();
       const auto automatic =
           SaturatingAdd(SaturatingAdd(measured, owned / 2), borrowable);
       const auto host_ceiling =

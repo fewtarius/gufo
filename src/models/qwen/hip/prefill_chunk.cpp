@@ -114,6 +114,71 @@ private:
   std::vector<bool> full_;
 };
 
+/// Env-gated numeric audit of the row the sampler reads.
+///
+/// A prefill that ends in a non-finite logit reports only that the row held no
+/// finite value, which names neither the chunk nor the layer that produced it.
+/// This downloads that one row and reports its finite range, once per chunk and
+/// once per layer on the chunk that computes logits, so the first bad row is
+/// localised instead of inferred. The stream is synchronised per report, which
+/// is why it runs only when GUFO_NUMERIC_AUDIT is set.
+class NumericAudit {
+public:
+  NumericAudit() : on_(std::getenv("GUFO_NUMERIC_AUDIT") != nullptr) {}
+
+  [[nodiscard]] explicit operator bool() const noexcept { return on_; }
+
+  void Report(std::string_view phase, const float* device_row,
+              std::size_t elements, std::uint32_t position,
+              std::int32_t layer, hipStream_t stream) {
+    if (!on_ || device_row == nullptr || elements == 0) {
+      return;
+    }
+    host_.resize(elements);
+    if (hipMemcpyAsync(host_.data(), device_row, elements * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      return;
+    }
+    std::size_t non_finite = 0;
+    std::size_t first = 0;
+    float low = 0.0F;
+    float high = 0.0F;
+    bool any = false;
+    for (std::size_t i = 0; i < elements; ++i) {
+      const float value = host_[i];
+      if (!std::isfinite(value)) {
+        if (non_finite++ == 0) {
+          first = i;
+        }
+        continue;
+      }
+      if (!any) {
+        low = value;
+        high = value;
+        any = true;
+        continue;
+      }
+      low = std::min(low, value);
+      high = std::max(high, value);
+    }
+    {
+      const std::scoped_lock lock{detail::DispatchTelemetryOutputMutex()};
+      std::clog << "{\"component\":\"gufo.numeric\",\"event\":\"" << phase
+                << "\",\"position\":" << position << ",\"layer\":" << layer
+                << ",\"elements\":" << elements
+                << ",\"nonFinite\":" << non_finite
+                << ",\"firstNonFinite\":" << first << ",\"min\":" << low
+                << ",\"max\":" << high << "}\n";
+      std::clog.flush();
+    }
+  }
+
+private:
+  bool on_ = false;
+  std::vector<float> host_;
+};
+
 }  // namespace
 
 namespace {
@@ -290,6 +355,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   PhaseClock clock;
   clock.SetStream(arena_.stream);
   clock.Mark();
+  NumericAudit audit;
+  const std::uint32_t last_position =
+      start_pos + static_cast<std::uint32_t>(batch_size) - 1;
   SubStageClock mixer_clock("GUFO_PROFILE_SSM");
   mixer_clock.SetStream(arena_.stream);
   mixer_clock.AddStage("qkv-gemm");
@@ -794,6 +862,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
       }
     }
+    if (audit && compute_logits) {
+      audit.Report("prefill_layer",
+                   arena_.d_hidden + (batch_size - 1) * hidden_size,
+                   hidden_size, last_position, static_cast<std::int32_t>(l),
+                   arena_.stream);
+    }
   }
 
   if (capture_prompt_hidden_) {
@@ -814,6 +888,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   FlushFfnProfile();
   last_hidden_offset_ = (batch_size - 1) * hidden_size;
 
+  if (audit) {
+    audit.Report("prefill_chunk",
+                 arena_.d_hidden + static_cast<std::size_t>(last_hidden_offset_),
+                 hidden_size, last_position, -1, arena_.stream);
+  }
+
   if (!compute_logits) {
     write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), false);
     return 0;
@@ -830,6 +910,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   LaunchGEMV(weights_.output.data, weights_.output.type,
              scratch.decode.normed.data(), scratch.decode.logits.data(),
              vocab_size, hidden_size, arena_.stream);
+
+  if (audit) {
+    audit.Report("prefill_hidden", final_hidden, hidden_size, last_position, -2,
+                 arena_.stream);
+    audit.Report("prefill_logits", scratch.decode.logits.data(), vocab_size,
+                 last_position, -3, arena_.stream);
+  }
 
   // 6. GPU Argmax. The sampled-token view enters its documented alias epoch
   // only after all SSM layer uses of alpha have completed.

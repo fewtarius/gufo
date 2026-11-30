@@ -234,11 +234,17 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
               << " each, but only " << describe(capacity)
               << " of device memory is available; ";
       if (fitting == 0) {
-        message << "no session fits at this context, reduce --context";
+        message << "no session fits at this context";
       } else {
         message << "at most " << fitting
                 << (fitting == 1 ? " session fits" : " sessions fit")
                 << " at this context, reduce --sessions or --context";
+      }
+      if (resources.state_shortfall_remedy.has_value()) {
+        message << "; set " << *resources.state_shortfall_remedy
+                << " to halve the session state, which fits";
+      } else if (fitting == 0) {
+        message << ", reduce --context";
       }
       throw std::invalid_argument(message.str());
     }
@@ -332,8 +338,11 @@ struct TextRunnerPool::Impl {
       const auto resources = validated.runner->ResourceClaim();
       // State sessions were promised but have not written can hold cache
       // payloads until a session needs the pages back (src/mem/lendable.hpp);
-      // zero unless the backend can lend them.
-      const auto borrowable = mem::StateLedger::Process().BorrowableBytes();
+      // zero unless the backend can lend them, and zero on a unified host,
+      // where a host pin and a session row are the same physical page.
+      const auto borrowable = resources.unified_host_and_device
+                                  ? 0
+                                  : mem::StateLedger::Process().BorrowableBytes();
       const auto automatic =
           AutomaticRetainedBytes(resources, state_count) + borrowable;
       const auto ceiling =
@@ -456,6 +465,20 @@ struct TextRunnerPool::Impl {
   // The headroom the load left, at most ext::kHostSnapshotHeadroomBytes:
   // ext::HostHeadroomBytes of the sample the constructor took.
   std::atomic<std::uint64_t> host_headroom_bytes{0};
+
+  // The reserve as far as the state this engine already claims covers it:
+  // the pages it mapped into its own reservation and the bytes it promised
+  // sessions but has not mapped yet. Admission and relief both judge the host
+  // against this, so neither is read as another process's demand (#1201): the
+  // mapped pages are already charged to MemAvailable, and the promised ones
+  // will be charged as the sessions reach them.
+  std::uint64_t SettledReserve(const ext::HostMemorySample& sample) const {
+    const auto kept = HostReserve(sample);
+    const auto after_resident =
+        kept > sample.state_resident ? kept - sample.state_resident : 0;
+    return after_resident > sample.outstanding ? after_resident - sample.outstanding
+                                               : 0;
+  }
 
   // The free CMA pages are pinned for the driver's own use, so a host is short
   // of memory when MemAvailable drops below them, however much headroom it
@@ -1822,8 +1845,9 @@ void TextRunnerPool::Idle() const {
   } else {
     // Relief acts on the same loss admission refuses on: memory this host lost
     // since the load, not the small drift the load's own later allocations and
-    // the OS's page accounting leave behind.
-    const auto kept = impl_->HostReserve(sample);
+    // the OS's page accounting leave behind, and not the state the engine
+    // mapped into its own reservation.
+    const auto kept = impl_->SettledReserve(sample);
     const auto margin = impl_->HostLossMarginBytes();
     reserve = kept > margin ? kept - margin : 0;
   }
@@ -1840,7 +1864,7 @@ std::optional<std::uint64_t> TextRunnerPool::AdmissionShortfall() const {
       return std::nullopt;
     return shortfall;
   }
-  const auto reserve = impl_->HostReserve(sample);
+  const auto reserve = impl_->SettledReserve(sample);
   const auto shortfall =
       sample.available < reserve ? reserve - sample.available : 0;
   if (shortfall <= impl_->HostLossMarginBytes())

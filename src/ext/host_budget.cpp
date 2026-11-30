@@ -135,7 +135,9 @@ HostMemorySample SampleHostMemory() {
   sample.cgroup_available =
       CgroupAvailableBytes("/sys/fs/cgroup", membership_text.view(),
                            std::numeric_limits<std::uint64_t>::max());
-  sample.outstanding = mem::StateLedger::Process().OutstandingBytes();
+  const auto state = mem::StateLedger::Process().Totals();
+  sample.outstanding = state.outstanding_bytes;
+  sample.state_resident = state.mapped_bytes + state.pooled_bytes;
   return sample;
 }
 

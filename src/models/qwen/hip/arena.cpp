@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <gufo/ext/experimental/hip_utils.hpp>
@@ -15,6 +16,7 @@
 #include <utility>
 
 #include "gufo/ext/logging.hpp"
+#include "src/core/hip/heap_placement.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -621,10 +623,9 @@ std::size_t QwenGpuArena::RecurrentStateBytes(const core::ModelConfig& config,
 }
 
 QwenGpuMemoryUsage QwenGpuArena::GetMemoryUsage() const {
+  // The estimate already counts both state planes, recurrent included, so
+  // this reports what the arena holds rather than a second copy of it.
   auto usage = EstimateMemoryUsage(config_, max_context_, policy_);
-  if (d_ssm_conv_buffers_[1] && d_ssm_deltanet_buffers_[1])
-    CheckedAdd(RecurrentStateBytes(config_, policy_),
-               &usage.request_state_bytes);
   // Rollback scratch, not snapshot state: only the slots a wide verification
   // added to the ring (the runner claims them).
   if (d_ssm_replay_qkv_ != nullptr && replay_capacity_ > kSsmReplayCapacity)
@@ -932,6 +933,9 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
           PromptBatchRows(config, max_context, ScratchRows(config, policy))),
       policy_(policy) {
   try {
+    std::size_t heap_free_at_entry = 0;
+    std::size_t heap_total_at_entry = 0;
+    (void)hipMemGetInfo(&heap_free_at_entry, &heap_total_at_entry);
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
@@ -1068,6 +1072,48 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
       const auto mib = [](std::size_t bytes) {
         return bytes / (1024ULL * 1024ULL);
       };
+      // Everything above is resident now except the K/V plane, whose
+      // recurrent share is counted in request_state_bytes and allocated
+      // here. Compare like with like: a measured figure against the scratch
+      // alone would read the recurrent state as estimator error.
+      const std::size_t resident =
+          QwenGpuArena::RecurrentStateBytes(config_, policy_);
+      const std::size_t expected = usage.temporary_scratch_bytes + resident;
+      server::Logger::Info(
+          "loader",
+          "event=arena_footprint context=" + std::to_string(max_context_) +
+              " batch=" + std::to_string(batch) + " scratch_mib=" +
+              std::to_string(mib(usage.temporary_scratch_bytes)) +
+              " recurrent_mib=" + std::to_string(mib(resident)) +
+              " measured_mib=" +
+              std::to_string(mib(heap_free_at_entry - heap_free)) +
+              " delta_mib=" +
+              std::to_string(static_cast<std::int64_t>(
+                                 mib(heap_free_at_entry - heap_free)) -
+                             static_cast<std::int64_t>(mib(expected))) +
+              " free_at_entry_mib=" + std::to_string(mib(heap_free_at_entry)));
+
+      // The K/V plane is demand-mapped: it takes its pages as rows arrive,
+      // which is after every allocation above. A context whose plane does not
+      // fit in what is left loads here and dies mid-request with a bad_alloc
+      // that reads as a numeric fault, so it is refused now, naming the pool
+      // and the largest context that would fit. The plane carries a tile of
+      // margin, so this is an upper bound on what the rows cost.
+      const std::size_t kv_bytes = KvBytes(config_, max_context_, policy_);
+      const std::size_t budget = hip::HeapBudget(heap_free);
+      if (kv_bytes != 0 && kv_bytes > budget) {
+        const std::size_t rows = std::max<std::uint32_t>(max_context_, 1);
+        const std::size_t per_row = kv_bytes / rows;
+        const std::size_t fits = per_row ? budget / per_row : 0;
+        throw std::runtime_error(
+            "context " + std::to_string(max_context_) + " needs " +
+            std::to_string(mib(kv_bytes)) +
+            " MiB of session state and the device pool has " +
+            std::to_string(mib(budget)) +
+            " MiB free after the arena (" + std::to_string(mib(heap_free)) +
+            " MiB less the dispatch reserve). Serve a context of " +
+            std::to_string(fits / 1024 * 1024) + " or less.");
+      }
       server::Logger::Info(
           "loader",
           "event=memory_plan kind=qwen context=" +
@@ -1075,6 +1121,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
               " scratch_mib=" +
               std::to_string(mib(usage.temporary_scratch_bytes)) +
               " state_mib=" + std::to_string(mib(usage.request_state_bytes)) +
+              " kv_mib=" + std::to_string(mib(kv_bytes)) +
               " device_free_mib=" + std::to_string(mib(heap_free)) +
               " device_total_mib=" + std::to_string(mib(heap_total)));
     }

@@ -241,6 +241,10 @@ struct TextRunnerResourceClaim {
   std::optional<std::size_t> retained_snapshot_capacity_bytes;
   std::optional<std::size_t> retained_snapshot_ceiling_bytes;
   bool requires_device_runtime_lock{false};
+  /// True when the device's memory is system RAM. The host then has one pool:
+  /// a host cache spends the pages session state writes, so it may not be
+  /// sized from state that is promised but not mapped yet.
+  bool unified_host_and_device{false};
   /// Host bytes a prompt token writes into model state, currently the KV row.
   /// Missing means the runner has no prompt-length state to charge.
   std::optional<std::size_t> prompt_state_bytes_per_token;
@@ -260,6 +264,11 @@ struct TextRunnerResourceClaim {
   /// full-context check. Declared after the fields above, so their
   /// positional initializers keep their meaning.
   std::optional<std::size_t> demand_mapped_state_bytes;
+  /// A setting that would make this claim fit the capacity it does not fit
+  /// now, in the operator's vocabulary. A refusal names it rather than
+  /// sending the operator to the one remedy that costs the context: the
+  /// engine knows which knob halves the state, the core does not.
+  std::optional<std::string> state_shortfall_remedy;
   /// Experimental: the expert cache serving sizes with the prompt cache.
   /// Declared last for the same reason.
   TextRunnerExpertCacheClaim expert_cache{};

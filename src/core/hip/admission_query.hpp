@@ -25,6 +25,10 @@ struct AdmissionMemory {
   /// Free bytes of the device heap, as hipMemGetInfo reports them, less
   /// state promised to sessions but not mapped yet (mem::MemGetInfo).
   std::uint64_t hip_free_bytes{0};
+  /// True when the device's memory is system RAM. The OS budget below is
+  /// readable only on that kind of device, but this flag is: it is an
+  /// attribute, and a caller needs it whether or not the budget is readable.
+  bool integrated{false};
   /// The OS video-memory budget of this process. Set only on an integrated
   /// GPU whose budget could be read.
   std::optional<platform::GpuLocalBudget> local;
@@ -85,6 +89,15 @@ QueryDeviceLocalBudget() {
     return std::nullopt;
   AdmissionMemory memory;
   memory.hip_free_bytes = free_bytes;
+  {
+    int device = 0;
+    int integrated = 0;
+    memory.integrated =
+        detail::HipSucceeded(hipGetDevice(&device)) &&
+        detail::HipSucceeded(hipDeviceGetAttribute(
+            &integrated, hipDeviceAttributeIntegrated, device)) &&
+        integrated == 1;
+  }
   memory.local = detail::QueryDeviceLocalBudget();
   if (memory.local.has_value()) {
     if (const auto host = platform::QueryHostMemory())

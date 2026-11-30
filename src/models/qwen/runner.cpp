@@ -935,8 +935,9 @@ public:
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     auto usage = hip::QwenGpuExecutor::EstimateMemoryUsage(
         model_->GetConfig(), max_context_, execution_policy_);
-    usage.request_state_bytes += hip::QwenGpuArena::RecurrentStateBytes(
-        model_->GetConfig(), execution_policy_);
+    // The estimate already counts the recurrent state the arena allocates at
+    // construction; adding it here charged every session for it twice and
+    // shrank the pool by 63 MiB on this model.
     std::size_t resident_weights = model_->GetResidentBytes();
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
@@ -961,8 +962,12 @@ public:
     // OS video-memory budget.
     std::size_t snapshot_capacity = HostSnapshotBudgetBytes();
     std::size_t snapshot_ceiling = HostSnapshotCeilingBytes();
+    bool unified_host_and_device = false;
+    // Named by the refusal below when a coarser plane would fit this context.
+    std::optional<std::string> remedy;
     if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
       capacity = memory->free_bytes;
+      unified_host_and_device = memory->integrated;
       snapshot_capacity =
           std::min<std::size_t>(snapshot_capacity, memory->hip_free_bytes);
       snapshot_ceiling =
@@ -975,12 +980,21 @@ public:
       // it down, and every snapshot pin fails with a bare std::bad_alloc.
       //
       // The device heap is already net of the weights and the scratch, so it
-      // is the figure the cache can actually spend. The claim is made twice:
-      // once before the sessions allocate and once after. The second claim
-      // sees the pool net of the session's own state and scratch, so it is
-      // the figure the cache budget follows. Do not subtract the state here:
-      // the second claim would count it twice and collapse the budget to
-      // zero.
+      // is the figure the cache can spend, less what the session has still to
+      // write. The claim is made twice: once before the sessions allocate and
+      // once after. The second claim sees the pool net of the state the
+      // sessions already hold, so subtracting the state there counts nothing
+      // twice, and collapses the budget to zero only when the configuration
+      // genuinely does not fit.
+      //
+      // Subtract the whole mandatory claim, not just the reserve below. The
+      // state is demand-mapped: it writes its pages as rows arrive, after the
+      // cache has taken its budget. Sizing the cache from the pool as it
+      // stands before those writes lets the cache take the pages the K/V
+      // needs, and on a unified-memory host those are the same physical
+      // pages. Measured on the 25.8 GiB host at a 98K context: a 572 MiB
+      // grant left the arena 1366 MiB of pool, it took 428, and the load
+      // died with std::bad_alloc while the state still needed 1147.
       //
       // Leave the request-time transients a reserve. The pool figure here is
       // what is left after the weights and the sessions, and a cache that
@@ -996,9 +1010,22 @@ public:
       // reason=byte_capacity) and costs only a re-prefill, so the reserve is
       // always the right trade.
       constexpr std::size_t kRequestReserveBytes = std::size_t{192} << 20;
-      const std::size_t headroom = *capacity > kRequestReserveBytes
-                                       ? *capacity - kRequestReserveBytes
-                                       : 0;
+      // What the session will write before the cache may spend anything: its
+      // state, the arena scratch a request reuses, and the workspace a
+      // request allocates once it starts. Saturating, so an oversized claim
+      // reads as "no headroom" rather than wrapping into a huge one.
+      constexpr auto most = std::numeric_limits<std::size_t>::max();
+      const std::size_t written = usage.request_state_bytes;
+      const std::size_t mandatory =
+          written > most - usage.temporary_scratch_bytes
+              ? most
+              : (written + usage.temporary_scratch_bytes >
+                         most - kRequestReserveBytes
+                     ? most
+                     : written + usage.temporary_scratch_bytes +
+                           kRequestReserveBytes);
+      const std::size_t headroom =
+          *capacity > mandatory ? *capacity - mandatory : 0;
       // The cache's own ledger allowance is not free: the component cache
       // sizes device resources from it, so a generous allowance starves a
       // request the same way a generous pin budget does. Keep it to a third
@@ -1015,6 +1042,28 @@ public:
           *memory, *capacity,
           usage.request_state_bytes + usage.temporary_scratch_bytes, 0);
 
+      // The q8_0 plane holds the same rows in half the bytes. When it is the
+      // difference between serving this context and refusing it, the refusal
+      // has to name it: dropping the context costs a capability, and the
+      // operator has no way to know the precision was the lever.
+      if (execution_policy_.UsesFp16AttentionKv()) {
+        auto coarse = execution_policy_;
+        coarse.kv_cache_storage = hip::QwenKvCacheStorage::kQ8_0;
+        const std::size_t coarse_state =
+            hip::QwenGpuArena::KvBytes(model_->GetConfig(), max_context_,
+                                       coarse) +
+            hip::QwenGpuArena::RecurrentStateBytes(model_->GetConfig(),
+                                                   coarse);
+        const std::size_t coarse_mandatory =
+            coarse_state + usage.temporary_scratch_bytes + kRequestReserveBytes;
+        if (coarse_mandatory <= *capacity &&
+            usage.request_state_bytes + usage.temporary_scratch_bytes +
+                    kRequestReserveBytes >
+                *capacity) {
+          remedy = "QWEN_KV_CACHE_TYPE=q8_0";
+        }
+      }
+
       // The device pool is the binding constraint on a unified-memory APU:
       // the weights, the scratch, the per-request state and the snapshot
       // retention all come out of the same pool. Log the split once, so a
@@ -1030,6 +1079,13 @@ public:
               std::to_string(mib(resident_weights)) + " scratch_mib=" +
               std::to_string(mib(usage.temporary_scratch_bytes)) +
               " state_mib=" + std::to_string(mib(usage.request_state_bytes)) +
+              " kv_mib=" +
+              std::to_string(mib(hip::QwenGpuArena::KvBytes(
+                  model_->GetConfig(), max_context_, execution_policy_))) +
+              " recurrent_mib=" +
+              std::to_string(mib(hip::QwenGpuArena::RecurrentStateBytes(
+                  model_->GetConfig(), execution_policy_))) +
+              " mandatory_mib=" + std::to_string(mib(mandatory)) +
               " snapshot_mib=" + std::to_string(mib(snapshot_capacity)) +
               " device_free_mib=" +
               std::to_string(capacity.value_or(0) / (1024 * 1024)) +
@@ -1044,11 +1100,13 @@ public:
         .retained_snapshot_capacity_bytes = snapshot_capacity,
         .retained_snapshot_ceiling_bytes = snapshot_ceiling,
         .requires_device_runtime_lock = true,
+        .unified_host_and_device = unified_host_and_device,
         .demand_mapped_state_bytes =
             mem::DemandMapped()
                 ? hip::QwenGpuArena::KvBytes(model_->GetConfig(), max_context_,
                                              execution_policy_)
                 : 0,
+        .state_shortfall_remedy = remedy,
     };
   }
 

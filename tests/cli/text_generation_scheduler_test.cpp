@@ -2836,6 +2836,20 @@ void TestHostShortfallRefusesAdmission() {
   Expect(
       scheduler->Submit({5, 50}, 2, 0.0F).Wait().tokens == ExpectedTokens(5, 2),
       "promised state alone does not refuse admission");
+  // The same host, once the load has taken its share, while the engine holds
+  // that much promised to a session: the promise is the engine's own claim on
+  // the pages, not another process's demand (#1201). The sampler is replaced
+  // with the load's figure still in hand, so the full reserve is the one that
+  // would refuse at 1 GiB if the promise did not cover it.
+  available = 8 * gib;
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = available.load(),
+                                       .outstanding = 4 * gib};
+  });
+  available = 1 * gib;
+  Expect(
+      scheduler->Submit({6, 60}, 2, 0.0F).Wait().tokens == ExpectedTokens(6, 2),
+      "state the engine promised covers its own reserve");
   pool->SetHostSampler([&] {
     return gufo::ext::HostMemorySample{.available = available.load()};
   });

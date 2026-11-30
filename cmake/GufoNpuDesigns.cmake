@@ -80,8 +80,11 @@ if(GUFO_NPU_DESIGNS_AVAILABLE AND NOT GUFO_NPU_PREBUILT_DESIGNS)
   endif()
   # aiecc's last step runs xclbinutil. On Windows it ships in the XRT SDK,
   # which stays off PATH (its xrt_coreutil.dll must not shadow the driver's).
+  # A Linux XRT install keeps it in <prefix>/bin, and nothing puts that on PATH,
+  # so derive it from the include directory this configure already found.
   find_program(GUFO_XCLBINUTIL xclbinutil
-    HINTS "${XRT_DIR}/../../.." "${XRT_DIR}/../../../bin")
+    HINTS "${XRT_DIR}/../../.." "${XRT_DIR}/../../../bin"
+          "${GUFO_XRT_INCLUDE_DIR}/../bin")
   if(GUFO_XCLBINUTIL)
     get_filename_component(_gufo_xclbinutil_dir "${GUFO_XCLBINUTIL}" DIRECTORY)
     list(APPEND _gufo_npu_env "--modify" "PATH=path_list_prepend:${_gufo_xclbinutil_dir}")

@@ -818,6 +818,23 @@ void TestSnapshotCeilingOverlapsCmaWithReserve() {
   Expect(HostReserveShortfallBytes(contained) == 0,
          "a cgroup limit does not make a shortfall: state pages ignore it");
 
+  // The headroom a load left: the fixed reserve, and never more than the
+  // sample has available. A unified-memory host charges the weights to
+  // MemAvailable, so a load that fills it leaves less than the headroom free
+  // and no host setting can raise that.
+  using gufo::ext::HostHeadroomBytes;
+  Expect(
+      HostHeadroomBytes(none) == reserve && HostHeadroomBytes(kho) == reserve,
+      "a host above the headroom keeps the fixed reserve");
+  HostMemorySample filled{.available = 512 * 1024 * 1024};
+  Expect(HostHeadroomBytes(filled) == 512 * 1024 * 1024,
+         "a host the load filled keeps only what it has left");
+  HostMemorySample kho_left{.available = 2 * gib, .cma_free = 8 * gib};
+  Expect(HostHeadroomBytes(kho_left) == 2 * gib,
+         "the headroom never exceeds available, whatever the CMA pages");
+  Expect(HostHeadroomBytes(HostMemorySample{}) == 0,
+         "an empty sample reserves nothing");
+
   // The refusal log names each figure and the ceiling.
   const auto text = gufo::ext::DescribeHostMemory(kho);
   Expect(text.find("host_available_bytes=" + std::to_string(40 * gib)) !=
@@ -834,6 +851,10 @@ void TestSnapshotCeilingOverlapsCmaWithReserve() {
                                                      std::to_string(2 * gib)) !=
              std::string::npos,
          "a cgroup limit is described when present");
+  Expect(gufo::ext::DescribeHostMemory(filled, HostHeadroomBytes(filled))
+                 .find("host_reserve_bytes=" +
+                       std::to_string(512 * 1024 * 1024)) != std::string::npos,
+         "a caller that measured against its own reserve names that reserve");
 }
 
 void TestCgroupAvailableCountsReclaimableCache() {

@@ -163,15 +163,15 @@ public:
   // the conversation returns (40 s at 66K tokens).
   static constexpr std::chrono::milliseconds kStateWriteWait{30000};
   // Host memory pressure from other processes (#932). When `sample` leaves
-  // MemAvailable short of the host reserve (ext::HostReserveShortfallBytes),
-  // gives
-  // RAM-cache memory back to the host until the shortfall plus
+  // MemAvailable short of the reserve, gives RAM-cache memory back to the host
+  // until the shortfall plus
   // kHostPressureReliefBytes is covered, evicting the least valuable
   // checkpoints as needed (disk copies stay). Returns the bytes released.
   // Releasing device-mapped pages waits for the device: call it only while
   // no work runs (the idle scheduler).
-  // `reserve` replaces the host reserve when given (a streamed model's
-  // expert-cache floor, TextRunnerPool::Idle).
+  // `reserve` replaces the host reserve when given: TextRunnerPool::Idle
+  // passes the headroom the load left less the loss margin, or a streamed
+  // model's expert-cache floor.
   std::size_t RelieveHostPressure(
       const ext::HostMemorySample& sample,
       std::optional<std::uint64_t> reserve = std::nullopt);

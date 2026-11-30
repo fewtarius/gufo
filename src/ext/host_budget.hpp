@@ -89,9 +89,22 @@ struct HostMemorySample {
 /// state pages are not charged to it.
 [[nodiscard]] std::uint64_t HostReserveShortfallBytes(
     const HostMemorySample& sample);
+/// The fixed headroom as far as the sample left it: kHostSnapshotHeadroomBytes,
+/// and never more than the sample has available.
+///
+/// A unified-memory host charges the model's device weights to MemAvailable as
+/// the driver faults them in, so a load that fills the host leaves less than
+/// the headroom free and no host setting can raise MemAvailable above what the
+/// model, its context and the OS hold. Read once, after the load committed its
+/// allocations: that is the headroom the server keeps, and memory another
+/// process takes from it is what the shortfall measures (#932).
+[[nodiscard]] std::uint64_t HostHeadroomBytes(const HostMemorySample& sample);
 /// The sample and the ceiling it implies, as space-separated key=value pairs
-/// for refusal logs.
-[[nodiscard]] std::string DescribeHostMemory(const HostMemorySample& sample);
+/// for refusal logs. `reserve` names the reserve the caller measured against
+/// when it is not kHostSnapshotHeadroomBytes.
+[[nodiscard]] std::string DescribeHostMemory(
+    const HostMemorySample& sample,
+    std::optional<std::uint64_t> reserve = std::nullopt);
 
 /// Automatic snapshot budget for this host: SnapshotBudgetBytes() of a fresh
 /// sample.

@@ -176,7 +176,12 @@ std::uint64_t HostReserveShortfallBytes(const HostMemorySample& sample) {
       std::max(sample.cma_free, kHostSnapshotHeadroomBytes), sample.available);
 }
 
-std::string DescribeHostMemory(const HostMemorySample& sample) {
+std::uint64_t HostHeadroomBytes(const HostMemorySample& sample) {
+  return std::min(kHostSnapshotHeadroomBytes, sample.available);
+}
+
+std::string DescribeHostMemory(const HostMemorySample& sample,
+                               std::optional<std::uint64_t> reserve) {
   std::string text =
       "host_available_bytes=" + std::to_string(sample.available) +
       " cma_free_bytes=" + std::to_string(sample.cma_free);
@@ -185,7 +190,8 @@ std::string DescribeHostMemory(const HostMemorySample& sample) {
         " cgroup_available_bytes=" + std::to_string(sample.cgroup_available);
   return text +
          " outstanding_state_bytes=" + std::to_string(sample.outstanding) +
-         " host_reserve_bytes=" + std::to_string(kHostSnapshotHeadroomBytes) +
+         " host_reserve_bytes=" +
+         std::to_string(reserve.value_or(kHostSnapshotHeadroomBytes)) +
          " host_ceiling_bytes=" + std::to_string(SnapshotCeilingBytes(sample));
 }
 

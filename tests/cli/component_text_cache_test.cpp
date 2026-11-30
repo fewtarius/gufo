@@ -834,12 +834,14 @@ void HostPressureReleasesRamCache() {
   };
   assert(cached() == 2048);
 
-  // Above the reserve: nothing is asked.
+  // Above the reserve less the loss margin: nothing is asked. The sampler
+  // reported 64 GiB when it was installed, so the headroom is a full 4 GiB
+  // and the loss margin is half of it.
   pool.Idle();
   assert(calls == 0);
   // 1 GiB short, and the provider can release that plus the relief at once:
   // no checkpoint goes.
-  available = 3 * gib;
+  available = gib;
   releasable = 3 * gib;
   pool.Idle();
   assert(calls == 1 &&

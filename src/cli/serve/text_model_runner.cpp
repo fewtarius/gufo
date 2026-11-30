@@ -1,6 +1,7 @@
 #include "src/cli/serve/text_model_runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -423,6 +424,22 @@ struct TextRunnerPool::Impl {
             disk_cache_options->shared_prefix_max_boundaries;
       }
     }
+    // The headroom admission and the idle relief keep is what the host has
+    // left once the load committed everything it owns. A unified-memory host
+    // charges the weights to MemAvailable as the driver faults them in, so a
+    // model that fills the host leaves less than the fixed headroom free, and
+    // no host setting raises MemAvailable above what the model, its context
+    // and the OS hold together. Demanding the headroom anyway refused every
+    // request for a load that already fit; keeping what the load left lets a
+    // loss from it name another process (#932). Sampled once, here:
+    // re-sampling per request would read the load's own pages as pressure.
+    const auto loaded = ext::SampleHostMemory();
+    const auto headroom = ext::HostHeadroomBytes(loaded);
+    host_headroom_bytes.store(headroom, std::memory_order_relaxed);
+    if (headroom < ext::kHostSnapshotHeadroomBytes)
+      Logger::Info("memory", "event=host_headroom_capped headroom_bytes=" +
+                                 std::to_string(headroom) + " " +
+                                 ext::DescribeHostMemory(loaded, headroom));
   }
 
   ext::HostMemorySample HostSample() const {
@@ -435,6 +452,27 @@ struct TextRunnerPool::Impl {
   }
   mutable std::mutex host_sampler_mutex;
   std::function<ext::HostMemorySample()> host_sampler;
+
+  // The headroom the load left, at most ext::kHostSnapshotHeadroomBytes:
+  // ext::HostHeadroomBytes of the sample the constructor took.
+  std::atomic<std::uint64_t> host_headroom_bytes{0};
+
+  // The free CMA pages are pinned for the driver's own use, so a host is short
+  // of memory when MemAvailable drops below them, however much headroom it
+  // kept (#932). Otherwise the load-time headroom applies.
+  std::uint64_t HostReserve(const ext::HostMemorySample& sample) const {
+    return std::max(sample.cma_free,
+                    host_headroom_bytes.load(std::memory_order_relaxed));
+  }
+
+  // How far MemAvailable drops below the reserve before the loss is another
+  // process's: half of what the load left, or the fixed 2 GiB of a full
+  // headroom, whichever is smaller. A host the load left 512 MiB cannot lose
+  // 2 GiB, and a margin wider than the reserve would never refuse.
+  std::uint64_t HostLossMarginBytes() const {
+    return std::min(kAdmissionShortfallBytes,
+                    host_headroom_bytes.load(std::memory_order_relaxed) / 2);
+  }
 
   // A streamed model's expert cache fills the host down to its own floor on
   // purpose, so below the host reserve is its steady state, not pressure.
@@ -1777,10 +1815,17 @@ const TextModelRunner& TextRunnerPool::runner() const noexcept {
 void TextRunnerPool::Idle() const {
   impl_->validated.runner->Idle();
   auto sample = impl_->HostSample();
-  const auto reserve = impl_->ExpertReserve(sample);
+  auto reserve = impl_->ExpertReserve(sample);
   if (reserve) {
     sample = impl_->ExpertSample(sample, *reserve);
     impl_->RelieveExperts(sample, *reserve);
+  } else {
+    // Relief acts on the same loss admission refuses on: memory this host lost
+    // since the load, not the small drift the load's own later allocations and
+    // the OS's page accounting leave behind.
+    const auto kept = impl_->HostReserve(sample);
+    const auto margin = impl_->HostLossMarginBytes();
+    reserve = kept > margin ? kept - margin : 0;
   }
   if (impl_->component_cache)
     (void)impl_->component_cache->RelieveHostPressure(sample, reserve);
@@ -1795,15 +1840,20 @@ std::optional<std::uint64_t> TextRunnerPool::AdmissionShortfall() const {
       return std::nullopt;
     return shortfall;
   }
-  const auto shortfall = ext::HostReserveShortfallBytes(sample);
-  if (shortfall <= kAdmissionShortfallBytes)
+  const auto reserve = impl_->HostReserve(sample);
+  const auto shortfall =
+      sample.available < reserve ? reserve - sample.available : 0;
+  if (shortfall <= impl_->HostLossMarginBytes())
     return std::nullopt;
   return shortfall;
 }
 
 void TextRunnerPool::SetHostSampler(
     std::function<ext::HostMemorySample()> sampler) {
+  // A replaced sampler is the host it reports, as read after a load would be.
+  const auto headroom = sampler ? ext::HostHeadroomBytes(sampler()) : 0;
   const std::lock_guard lock(impl_->host_sampler_mutex);
+  impl_->host_headroom_bytes.store(headroom, std::memory_order_relaxed);
   impl_->host_sampler = std::move(sampler);
 }
 

@@ -180,21 +180,29 @@ public:
   /// thread when it goes idle and about once a second while it stays idle,
   /// to return memory only running work holds (TextModelRunner::Idle()),
   /// and, when other processes leave the host short of its reserve, RAM-cache
-  /// memory (ComponentTextCache::RelieveHostPressure). A runner that streams
-  /// experts fills the host down to its expert store's floor, which then
-  /// replaces the reserve: below it, the expert cache gives memory back
-  /// first (Store::Release), and is restored once memory is back.
+  /// memory (ComponentTextCache::RelieveHostPressure). The reserve is the
+  /// larger of the free CMA pages and the headroom the load left, at most
+  /// ext::kHostSnapshotHeadroomBytes (ext::HostHeadroomBytes), less the loss
+  /// margin that names another process. A runner that streams experts fills
+  /// the host down to its expert store's floor, which then replaces the
+  /// reserve: below it, the expert cache gives memory back first
+  /// (Store::Release), and is restored once memory is back.
   void Idle() const;
-  /// The host's shortfall below its reserve (ext::HostReserveShortfallBytes)
-  /// when it is too short to admit new work: more than
-  /// kAdmissionShortfallBytes (#932), so MemAvailable below 2 GiB without
-  /// free CMA pages. Running work then finishes, the scheduler goes
-  /// idle and the RAM cache gives memory back. A runner that streams experts
-  /// refuses below half its expert store's floor instead.
+  /// The host's shortfall below its reserve when it is too short to admit new
+  /// work: more than the loss margin, which is kAdmissionShortfallBytes of a
+  /// full headroom and min(kAdmissionShortfallBytes, headroom / 2) of a
+  /// smaller one. The reserve is max(free CMA pages, the headroom the load
+  /// left) (ext::HostHeadroomBytes, sampled once after it), so a host that
+  /// keeps 4 GiB free across a load refuses below 2 GiB, and one the load left
+  /// 512 MiB refuses only once it loses 256 MiB of that. Running work then
+  /// finishes, the scheduler goes idle and the RAM cache gives memory back. A
+  /// runner that streams experts refuses below half its expert store's floor
+  /// instead.
   [[nodiscard]] std::optional<std::uint64_t> AdmissionShortfall() const;
   static constexpr std::uint64_t kAdmissionShortfallBytes =
       ext::kHostSnapshotHeadroomBytes / 2;
-  /// Replaces the live host sample (ext::SampleHostMemory), for tests.
+  /// Replaces the live host sample (ext::SampleHostMemory), for tests. The
+  /// headroom is taken from the replacement, as the load's own would be.
   void SetHostSampler(std::function<ext::HostMemorySample()> sampler);
   [[nodiscard]] std::size_t capacity() const noexcept;
   /// Validated resource claim, including host prompt-state admission inputs.

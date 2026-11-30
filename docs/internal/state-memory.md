@@ -405,25 +405,45 @@ not to the state it promised sessions. Releasing a page the cache borrowed from
 that promise raises the promise as much as MemAvailable, so only real memory
 shows what a release achieved.
 
+The reserve it measures against is `max(CmaFree, headroom)`, and the headroom
+is what the load left, not a fixed 4 GiB. A unified-memory host charges the
+weights to MemAvailable as the driver faults them in, so a load that fills the
+host leaves less than 4 GiB free: on Bazzite's gfx1151 with a 24 GiB GTT
+window, a 21.2 GiB model left 504 MiB, and no GTT or driver setting raises
+MemAvailable above what the model, its context and the OS hold together. The
+pool samples the host once, when the constructor finishes, keeps
+`min(available, 4 GiB)` (`ext::HostHeadroomBytes`) and logs
+`event=host_headroom_capped` when that is less than 4 GiB. Sampling per
+request would read the load's own weights back as pressure. Free CMA pages
+stay live in the comparison, because they are the driver's own pool: a host is
+short when MemAvailable drops below them, whatever the load left. The same
+headroom sets the loss margin, `min(2 GiB, headroom / 2)`: the host has to
+lose that much before the shortfall names another process, because a host the
+load left 512 MiB cannot lose 2 GiB, and a margin wider than the reserve would
+never refuse nor give memory back. What the load itself allocates later
+(structured-output preparation, cache metadata) is a few tens of MiB and stays
+inside the margin.
+
 - **Give back at idle.** When the text scheduler is idle, on going idle and
   then about once a second, it compares MemAvailable with the host reserve,
-  max(CmaFree, 4 GiB) (`ext::HostReserveShortfallBytes`). Below it, the RAM
-  cache evicts checkpoints, least valuable first, and gives whole state pages
-  and pinned segments back until MemAvailable is 2 GiB above the reserve.
-  Disk copies stay. `event=host_pressure_release` logs the shortfall, the
-  bytes released, the evictions and the time. The released backing comes
-  back as captures need it, under the cache's usual growth rules (free 2 MiB
-  blocks above the free floor), so it stays away while the other process
-  holds the memory.
+  `max(CmaFree, headroom)` (`ext::HostHeadroomBytes`), less the loss margin.
+  Below it, the RAM cache evicts checkpoints, least valuable first, and gives
+  whole state pages and pinned segments back until MemAvailable is 2 GiB above
+  that figure. Disk copies stay. `event=host_pressure_release` logs the
+  shortfall, the bytes released, the evictions, the time and the reserve it
+  judged against. The released backing comes back as captures need it, under
+  the cache's usual growth rules (free 2 MiB blocks above the free floor), so
+  it stays away while the other process holds the memory.
 - **Only at idle.** Unmapping a device page waits until no GPU work is in
   flight. Beside a decode loop it waited 0.05–15 s per page, without slowing
   the loop; at idle it takes 1.5 ms per 128 MiB. Measured on Flash-Next: a
   6 GiB shortfall released 8 GiB in 219 ms (35 evictions), and MemAvailable
   rose by 8.2 GB. Greedy outputs were unchanged afterwards, and the cache
   regrew once the pressure ended.
-- **Refuse new work.** While MemAvailable is more than 2 GiB below the
-  reserve, new requests get 503 `insufficient_memory` (retryable). Running
-  requests finish, and the scheduler goes idle and gives memory back.
+- **Refuse new work.** While MemAvailable is more than the loss margin below
+  the reserve, new requests get 503 `insufficient_memory` (retryable), with
+  the shortfall as `error.required_bytes`. Running requests finish, and the
+  scheduler goes idle and gives memory back.
 - **No preemption for it.** A running request is not stopped for another
   process's memory. Its pages could only be given back at idle anyway.
 - **No cgroup limit.** Demand-mapped state pages and `hipMalloc` memory are

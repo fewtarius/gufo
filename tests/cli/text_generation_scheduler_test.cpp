@@ -2845,6 +2845,63 @@ void TestHostShortfallRefusesAdmission() {
       "admission resumes once memory is back");
 }
 
+/// A load that fills a unified-memory host leaves less than the fixed 4 GiB
+/// headroom free, and no host setting raises MemAvailable above what the
+/// model, its context and the OS hold. The reserve is what the load left, and
+/// half of it is the margin, so the host that was refused for keeping 512 MiB
+/// serves its requests and is refused again only once it loses half of that.
+void TestHostReserveFollowsTheLoad() {
+  constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  auto control = std::make_shared<FakeControl>();
+  auto runner = std::make_shared<FakeRunner>(control);
+  // 512 MiB left after the load: below the 2 GiB a fixed reserve refused on.
+  std::atomic<std::uint64_t> available{512 * mib};
+  auto pool = std::make_shared<TextRunnerPool>(std::move(runner), 1);
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = available.load()};
+  });
+  auto scheduler = std::make_unique<TextGenerationScheduler>(pool);
+  Expect(
+      scheduler->Submit({1, 10}, 2, 0.0F).Wait().tokens == ExpectedTokens(1, 2),
+      "a host the load left below the headroom admits work");
+  // The load's own later allocations drift a little below the sample the
+  // reserve came from; that is not another process.
+  available = 512 * mib - 32 * mib;
+  Expect(
+      scheduler->Submit({2, 20}, 2, 0.0F).Wait().tokens == ExpectedTokens(2, 2),
+      "drift below the load-time figure still admits");
+  // 200 MiB: 312 MiB short of the reserve, beyond its 256 MiB margin.
+  available = 200 * mib;
+  bool refused = false;
+  try {
+    (void)scheduler->Submit({3, 30}, 2, 0.0F);
+  } catch (const TextGenerationError& error) {
+    refused = error.code() == TextGenerationErrorCode::kInsufficientMemory &&
+              error.http_status() == 503 && error.retryable() &&
+              error.required_bytes() == 312 * mib;
+  }
+  Expect(refused, "a host that loses more than half what it kept refuses");
+  available = 512 * mib;
+  Expect(
+      scheduler->Submit({4, 40}, 2, 0.0F).Wait().tokens == ExpectedTokens(4, 2),
+      "admission resumes once the lost memory is back");
+  // Free CMA pages are the driver's own pool: a host is short when
+  // MemAvailable drops below them, whatever the load left.
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = 512 * mib,
+                                       .cma_free = 4 * gib};
+  });
+  refused = false;
+  try {
+    (void)scheduler->Submit({5, 50}, 2, 0.0F);
+  } catch (const TextGenerationError& error) {
+    refused = error.code() == TextGenerationErrorCode::kInsufficientMemory &&
+              error.required_bytes() == 4 * gib - 512 * mib;
+  }
+  Expect(refused, "a host below its free CMA pages refuses");
+}
+
 void TestIdleDeviceProbe() {
   using Status = TextModelRunner::DeviceProbeStatus;
   auto control = std::make_shared<FakeControl>();
@@ -4655,6 +4712,7 @@ int main() {
   TestIdleDeviceProbe();
   TestIdleNotifiesRunnerWhileIdle();
   TestHostShortfallRefusesAdmission();
+  TestHostReserveFollowsTheLoad();
   TestStallMonitor();
   Expect(
       gufo::server::testing::RequestsProcessing() == 0 &&

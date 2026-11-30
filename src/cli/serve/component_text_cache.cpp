@@ -6,8 +6,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <fstream>
 #include <exception>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -3612,7 +3612,7 @@ std::size_t ComponentTextCache::RelieveHostPressure(
                      std::to_string(std::chrono::duration<double, std::milli>(
                                         Clock::now() - start)
                                         .count()) +
-                     " " + ext::DescribeHostMemory(sample));
+                     " " + ext::DescribeHostMemory(sample, reserve));
   }
   return released;
 }

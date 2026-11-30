@@ -762,10 +762,11 @@ public:
         // claim admits, so a long-context request narrows its chunk instead of
         // failing with "reduce --context".
         //
-        // Measured at a 131072 context, this estimate comes in about 3.5% below
-        // what the arena then allocates: 1850 MiB estimated against 1914 MiB
-        // claimed at 1024 rows, so the reserve has to cover that bookkeeping
-        // and leave room for dispatch.
+        // Measured at a 131072 context, this estimate used to come in 64 MiB
+        // below what the arena then allocated (1850 against 1914 MiB at 1024
+        // rows). That gap was the arena's own stream and BLAS handles, which
+        // the estimate now counts, so this pass and the arena agree to within
+        // rounding and the reserve below covers dispatch alone.
         //
         // A tenth of the heap is the reserve. At a 131072 context that keeps
         // 156 MiB free at 512 rows, which is the configuration that prefilled

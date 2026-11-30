@@ -21,6 +21,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/state_memory.hpp"
 #include "src/core/hip/transfer_pool.hpp"
+#include "src/core/logging/logging.hpp"
 #include "src/mem/ledger.hpp"
 #include "src/mem/lendable.hpp"
 #include "src/mem/remap_barrier.hpp"
@@ -81,8 +82,21 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
   };
   auto result = std::make_unique<cache::ComponentCacheResources>();
   result->adapter = std::move(adapter);
+  std::size_t heap_before_lanes = 0, heap_total_before_lanes = 0;
+  hipMemGetInfo(&heap_before_lanes, &heap_total_before_lanes);
   auto backing =
       std::make_shared<Backing>(hooks.transfer_streams, hooks.transfer_leases);
+  std::size_t heap_after_lanes = 0, heap_total_after_lanes = 0;
+  hipMemGetInfo(&heap_after_lanes, &heap_total_after_lanes);
+  server::Logger::Info(
+      "cache",
+      "schema=component-cache-v1 event=transfer_runtime heap_before_mib=" +
+          std::to_string(heap_before_lanes >> 20) + " heap_after_mib=" +
+          std::to_string(heap_after_lanes >> 20) + " lane_heap_mib=" +
+          std::to_string((heap_before_lanes > heap_after_lanes
+                              ? heap_before_lanes - heap_after_lanes
+                              : 0) >>
+                         20));
   if (hooks.info)
     hooks.info(
         "schema=component-cache-v1 event=transfer_resources "
@@ -90,6 +104,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
         std::to_string(hooks.transfer_streams) + " event_leases=" +
         std::to_string(hooks.transfer_leases ? hooks.transfer_leases
                                              : hooks.transfer_streams) +
+        " lane_heap_bytes=" +
+        std::to_string(heap_before_lanes > heap_after_lanes
+                           ? heap_before_lanes - heap_after_lanes
+                           : 0) +
         " allocation=eager restore_engine=" +
         (backing->restore.HasEngine() ? "sdma" : "none"));
   result->transfer_batch_size = 16;

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -51,6 +52,30 @@ namespace {
 }
 
 constexpr std::size_t kMaxTargetLayerTaps = 5;
+
+/// What an arena's own runtime objects cost the device pool.
+///
+/// Every arena creates a stream, a hipBLAS handle and a hipBLASLt handle, and
+/// all three are device allocations in the pool the activation buffers come
+/// from. Measured on ROCm 7 with gfx1151 they cost 91 to 93 MiB together once
+/// the process has already created a stream, which it always has by the time
+/// an arena exists (the loader copies the weights over one). The first arena
+/// in a process therefore uses this figure and every later one uses what the
+/// previous arena measured, so nothing here is charged twice.
+constexpr std::size_t kRuntimeObjectsBytes = std::size_t{96} << 20;
+
+/// The runtime-object cost the last arena in this process measured. Zero until
+/// one has been built.
+std::atomic<std::size_t> g_runtime_objects_bytes{0};
+
+/// The runtime-object cost to plan with: the measured figure when an arena has
+/// reported one, the built-in figure until then.
+[[nodiscard]] std::size_t RuntimeObjectsBytes() noexcept {
+  const std::size_t measured =
+      g_runtime_objects_bytes.load(std::memory_order_relaxed);
+  return measured != 0 ? measured : kRuntimeObjectsBytes;
+}
+
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -494,6 +519,12 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
 
   QwenGpuMemoryUsage usage;
   auto& scratch = usage.temporary_scratch_bytes;
+  // The arena's stream and BLAS contexts are charged to the same pool as the
+  // buffers below. They are not scratch, but a plan that asks what the arena
+  // will cost has to carry them: 91 MiB against a 1.3 GiB budget is the
+  // difference between admitting a context and refusing it, and an estimator
+  // that omits them picks a chunk width the arena cannot hold.
+  CheckedAdd(RuntimeObjectsBytes(), &scratch);
   AddAllocation(CheckedMultiply(batch, hidden), sizeof(float), &scratch);
   AddAllocation(CheckedMultiply(batch, hidden), sizeof(float), &scratch);
   AddAllocation(CheckedMultiply(batch, attention), sizeof(float), &scratch);
@@ -940,6 +971,16 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
     hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+    // What those three objects took, so the next plan in this process budgets
+    // for the real figure rather than the built-in one.
+    std::size_t heap_free_after_runtime = 0;
+    std::size_t heap_total_after_runtime = 0;
+    if (hipMemGetInfo(&heap_free_after_runtime, &heap_total_after_runtime) ==
+            hipSuccess &&
+        heap_free_after_runtime < heap_free_at_entry) {
+      g_runtime_objects_bytes.store(heap_free_at_entry - heap_free_after_runtime,
+                                    std::memory_order_relaxed);
+    }
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t intermediate_size = config_.intermediate_size;
@@ -1084,6 +1125,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
           "event=arena_footprint context=" + std::to_string(max_context_) +
               " batch=" + std::to_string(batch) + " scratch_mib=" +
               std::to_string(mib(usage.temporary_scratch_bytes)) +
+              " runtime_mib=" + std::to_string(mib(RuntimeObjectsBytes())) +
               " recurrent_mib=" + std::to_string(mib(resident)) +
               " measured_mib=" +
               std::to_string(mib(heap_free_at_entry - heap_free)) +

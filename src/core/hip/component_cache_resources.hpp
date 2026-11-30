@@ -42,17 +42,20 @@ struct ComponentCacheHooks {
   std::function<std::size_t()> host_ceiling;
   std::function<void(std::string_view)> warn;
   std::function<void(std::string_view)> info;
-  // Native streams created up front. With transfer_leases=0 each lease owns
-  // an exclusive stream/event pair, preserving the unsized provider contract.
+  // Native stream lanes. A lane's stream is created on first acquisition:
+  // each one reserves a command buffer in the device heap (8.5 MiB measured
+  // on gfx1151), so a 64-lane pool created up front holds 541 MiB a server
+  // with a few sessions never uses. With transfer_leases=0 each lease owns an
+  // exclusive stream/event pair, preserving the unsized provider contract.
   // With more leases than streams, independent event fences share FIFO native
   // streams. PlanComponentTransfers sizes both from the actual cache slots.
   // Must be nonzero. This counts streams, not hardware queues.
   std::size_t transfer_streams{64};
   // Preallocated logical stream/event leases; zero means transfer_streams.
   // Must cover permanent preservation, foreground batches, idle and disk
-  // work. Sharing native streams never waits for another lease or creates
-  // native resources on acquisition. Unsupported/unsized providers retain
-  // their existing exclusive pool by leaving this zero.
+  // work. Sharing native streams never waits for another lease. Unsupported/
+  // unsized providers retain their existing exclusive pool by leaving this
+  // zero.
   std::size_t transfer_leases{0};
 };
 

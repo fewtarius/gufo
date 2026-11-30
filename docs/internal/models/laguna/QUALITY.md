@@ -41,10 +41,6 @@ defect:
   the target's own logits, so an accepted draft is the target's token. A rejected
   draft costs a verification pass, not correctness.
 
-The NPU path is not in this list because it no longer exists: upstream removed the
-NPU stack, and the Laguna offload was worth +0.2% to +2.4%, so it was not
-re-vendored.
-
 ## Replay guarantees
 
 A snapshot restored into a session reproduces the cold session's output. The
@@ -57,16 +53,14 @@ of them from the restored state.
 - No test compares GPU logits against the CPU reference; see above.
 - The batched-versus-sequential divergence at n=16 has no root cause yet.
 - The q8_0 KV cache has no measured KL divergence against F16 for this model. The
-  codec contract is shared and cross-checked against its own upstream, but the
-  per-model quality cost is unmeasured.
-
+  codec contract is shared and its device path is checked against the host codec
+  byte for byte, but the per-model quality cost is unmeasured.
 - Tool calls need a description. The artifact's template renders `tool | tojson`
   of what the client sent, and a function sent without a description is called
   far less reliably under `tool_choice: "auto"`: the model answers in prose
-  instead ("I don't have access to a function called ...") for some names, on
-  the fork and on upstream's code alike, while `tool_choice: "required"` calls
-  it. Every client that builds tool definitions from a schema sends one.
-
+  instead ("I don't have access to a function called ...") for some names,
+  while `tool_choice: "required"` calls it. Every client that builds tool
+  definitions from a schema sends one.
 - **UI side requests get a label prefix.** Asked to reply with only `TITLE`,
   Laguna answers `TITLE: Blue Lantern and Empty Shelf`; asked for only `TAGS`
   it lists them after the label. The suite that checks this

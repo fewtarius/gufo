@@ -21,12 +21,43 @@ files that Laguna's presence requires.
 
 ## What this fork does not carry
 
-- **The NPU stack.** Upstream removed it. The Laguna NPU path was worth
-  +0.2% to +2.4%, and re-vendoring the XCLBIN blobs to keep that was not
-  worth it.
+- **Laguna's expert offload.** Laguna's forward pass has no NPU step, so the
+  shared-expert gate/up is computed on the GPU like every other matrix. The NPU
+  runtime itself is in the tree and built; what is absent is a place in
+  Laguna's forward pass that would use it. [The NPU](#the-npu) has the reason.
 - **Flint and GLM-5.3.** Models from the fork this work started from, which
   upstream does not have and this fork does not need.
-- **The Flash-Next performance series.** Upstream took its own.
+- **A fork-specific Flash-Next performance series.** The series in this tree is
+  upstream's, documented under
+  [docs/internal/models/qwen3.8-flash-next](docs/internal/models/qwen3.8-flash-next/README.md).
+
+## The NPU
+
+The XDNA NPU is part of this tree and built with it. `src/core/npu` drives the
+device through XRT, `src/core/npu/kernels` holds the designs compiled at build
+time, and three sidecar encoders run on it: EmbeddingGemma 2 with `--npu`,
+Qwen3-ASR and Qwen3-TTS.
+
+It is a second engine, not a helper for the GPU. Measured on a Strix Halo on
+November 13, 2026
+([evidence](docs/internal/models/embeddinggemma-2/BENCHMARKS.md#npu)),
+standalone embedding runs at 15-31% of the GPU's throughput. The designs do
+matrix products; norms, activations and softmax stay on the host, about 190
+dependent dispatches per request, and the program is limited by data movement
+rather than arithmetic ([the NPU notes](docs/internal/npu.md)). What the NPU
+buys is concurrency: those encoders hold the array while the GPU holds a chat
+model, and neither waits for the other.
+
+The NPU therefore earns its place on work that runs beside the GPU, not inside
+its critical path. That is the whole of the Laguna decision: decode on this
+part moves as much data as it computes, and both engines draw on the same
+memory, so a dispatch and a copy per layer reallocates the bottleneck instead
+of relieving it.
+
+`GUFO_ENABLE_NPU` defaults to `AUTO`: the module builds where XRT is present,
+and a host without XRT builds the rest of the tree unchanged. `ON` requires
+XRT. To install it, see
+[build from source](docs/install.md#build-from-source).
 
 ## How to build
 
@@ -94,40 +125,39 @@ small and self-contained:
 
 | File | Why |
 |---|---|
-| `src/core/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization upstream does not have. |
+| `src/core/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. |
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
 | `src/cli/serve/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. |
 | `src/cli/serve/openai_chat.cpp` | The Laguna parser reaches the model's scanner through the dialect contract instead of naming the model. |
 | `src/models/qwen/hip/dflash.hpp`, `src/models/qwen/hip/dflash/{executor.cpp,model.cpp}` | Device-side target-context injection, a rewind of the injected frontier, a persistent snapshot of that frontier, and a creation overload for a target that is not a `QwenGpuModel`. |
-| `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 support, which upstream dropped. The Laguna drafter is a v1 model. |
+| `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 weight loading. The Laguna drafter is a v1 model. |
 | `src/families/qwen/kernels/dflash_kernels.{hpp,hip}` | The v1 attention gate and the per-tap RMSNorm. |
-| `src/families/qwen/text/tokenizer.{hpp,cpp}` | The Laguna control tokens and the Laguna pre-tokenizer, both of which upstream's tokenizer rewrite dropped. |
+| `src/families/qwen/text/tokenizer.{hpp,cpp}` | The Laguna control tokens and the Laguna pre-tokenizer, which the artifact's chat template and tokenizer require. |
 | `src/models/qwen38_flash_next/kernels/rocm/**` | The richer MMQ surface the Laguna engine uses, the paired routed gate/up GEMM with a selectable tile width, and the routed GEMM tile widths the Laguna experts ask for. |
 | `src/models/qwen38_flash_next/extension.cmake`, `extension.json` | The MMQ kernel library is declared as an extension target and exported as `gufo::qwen38_flash_next_mmq`, because the Qwen and Laguna extensions link it and upstream's extension gate requires a declared dependency and a namespaced export. |
 | `src/models/qwen/extension.cmake`, `extension.json` | Lists `qwen38_flash_next` in `depends` and links that extension's two exports. |
 | `src/models/qwen/hip/arena.cpp` | The q8_0 plane lives in upstream's page-backed state region, so `d_attention_kv_q8` points into it instead of its own allocation; the plane geometry is shared by the snapshot copies; a purely recurrent model declares and snapshots no plane. |
 | `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
-| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and fixes to upstream's own link errors (see below). `GUFO_ENABLE_NPU` defaults to `AUTO`, which builds upstream's NPU module wherever XRT is present and skips it where it is not, because this fork's own models run on the GPU; `ON` restores upstream's requirement and `OFF` builds a GPU-only tree. |
-| `tests/models/deepseek_v4_flash/CMakeLists.txt` | A fix to upstream's own link error. |
-| `tests/models/qwen27b/serving_test.cpp` | A fix to upstream's own API drift. |
+| `CMakeLists.txt` | The KV codec in `gufo_core`, its test, the Laguna tests, and the link fixes below. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. |
+| `tests/models/deepseek_v4_flash/CMakeLists.txt` | Undefined `ds4_*` symbols at link time, fixed here. |
+| `tests/models/qwen27b/serving_test.cpp` | Serving-test API drift, fixed here. |
 
-### Upstream's own breakage this fork fixes
+### Fixes to the merged tree
 
-Besides the two link errors below, upstream's extension refactor left two
-tests calling APIs it had removed: the DeepSeek V4 Flash serving test called
-a model-specific `load` overload that moved into the model's runner factory,
-and the Qwen3.8-27B GPU serving test called a `QwenDFlashGpuModel::Open`
-that no longer exists and defined an incomplete `SpeculativeOptions`. Both
-are fixed here.
+The merge left four defects that keep a clean checkout from building and
+running its tests. All four are fixed here.
 
-### Two upstream link errors this fork fixes
+Two tests called APIs that the extension refactor had moved: the DeepSeek V4
+Flash serving test called a model-specific `load` overload that now lives in
+the model's runner factory, and the Qwen3.8-27B GPU serving test called a
+`QwenDFlashGpuModel::Open` that no longer exists and defined an incomplete
+`SpeculativeOptions`.
 
-`src/cli/extension_diagnostics.cpp` was moved out of the library that
-`src/cli/diagnose/diagnose.cpp` lives in, so every target linking the
-diagnostics library failed to link with an undefined `ExtensionDiagnostics`.
-And the DeepSeek V4 Flash tests linked the CPU tier while calling into the
-HIP tier, so they failed with undefined `ds4_*` symbols. Both are fixed
-here, which makes this fork's test suite complete where upstream's is not.
+Two link errors: `src/cli/extension_diagnostics.cpp` had moved out of the
+library that `src/cli/diagnose/diagnose.cpp` lives in, so every target linking
+the diagnostics library failed with an undefined `ExtensionDiagnostics`; and
+the DeepSeek V4 Flash tests linked the CPU tier while calling into the HIP
+tier, so they failed with undefined `ds4_*` symbols.
 
 ## Keeping up with upstream
 
@@ -149,8 +179,7 @@ git merge upstream/main
 - Take `version.txt` and `CHANGELOG.md` from upstream: they describe upstream's
   release, not the fork's work. [docs/internal/releasing.md](docs/internal/releasing.md)
   has the full procedure, including the tag that records the adoption.
-- Upstream deleted the NPU stack and refactored the serve layer into
-  `src/ext/`. A future upstream refactor of that layer will hit
+- The serve layer moved into `src/ext/`. A refactor of that layer hits
   `runner_body.inc` and the DFlash executor first.
 
 ## Provenance

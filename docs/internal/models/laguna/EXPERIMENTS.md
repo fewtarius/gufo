@@ -2,17 +2,28 @@
 
 Retained decisions and the measurements that settled them.
 
-## The NPU path was dropped
+## Laguna runs on the GPU, with no NPU step
 
-The Laguna engine carried an NPU offload for the shared-expert gate/up, worth
-+0.2% to +2.4% depending on depth. Upstream removed the NPU stack entirely
-(commit `f6d3bbb7`, "refactor: remove unused NPU stack and consolidate model
-docs"), including the XCLBIN blobs the path needs. Re-vendoring that stack to
-keep a 1% gain was not worth the maintenance, so the path was removed rather
-than carried.
+Laguna's forward pass has no NPU step, so the shared-expert gate/up is computed
+on the GPU like every other matrix. The reason is what the device is good at,
+and it is not this.
 
-The two-bank prefill that existed only to hide NPU work behind GPU work went
-with it. The plain prefill path is unchanged.
+The designs do matrix products; norms, activations and softmax stay on the
+host, an embedding request costs about 190 dependent dispatches, and the
+program is limited by data movement rather than arithmetic ([the NPU
+notes](../../npu.md)). Standalone, an embedding pass runs at 15-31% of the
+GPU's throughput ([measured November 13,
+2026](../embeddinggemma-2/BENCHMARKS.md#npu)). Decode on this part moves about
+as much data as it computes and both engines draw on the same memory, so a
+dispatch and a copy per layer reallocates the bottleneck instead of relieving
+it.
+
+There is one prefill path; a second bank that overlaps work with the NPU would
+have nothing to overlap.
+
+The NPU earns its place in this tree on work that runs beside the GPU:
+EmbeddingGemma 2, Qwen3-ASR and Qwen3-TTS hold the array while a chat model
+holds the GPU.
 
 ## Block-sparse attention is opt-in
 
@@ -54,18 +65,19 @@ It saves 6.2 GiB of device memory at a 262144-token context (-7%) and costs
 3.7% of prefill and plain decode. With the drafter on it costs more, because
 draft acceptance falls from 57% to 41%. F16 stays the default.
 
-## The DFlash executor gained three methods
+## The DFlash executor carries three Laguna methods
 
-The upstream executor had no device-side target-context injection, no rewind,
-and no persistent snapshot of the injected context. Laguna needs all three:
-it captures the drafter's taps on the device, rewinds the drafter's frontier
-with the target's K/V rewind, and carries the drafter's frontier in the
-session snapshot. The methods were ported from the fork this work started
-from and adapted to the upstream executor's internals.
+Laguna needs three things of the drafter's executor: device-side
+target-context injection, a rewind of the injected frontier, and a persistent
+snapshot of that context. It captures the drafter's taps on the device, rewinds
+the drafter's frontier with the target's K/V rewind, and carries the frontier
+in the session snapshot. All three are in the executor Laguna uses, ported from
+the fork this work started from and adapted to this tree's internals.
 
-## The upstream build had two link errors
+## Two link errors in the merged tree
 
-`src/cli/extension_diagnostics.cpp` was moved out of the library that
+`src/cli/extension_diagnostics.cpp` had moved out of the library that
 `src/cli/diagnose/diagnose.cpp` lives in, so every target that linked the
-diagnostics library failed to link. And the DeepSeek V4 Flash tests linked
-the CPU tier while calling into the HIP tier. Both were fixed here.
+diagnostics library failed with an undefined `ExtensionDiagnostics`. And the
+DeepSeek V4 Flash tests linked the CPU tier while calling into the HIP tier.
+Both are fixed here.

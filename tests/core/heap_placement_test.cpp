@@ -21,7 +21,10 @@ int main() {
   using gufo::hip::HeapBudget;
   using gufo::hip::HeapFitsAboveReserve;
   using gufo::hip::kDispatchReserve;
+  using gufo::hip::kWeightReserve;
   using gufo::hip::Placement;
+  using gufo::hip::WeightReserve;
+  using gufo::hip::WeightsFitAboveReserve;
   constexpr std::uint64_t kGiB = 1ull << 30;
 
   Expect(kDispatchReserve == 4 * kGiB, "dispatch reserve is 4 GiB");
@@ -48,6 +51,18 @@ int main() {
   Expect(!HeapFitsAboveReserve(kTight, kTight * 3 / 4 + 1),
          "one byte over the tight budget is rejected");
 
+  // The weight set keeps its own reserve. A heap with room keeps a gigabyte,
+  // and a heap that cannot afford one keeps the quarter rule.
+  Expect(kWeightReserve == kGiB, "the weight reserve is 1 GiB");
+  Expect(WeightReserve(16 * kGiB) == kWeightReserve,
+         "a heap with room keeps the flat weight reserve");
+  Expect(WeightReserve(kTight) == kTight / 4,
+         "a tight heap keeps a quarter for the weights too");
+  Expect(WeightsFitAboveReserve(16 * kGiB, 15 * kGiB),
+         "weights leaving the weight reserve are device-resident");
+  Expect(!WeightsFitAboveReserve(16 * kGiB, 15 * kGiB + 1),
+         "weights eating into the weight reserve are not");
+
   // Measured heaps on a 128 GiB Strix Halo: the stock ttm.pages_limit of
   // half RAM, and ttm.pages_limit=32505856 (124 GiB).
   constexpr std::uint64_t kStockHeap = 67147403264ull;
@@ -61,14 +76,27 @@ int main() {
          "a model that fits the enlarged heap uses hipMalloc");
   Expect(ChooseWeightPlacement(kStockHeap, kSmallModel) == Placement::kMalloc,
          "a model that fits the stock heap uses hipMalloc");
-  Expect(ChooseWeightPlacement(kModel + kDispatchReserve, kModel) ==
+  Expect(ChooseWeightPlacement(kModel + kWeightReserve, kModel) ==
              Placement::kMalloc,
-         "a model leaving exactly the reserve uses hipMalloc");
-  Expect(ChooseWeightPlacement(kModel + kDispatchReserve - 1, kModel) ==
+         "a model leaving exactly the weight reserve uses hipMalloc");
+  Expect(ChooseWeightPlacement(kModel + kWeightReserve - 1, kModel) ==
              Placement::kManaged,
-         "a model eating into the reserve is managed");
+         "a model eating into the weight reserve is managed");
   Expect(ChooseWeightPlacement(0, 0) == Placement::kManaged,
          "an empty heap is managed");
+
+  // The reported failure: a 26 GiB deck with a 24 GiB GTT heap holding a
+  // 21.8 GiB model. The flat dispatch reserve rejects the device placement,
+  // and the registered copy it falls back to is swappable - the GPU read the
+  // swapped pages back as garbage and the request died with non-finite logits.
+  constexpr std::uint64_t kDeckHeap = 24576ull * 1024 * 1024;
+  constexpr std::uint64_t kDeckWeights = 21794ull * 1024 * 1024;
+  Expect(!HeapFitsAboveReserve(kDeckHeap, kDeckWeights),
+         "the flat dispatch reserve rejects the deck's weights");
+  Expect(WeightsFitAboveReserve(kDeckHeap, kDeckWeights),
+         "the weight reserve admits them");
+  Expect(ChooseWeightPlacement(kDeckHeap, kDeckWeights) == Placement::kMalloc,
+         "the deck's weights are device-resident");
 
   // A 96 GiB BIOS carve-out. Flash-Next Q4 + MTP uploads about 80 GiB of
   // tensors; its shard files total about 106 GiB because the n-gram table

@@ -74,13 +74,13 @@ public:
     if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
       return;
     }
-    reserve_ = DispatchReserve(free_bytes);
+    reserve_ = WeightReserve(free_bytes);
     placement_ = ChooseWeightPlacement(free_bytes, total_weight_bytes);
   }
 
   [[nodiscard]] Placement placement() const noexcept { return placement_; }
 
-  /// The dispatch reserve the placement decision held back.
+  /// The reserve the placement decision held back for the rest of the load.
   [[nodiscard]] std::uint64_t reserve_bytes() const noexcept {
     return reserve_;
   }

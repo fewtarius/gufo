@@ -34,9 +34,36 @@ inline constexpr std::uint64_t kDispatchReserve = 4ull << 30;
 
 enum class Placement { kMalloc, kManaged };
 
+/// What the weights leave behind, where the flat reserve does not apply.
+///
+/// The weights are the whole pool on an APU: 21.8 GiB against a 24 GiB GTT
+/// heap on a 26 GiB deck leaves 2.2 GiB for KV, scratch and submission. The
+/// flat reserve is sized for a heap that is still being filled, so applied to
+/// the weight set it rejects a plan that fits - and the rejected plan falls
+/// back to a registered anonymous copy, which the kernel reclaims under host
+/// pressure. The GPU then reads the reclaimed pages as garbage and the logits
+/// go non-finite. Command submission needs 74-275 MiB once the weights are in,
+/// so a gigabyte is the reserve the weight set keeps.
+inline constexpr std::uint64_t kWeightReserve = 1ull << 30;
+
+/// The reserve the weight set leaves in a heap with `free_bytes` free.
+[[nodiscard]] inline std::uint64_t WeightReserve(std::uint64_t free_bytes) {
+  return std::min(kWeightReserve, DispatchReserve(free_bytes));
+}
+
+/// True when the whole weight set can be device-resident, leaving the weight
+/// reserve free. Decide this once for the set: a per-region test compares one
+/// shard against the reserve and picks a different placement for the regions
+/// that follow it.
+[[nodiscard]] inline bool WeightsFitAboveReserve(
+    std::uint64_t free_bytes, std::uint64_t total_weight_bytes) {
+  const std::uint64_t reserve = WeightReserve(free_bytes);
+  return free_bytes > reserve && total_weight_bytes <= free_bytes - reserve;
+}
+
 [[nodiscard]] inline Placement ChooseWeightPlacement(
     std::uint64_t free_bytes, std::uint64_t total_weight_bytes) {
-  return free_bytes != 0 && HeapFitsAboveReserve(free_bytes, total_weight_bytes)
+  return WeightsFitAboveReserve(free_bytes, total_weight_bytes)
              ? Placement::kMalloc
              : Placement::kManaged;
 }

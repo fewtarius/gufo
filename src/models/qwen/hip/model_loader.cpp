@@ -6,6 +6,7 @@
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/families/qwen/text/chat_template.hpp>
+#include <gufo/ext/logging.hpp>
 #include <gufo/ext/platform/pages.hpp>
 #include <gufo/ext/platform/prefault.hpp>
 #include <limits>
@@ -199,6 +200,30 @@ void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
     return false;
   }
 
+  // One decision for the whole set. Testing each region on its own against the
+  // reserve lets the first shard take device memory and sends every region
+  // after it to the registered copy, which is the layout the kernel reclaims.
+  std::uint64_t total_weight_bytes = 0;
+  for (const auto& source : source_regions)
+    total_weight_bytes += source.size;
+
+  std::size_t heap_free = 0;
+  std::size_t heap_total = 0;
+  const bool device_resident =
+      mem::MemGetInfo(&heap_free, &heap_total) == hipSuccess &&
+      WeightsFitAboveReserve(heap_free, total_weight_bytes);
+  if (server::Logger::Enabled(server::LogLevel::kInfo)) {
+    const auto mib = [](std::uint64_t bytes) { return bytes >> 20; };
+    server::Logger::Info(
+        "loader",
+        "event=weight_placement placement=" +
+            std::string(device_resident ? "device" : "copy") +
+            " total_mib=" + std::to_string(mib(total_weight_bytes)) +
+            " free_mib=" + std::to_string(mib(heap_free)) +
+            " reserve_mib=" + std::to_string(mib(WeightReserve(heap_free))) +
+            " regions=" + std::to_string(source_regions.size()));
+  }
+
   weight_regions.resize(source_regions.size());
   std::vector<std::size_t> device_regions;
   for (std::size_t i = 0; i < source_regions.size(); ++i) {
@@ -213,10 +238,7 @@ void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
       // Read through the page cache where the platform allows it, so a
       // warm reload does not wait on the disk; otherwise (Windows) the
       // bounded file pipeline fills the region without touching the mapping.
-      std::size_t free_bytes = 0;
-      std::size_t total_bytes = 0;
-      if (mem::MemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
-          HeapFitsAboveReserve(free_bytes, source.size) &&
+      if (device_resident &&
           AllocateDeviceRegion(source, destination) == hipSuccess) {
         if (platform::CanVisitMappedChunks())
           map_error = CopyMappedRegion(source, destination.device_data);

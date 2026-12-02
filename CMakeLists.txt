@@ -371,7 +371,8 @@ if (ENGINE_ENABLE_HIP)
     "$<$<PLATFORM_ID:Windows>:${PROJECT_SOURCE_DIR}/src/core/hip/copy_engine_windows.cpp>"
     src/core/hip/snapshot_copy.hip
     src/core/hip/transfer_pool.cpp)
-  target_link_libraries(gufo_cache_hip PUBLIC gufo_cache gufo_hip_host hip::host)
+  target_link_libraries(gufo_cache_hip PUBLIC gufo_cache gufo_hip_host gufo_logging
+    hip::host)
   # The copy engine resolves ROCr's functions from the runtime HIP loaded, so
   # it needs only the headers.
   if (NOT WIN32 AND TARGET hsa-runtime64::hsa-runtime64)

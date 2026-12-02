@@ -17,7 +17,7 @@
 #include <utility>
 
 #include "gufo/ext/logging.hpp"
-#include "src/core/hip/heap_placement.hpp"
+#include "gufo/ext/experimental/heap_placement.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/models/qwen/hip/executor.hpp"

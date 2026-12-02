@@ -143,6 +143,13 @@ and queue limits. Rust tests cover protocol rejections and buffer reuse;
 their ports shipped in v0.34.0 or earlier. The audio decoder has no frozen C++ oracle; its independent
 symphonia PCM and numerical resampler checks remain.
 
+`audio_websocket_test` also compares ASR and TTS WebSocket sessions with
+`tests/cli/audio_websocket_golden.jsonl`, generated on `main` before the Rust
+ports: every frame in and out, the close code, the `asr` and `tts` log lines
+and what the scripted fakes were asked. Regenerate it with
+`GUFO_AUDIO_WEBSOCKET_GOLDEN_WRITE=1` only from code whose behavior is meant to
+change, and list each difference in the PR.
+
 `gguf_header_test` checks the Rust GGUF header parser through its C++ caller,
 `GgufReader::OpenMemory`, with expected results: every metadata value type as
 the C++ variant holds it, strings that point into the parsed bytes, arrays of
@@ -300,6 +307,33 @@ snapshot restoration and sampled Flash-Next MTP replay.
 Qwen27B also checks exact restoration after cancellation between layers.
 Use the [HTTP continuation check](server.md#hip-execution)
 for cancellation, thinking controls and disk restart.
+
+## CLI parity goldens
+
+`cli_parity_test` replays about 790 recorded invocations of every `ArgParser`
+subcommand (`prompt`, `chat`, `bench`, `eval`, `video`, `transcribe`, `speak`,
+`decide`, `probe`, `serve` and each `serve` modality). It compares exit codes,
+stdout and stderr byte for byte. The probes cover help routing, help after
+other arguments, every option spelling, missing values, unknown options,
+integer and float widths and a value conversion corpus. Each probe runs in
+empty working, model, extension and home directories and ends with two unknown
+options, so parsing fails before any model loads. The test runs in `check-pr`
+on Linux only.
+
+The goldens live in `tests/fixtures/cli_parity/`: one help text per parser and
+one case per line in `cases.jsonl`. The probes come from each parser's
+`--help`, so an option missing from the help is not probed; `eval`,
+`transcribe` and `serve` build their help from a second option table. The
+`Provider options` block is removed from every reply, so the same goldens pass
+on every extension selection and on HIP builds.
+
+Any mismatch prints the help diff or the expected and actual replies. When the
+change is intended, re-record from a `cpu-test` build and review the fixture
+diff:
+
+```sh
+python3 tests/cli/cli_parity.py --record build/cpu-test/gufo tests/fixtures/cli_parity
+```
 
 ## NPU device checks
 

@@ -593,6 +593,8 @@ add_library(gufo_http STATIC
   src/cli/serve/asr_service.cpp
   src/cli/serve/embeddings_api.cpp
   src/cli/serve/embedding_service.cpp
+  src/cli/serve/rerank_api.cpp
+  src/cli/serve/rerank_service.cpp
   src/cli/serve/audio_tts_api.cpp
   src/cli/serve/tts_service.cpp
   src/cli/serve/video_api.cpp
@@ -646,8 +648,7 @@ target_sources(gufo PRIVATE src/cli/extension/modules.cpp
   src/cli/extension/registry.cpp src/cli/model/catalog.cpp
   src/cli/model/download.cpp src/cli/model/model.cpp src/cli/model/source.cpp
   src/cli/model/store.cpp)
-set_property(SOURCE src/cli/extension/modules.cpp
-  src/cli/extension/store.cpp APPEND PROPERTY
+set_property(SOURCE src/cli/extension/modules.cpp APPEND PROPERTY
   COMPILE_DEFINITIONS GUFO_EXTENSION_BUILD_ID="${gufo_extension_build_id}"
   GUFO_EXTENSION_HOST_EXTENSIONS="${gufo_extension_host_extensions}"
   GUFO_EXECUTABLE_FILE_NAME="$<TARGET_FILE_NAME:gufo>")
@@ -1008,6 +1009,9 @@ endfunction()
   add_test(NAME gufo_serve_tts_help COMMAND gufo serve tts --help)
   set_tests_properties(gufo_serve_tts_help PROPERTIES
     LABELS "cpu;server;cli;qwen3-tts")
+  add_test(NAME gufo_serve_rerank_help COMMAND gufo serve rerank --help)
+  set_tests_properties(gufo_serve_rerank_help PROPERTIES
+    LABELS "cpu;server;cli;rerank")
   add_test(NAME gufo_serve_embedding_help COMMAND gufo serve embedding --help)
   set_tests_properties(gufo_serve_embedding_help PROPERTIES
     LABELS "cpu;server;cli;embedding-gemma2")
@@ -1215,6 +1219,12 @@ endfunction()
   set_tests_properties(multipart_test PROPERTIES
     LABELS "cpu;server;http;correctness")
 
+  add_executable(rerank_api_test tests/cli/rerank_api_test.cpp)
+  target_link_libraries(rerank_api_test PRIVATE gufo_http)
+  add_test(NAME rerank_api_test COMMAND rerank_api_test)
+  set_tests_properties(rerank_api_test PROPERTIES
+    LABELS "cpu;server;http;api;correctness" TIMEOUT 30)
+
   # These HTTP/WebSocket suites drive raw POSIX sockets or fork() directly.
   if (NOT WIN32)
   add_executable(http_server_test tests/cli/http_server_test.cpp)
@@ -1250,6 +1260,8 @@ endfunction()
 
   add_executable(audio_websocket_test tests/cli/audio_websocket_test.cpp)
   target_link_libraries(audio_websocket_test PRIVATE gufo_http)
+  target_compile_definitions(audio_websocket_test PRIVATE
+    GUFO_AUDIO_WEBSOCKET_GOLDEN="${PROJECT_SOURCE_DIR}/tests/cli/audio_websocket_golden.jsonl")
   add_test(NAME audio_websocket_test COMMAND audio_websocket_test)
   set_tests_properties(audio_websocket_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
   endif()
@@ -1258,6 +1270,13 @@ endfunction()
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/serve_test.py
       $<TARGET_FILE:gufo>)
   set_tests_properties(serve_cli_test PROPERTIES LABELS "cpu;server;cli" TIMEOUT 30)
+
+  # Help, parse-error and exit-code goldens for every ArgParser subcommand.
+  # Re-record with `--record` when the CLI changes on purpose.
+  add_test(NAME cli_parity_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_parity.py
+      --check $<TARGET_FILE:gufo> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cli_parity)
+  set_tests_properties(cli_parity_test PROPERTIES LABELS "cpu;cli" TIMEOUT 60)
 
   add_test(NAME kernel_resources_parser_test
     COMMAND ${Python3_EXECUTABLE}

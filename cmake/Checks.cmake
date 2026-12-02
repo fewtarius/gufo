@@ -32,7 +32,7 @@ set(gufo_pr_targets
   text_generation_scheduler_test layered_prefill_conformance_test
   component_text_cache_test text_model_runner_test
   bench_cli_test prompt_cli_test text_cli_dispatch_test eval_http_client_test
-  extension_diagnostics_test
+  extension_diagnostics_test rerank_api_test
   # BEGIN GENERATED MODEL PR TARGETS
   deepseek_v4_flash_continuation_identity_test ds4_chat_template_test ds4_cli_test
   ds4_sampling_test embedding_gemma2_batch_scheduler_test embedding_gemma2_config_test
@@ -72,7 +72,7 @@ list(APPEND gufo_pr_tests
   "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling" "qwen38_flash_next\.runner_options")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
-  gufo_version gufo_help serve_cli_test eval_http_test functional_runner_test
+  gufo_version gufo_help serve_cli_test cli_parity_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test cache_tiered_oracle_test
   cache_boundary_test sched_boundary_test
   npu_decoder_plan_test npu_prefill_plan_test kernel_resources_parser_test check_docs_test check_pr_title_test
@@ -90,7 +90,9 @@ if (WIN32)
   # dup2/mmap/socket fixture tests, the permission-fault disk-store cases,
   # the cache tests that fork or wrap libc symbols, and the 1,250-chunk
   # per-file fsync stress in component_text_cache_test. The Laguna extension
-  # is not selected on Windows, so its two suites have no targets there.
+  # per-file fsync stress in component_text_cache_test, and the CLI parity
+  # goldens, which are recorded on Linux. The Laguna extension is not selected
+  # on Windows, so its two suites have no targets there.
   set(gufo_pr_linux_only
     gguf_reader_test gguf_identity_test platform_publish_test
     trace_test http_server_signals_test
@@ -99,7 +101,8 @@ if (WIN32)
     cache_boundary_test sched_boundary_test cache_adapter_test cache_slot_test
     cache_disk_test
     cache_streaming_test cache_tiered_test cache_tiered_oracle_test
-    cache_disk_publication_test laguna_chat_template_test laguna_tool_calls_test)
+    cache_disk_publication_test cli_parity_test
+    laguna_chat_template_test laguna_tool_calls_test)
   list(REMOVE_ITEM gufo_pr_targets ${gufo_pr_linux_only})
   list(REMOVE_ITEM gufo_pr_tests ${gufo_pr_linux_only})
 endif()

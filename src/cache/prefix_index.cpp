@@ -5,6 +5,7 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "src/cache/token_trie.hpp"
@@ -88,6 +89,7 @@ struct PrefixIndex::Impl {
     std::optional<CompatibilityDigest> digest;
     std::shared_ptr<const CandidateAvailability> disk_availability;
     std::unique_ptr<Node> root;
+    std::size_t durable_records{};
     std::size_t bytes{};
   };
   ResourceLedger* ledger;
@@ -109,6 +111,10 @@ struct PrefixIndex::Impl {
   Impl& operator=(Impl&&) = delete;
   ResourceCharge Charge(std::size_t size) {
     return ledger->Reserve(ResourceCategory::kMetadata, size).Convert();
+  }
+  static void ForgetDurable(Tree& tree) {
+    if (--tree.durable_records == 0)
+      tree.disk_availability.reset();
   }
   Tree& Get(const Identity& identity) {
     auto it = trees.find(identity);
@@ -333,11 +339,36 @@ struct PrefixIndex::Impl {
     }
     return result;
   }
+  // A complete published copy that can still be pinned.
+  [[nodiscard]] static bool Durable(const Record& record) {
+    if (!record.durable || !record.availability ||
+        record.durable->Quarantined() || !record.durable->Pin())
+      return false;
+    for (const auto& descriptor : record.tree->descriptors) {
+      const auto found =
+          std::ranges::find(record.availability->components, descriptor.id,
+                            &ComponentAvailability::id);
+      if (found == record.availability->components.end() || !found->durable)
+        return false;
+    }
+    return true;
+  }
+  // Visits each node on the path of `tokens`. A visitor that returns bool
+  // stops the walk by returning true.
   template<class Visit>
   void Path(const Tree& tree, std::span<const Token> tokens,
             Visit visit) const {
+    const auto stop = [&](const auto& node) {
+      if constexpr (std::is_same_v<decltype(visit(node)), bool>)
+        return visit(node);
+      else {
+        visit(node);
+        return false;
+      }
+    };
     auto* node = tree.root.get();
-    visit(*node);
+    if (stop(*node))
+      return;
     while (!tokens.empty()) {
       auto it = node->children.find(tokens.front());
       if (it == node->children.end())
@@ -348,7 +379,8 @@ struct PrefixIndex::Impl {
       if (static_cast<std::size_t>(common) != node->edge.size())
         return;
       tokens = tokens.subspan(node->edge.size());
-      visit(*node);
+      if (stop(*node))
+        return;
     }
   }
 };
@@ -462,6 +494,7 @@ IndexEntryId PrefixIndex::Insert(Identity compatibility,
   record.metadata = impl_->Charge(record.bytes);
   auto id = impl_->Publish(tree, tokens, std::move(record));
   tree.disk_availability = std::move(disk_availability);
+  ++tree.durable_records;
   return id;
 }
 void PrefixIndex::AttachDurable(
@@ -504,6 +537,8 @@ void PrefixIndex::AttachDurable(
   auto admitted = record.checkpoint ? impl_->DurableAvailability(
                                           tree, record.availability.get())
                                     : disk_availability;
+  if (!record.durable)
+    ++tree.durable_records;
   tree.disk_availability = std::move(disk_availability);
   record.availability = std::move(admitted);
   record.durable = std::move(durable);
@@ -568,19 +603,27 @@ void PrefixIndex::VisitGenerated(
   }
 }
 bool PrefixIndex::IsDurable(IndexEntryId id) const {
-  if (!impl_->directory.contains(id.value))
+  return impl_->directory.contains(id.value) && impl_->Durable(impl_->Get(id));
+}
+bool PrefixIndex::HasDurableCopy(const Checkpoint& checkpoint) const {
+  const auto it = impl_->trees.find(checkpoint.Compatibility());
+  if (it == impl_->trees.end())
     return false;
-  const auto& record = impl_->Get(id);
-  if (!record.durable || !record.availability || !record.durable->Pin())
+  bool found = false;
+  impl_->Path(it->second, checkpoint.Tokens(), [&](const auto& node) {
+    for (const auto& [id, record] : node.records) {
+      (void)id;
+      found = !record.live && record.durable &&
+              record.Boundary() == checkpoint.Boundary() &&
+              record.Input() == checkpoint.Input() &&
+              record.durable->Manifest().purpose == checkpoint.Purpose() &&
+              impl_->Durable(record);
+      if (found)
+        return true;
+    }
     return false;
-  for (const auto& descriptor : record.tree->descriptors) {
-    const auto found =
-        std::ranges::find(record.availability->components, descriptor.id,
-                          &ComponentAvailability::id);
-    if (found == record.availability->components.end() || !found->durable)
-      return false;
-  }
-  return true;
+  });
+  return found;
 }
 void PrefixIndex::DropResident(IndexEntryId id) {
   if (!impl_->directory.contains(id.value))
@@ -622,8 +665,10 @@ void PrefixIndex::RemoveDurable(const DiskDescription& description,
       continue;
     if (corrupt || !record.checkpoint)
       Erase(id);
-    else
+    else {
       record.durable.reset();
+      Impl::ForgetDurable(*record.tree);
+    }
   }
 }
 void PrefixIndex::SetAvailability(
@@ -645,6 +690,9 @@ void PrefixIndex::Erase(IndexEntryId id) {
   if (it == impl_->directory.end())
     return;
   auto* node = it->second;
+  const auto& record = node->records.at(id.value);
+  if (record.durable)
+    Impl::ForgetDurable(*record.tree);
   node->records.erase(id.value);
   impl_->directory.erase(it);
   Impl::Trie::Prune(*impl_->ledger, node);
@@ -828,6 +876,8 @@ std::size_t PrefixIndex::MetadataBytes() const {
   for (const auto& [identity, tree] : impl_->trees) {
     (void)identity;
     bytes = Add(bytes, tree.bytes);
+    if (tree.disk_availability)
+      bytes = Add(bytes, tree.disk_availability->metadata.Info().bytes);
     pending.push_back(tree.root.get());
   }
   while (!pending.empty()) {
@@ -837,7 +887,7 @@ std::size_t PrefixIndex::MetadataBytes() const {
     for (const auto& [id, r] : node->records) {
       (void)id;
       bytes = Add(bytes, r.bytes);
-      if (r.availability)
+      if (r.availability && r.availability != r.tree->disk_availability)
         bytes = Add(bytes, r.availability->metadata.Info().bytes);
     }
     for (const auto& [token, child] : node->children) {

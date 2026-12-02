@@ -98,18 +98,27 @@ public:
 void TransferConstructionFailures() {
   using gufo::hip::TransferPool;
   assert(!live_streams && !live_events);
-  // Fail each stream/event creation, including failures after complete pairs
-  // and after a stream whose matching event could not be created.
+  // Lanes and slots create their stream and event on first lease, so the
+  // failures are injected across a sweep of the pool rather than its
+  // constructor. Five exclusive leases create a stream and an event each:
+  // fail each creation in turn, including failures after complete pairs and
+  // after a stream whose matching event could not be created. The lease must
+  // be refused rather than left half-built, and nothing may outlive the pool.
   for (int failure = 0; failure < 10; ++failure) {
     native_creations = 0;
     fail_native_creation = failure;
-    bool refused = false;
+    int refused = 0;
+    std::vector<std::unique_ptr<gufo::hip::TransferStream>> held;
     try {
       TransferPool pool(5);
+      assert(!native_creations && !live_streams && !live_events);
+      for (int i = 0; i < 5; ++i)
+        held.push_back(pool.TryAcquire());
     } catch (const std::runtime_error&) {
-      refused = true;
+      ++refused;
     }
-    assert(refused && native_creations == unsigned(failure + 1));
+    held.clear();
+    assert(refused == 1 && native_creations == unsigned(failure + 1));
     assert(!live_streams && !live_events);
   }
   fail_native_creation = -1;
@@ -122,7 +131,9 @@ void TransferPreservationOwnership() {
   // concurrent transfers, as they do during serving capture/restore work.
   native_creations = 0;
   auto pool = std::make_unique<hip::TransferPool>(7);
-  assert(native_creations == 14 && live_streams == 7 && live_events == 7);
+  // A pool of seven exclusive leases holds nothing yet: each lease creates its
+  // stream and event when it is first taken.
+  assert(!native_creations && !live_streams && !live_events);
   std::array<std::unique_ptr<hip::TransferStream>, 4> preservation;
   for (auto& stream : preservation) {
     stream = pool->TryAcquire();
@@ -151,6 +162,8 @@ void TransferPreservationOwnership() {
   }
   acquired.arrive_and_wait();
   assert(!pool->TryAcquire());
+  // All seven leases are taken, so all seven pairs now exist.
+  assert(native_creations == 14 && live_streams == 7 && live_events == 7);
   release_streams.count_down();
   streams_released.arrive_and_wait();
   // Synchronizing and releasing the stream do not release a pair while its
@@ -224,16 +237,23 @@ void TransferCompletionOwnership() {
 
 void SharedTransferConstructionAndCounts() {
   using namespace gufo;
+  // Two shared native streams and five event leases: fail each creation in
+  // turn across the leases that bring them into existence.
   for (int failure = 0; failure < 7; ++failure) {
     native_creations = 0;
     fail_native_creation = failure;
-    bool refused = false;
+    int refused = 0;
+    std::vector<std::unique_ptr<hip::TransferStream>> held;
     try {
       hip::TransferPool pool(5, 2);
+      assert(!native_creations && !live_streams && !live_events);
+      for (int i = 0; i < 5; ++i)
+        held.push_back(pool.TryAcquire());
     } catch (const std::runtime_error&) {
-      refused = true;
+      ++refused;
     }
-    assert(refused && native_creations == unsigned(failure + 1));
+    held.clear();
+    assert(refused == 1 && native_creations == unsigned(failure + 1));
     assert(!live_streams && !live_events);
   }
   fail_native_creation = -1;
@@ -247,14 +267,16 @@ void SharedTransferConstructionAndCounts() {
     native_creations = system_release_events = 0;
     {
       hip::TransferPool pool(plan.leases, plan.native_streams);
-      assert(live_streams == c.streams && live_events == c.leases);
-      assert(system_release_events == c.leases);
       std::vector<std::unique_ptr<hip::TransferStream>> held;
       for (std::size_t i = 0; i < plan.leases; ++i) {
         held.push_back(pool.TryAcquire());
         assert(held.back());
       }
       assert(!pool.TryAcquire());
+      // Every lease taken: the shared streams and all the events exist, and
+      // each event was created for system release.
+      assert(live_streams == c.streams && live_events == c.leases);
+      assert(system_release_events == c.leases);
       assert(native_creations == c.streams + c.leases);
     }
     assert(!live_streams && !live_events);
@@ -343,7 +365,15 @@ void EngineTransfers() {
   FakeEngine engine;
   {
     hip::TransferPool pool(4, 1, -1, &engine);
-    assert(pool.HasEngine() && engine.live_fences == 4);
+    assert(pool.HasEngine() && !engine.live_fences);
+    // A slot takes its fence when it is first leased. Touch all four so the
+    // count below covers every fence the pool can create.
+    {
+      std::array<std::unique_ptr<hip::TransferStream>, 4> primed;
+      for (auto& lease : primed)
+        lease = pool.TryAcquire(true);
+      assert(engine.live_fences == 4);
+    }
     // Without asking, a lease copies on the stream.
     auto plain = pool.TryAcquire();
     assert(!plain->OnEngine());
@@ -482,22 +512,38 @@ void ComponentTransferFactoryCounts() {
     native_creations = system_release_events = 0;
     auto resources = hip::CreateHipComponentCacheResources(
         std::make_unique<Adapter>(), ledger, std::move(hooks));
-    // Every native handle already exists at resource construction. No cache
-    // payload has committed, and borrowing cannot create a later native cost.
-    // Besides the shared pool: restores (2 streams, 16 leases) and disk
-    // persistence (1 stream, 8 leases), both on shared native streams.
-    constexpr std::size_t kClassStreams = 3, kClassLeases = 24;
-    assert(live_streams == streams + kClassStreams &&
-           live_events == leases + kClassLeases);
-    assert(system_release_events == (sessions ? leases : 0) + kClassLeases);
+    // Constructing the resources creates no native handle at all: a server
+    // with a handful of sessions used to pay 8.5 MiB per idle lane, 541 MiB
+    // for the default 64. No cache payload has committed either.
+    assert(!native_creations && !live_streams && !live_events);
     assert(resources->restore_stream && resources->background_stream);
     assert(registered.empty() && registered_bytes == 0);
+    // Besides the shared pool: restores (2 streams, 16 leases) and disk
+    // persistence (1 stream, 8 leases), both on shared native streams. Drive
+    // all three classes to exhaustion so the totals below count every handle
+    // the factory can create.
+    constexpr std::size_t kClassStreams = 3, kClassLeases = 24;
     std::vector<std::unique_ptr<cache::Stream>> held;
+    std::vector<std::unique_ptr<cache::Stream>> held_classes;
     for (std::size_t i = 0; i < leases; ++i) {
       held.push_back(resources->stream());
       assert(held.back());
     }
     assert(!resources->stream());
+    while (auto restore = resources->restore_stream())
+      held_classes.push_back(std::move(restore));
+    assert(!resources->restore_stream());
+    while (auto background = resources->background_stream())
+      held_classes.push_back(std::move(background));
+    assert(!resources->background_stream());
+    assert(held_classes.size() == kClassLeases);
+    assert(live_streams == streams + kClassStreams &&
+           live_events == leases + kClassLeases);
+    assert(system_release_events == (sessions ? leases : 0) + kClassLeases);
+    held_classes.clear();
+    // The restore and persistence pools belong to the resources, so their
+    // handles go when the resources do; the shared pool's state outlives them
+    // only as long as a lease holds it.
     resources.reset();
     assert(live_streams == streams && live_events == leases);
     held.clear();
@@ -548,13 +594,16 @@ void SharedTransferFences() {
 void SharedCachedNativeCleanup() {
   using namespace gufo;
   hip::TransferPool pool(3, 1);
-  const auto creations = native_creations.load();
-  const auto synchronizations = stream_synchronizations.load();
+  // The lane and event arrive with the first lease, so the baseline is taken
+  // once they exist: what follows must create nothing further.
+  unsigned creations = 0, synchronizations = 0;
   const std::array<std::byte, 4> source{std::byte{33}};
   std::array<std::byte, 4> first{}, later{};
   bool interrupted = false;
   try {
     auto transfer = pool.TryAcquire();
+    creations = native_creations.load();
+    synchronizations = stream_synchronizations.load();
     const auto native = transfer->Native();
     assert(hipMemcpyAsync(first.data(), source.data(), source.size(),
                           hipMemcpyDeviceToHost, native) == hipSuccess);
@@ -682,7 +731,9 @@ void SharedTransferCancellation() {
   caller.request_stop();
   delayed.entered.wait();
   pool.reset();
-  assert(!unwound && live_streams == 1 && live_events == 2);
+  // One shared lane and the one lease taken from it; the second slot was never
+  // leased, so it never created an event.
+  assert(!unwound && live_streams == 1 && live_events == 1);
   delayed.release.count_down();
   caller.join();
   assert(unwound && source == destination && !live_streams && !live_events);
@@ -819,7 +870,9 @@ void SharedBoundCompletionOwnership() {
   owner.reset();
   bound.reset();
   pool.reset();
-  assert(!destroyed && live_streams == 2 && live_events == 2);
+  // The pool's lane, the external stream, and the one event the single lease
+  // created. The second slot was never leased.
+  assert(!destroyed && live_streams == 2 && live_events == 1);
   assert(completion->Wait() == cache::TransferResult::kSucceeded);
   assert(!destroyed);
   completion.reset();

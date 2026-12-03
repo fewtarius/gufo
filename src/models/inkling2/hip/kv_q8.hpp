@@ -78,81 +78,12 @@ KvQ8LoadHalf4(const void* plane, std::size_t row, std::size_t element) {
       __float2half(static_cast<float>(block.values[offset + 1]) * scale));
 }
 
-/// Quantizes 32 values into one packed block.
-///
-/// `values` holds the group and `stride` is the gap between consecutive members
-/// of it, so a caller whose group is contiguous in registers passes 1 and one
-/// reading across a wider row passes that row's stride.
-__device__ __forceinline__ void KvQ8StoreGroup(Q8KvBlock* dst,
-                                               const float* values,
-                                               std::size_t stride) {
-  float amax = 0.0F;
-#pragma unroll
-  for (std::uint32_t i = 0; i < 32; ++i) {
-    const float v = values[i * stride];
-    amax = fmaxf(amax, fabsf(v));
-  }
-  const float scale = Q8KvScale(amax);
-  dst->scale = __float2half(scale);
-#pragma unroll
-  for (std::uint32_t i = 0; i < 32; ++i) {
-    dst->values[i] = Q8KvClamp(Q8KvCode(values[i * stride], scale));
-  }
-}
+/// The producer primitives are the codec's: a block gathered from registers,
+/// a warp's 32 lanes, or eight lanes' four values each.
+using gufo::core::kv_codec::device::Q8KvStoreGroup;
+using gufo::core::kv_codec::device::Q8KvStoreQuad;
+using gufo::core::kv_codec::device::Q8KvStoreWarp;
 
-/// Quantizes one warp's 32 values into one packed block.
-///
-/// Each lane holds the value of one element, and `lane` is that element's index
-/// within the block, so the lanes of one warp together fill exactly one block.
-/// The block's scale is the warp's largest magnitude, which is why this needs a
-/// whole warp: a caller whose lanes are not one block's worth has to gather the
-/// group and use `KvQ8StoreGroup` instead.
-///
-/// All 32 lanes must reach this call. A divergent warp would reduce over
-/// whatever the inactive lanes happened to hold.
-__device__ __forceinline__ void KvQ8StoreWarp(Q8KvBlock* dst, float value,
-                                              std::uint32_t lane) {
-  const float scale = Q8KvScale(WarpMaxAbs(fabsf(value)));
-  if (lane == 0) {
-    dst->scale = __float2half(scale);
-  }
-  dst->values[lane] = Q8KvClamp(Q8KvCode(value, scale));
-}
-
-/// Quantizes eight lanes' four values each into one packed block.
-///
-/// `values` is the lane's four consecutive elements and `lane` the lane's own
-/// index. A lane owns four elements and a block holds 32, so eight consecutive
-/// lanes fill one block and `lane / 8` is which block that is; the scale is the
-/// largest magnitude across those eight lanes.
-///
-/// `dst` is the block holding this lane's elements. All eight lanes of the
-/// block must reach this call, and they must be in one warp: the reduction is a
-/// warp shuffle, so a divergent warp would reduce over whatever the inactive
-/// lanes happened to hold.
-__device__ __forceinline__ void KvQ8StoreQuad(Q8KvBlock* dst,
-                                              const float values[4],
-                                              std::uint32_t lane) {
-  float amax = 0.0F;
-#pragma unroll
-  for (std::uint32_t i = 0; i < 4; ++i) {
-    amax = fmaxf(amax, fabsf(values[i]));
-  }
-  // The eight lanes of one block are consecutive, so xoring the low three bits
-  // keeps every exchange inside the block's own lanes.
-  amax = fmaxf(amax, __shfl_xor(amax, 1));
-  amax = fmaxf(amax, __shfl_xor(amax, 2));
-  amax = fmaxf(amax, __shfl_xor(amax, 4));
-  const float scale = Q8KvScale(amax);
-  const std::uint32_t slot = lane & 7;
-  if (slot == 0) {
-    dst->scale = __float2half(scale);
-  }
-#pragma unroll
-  for (std::uint32_t i = 0; i < 4; ++i) {
-    dst->values[slot * 4 + i] = Q8KvClamp(Q8KvCode(values[i], scale));
-  }
-}
 #endif  // defined(__HIPCC__)
 
 }  // namespace gufo::models::inkling2::fast

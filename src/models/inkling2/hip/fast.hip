@@ -2004,8 +2004,8 @@ __device__ __forceinline__ void kvprep_block(const KvPrepArgs& a, int kvh,
     Q8KvBlock* kb = (Q8KvBlock*)slot->k;
     Q8KvBlock* vb = (Q8KvBlock*)slot->v;
     const std::size_t blk = (std::size_t)cell * kQ8KvBlocksPerRow + c / 32;
-    KvQ8StoreWarp(kb + blk, kc * kf, d & 31);
-    KvQ8StoreWarp(vb + blk, vc * vf, d & 31);
+    Q8KvStoreWarp(kb + blk, kc * kf, d & 31);
+    Q8KvStoreWarp(vb + blk, vc * vf, d & 31);
     return;
   }
   ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
@@ -3947,8 +3947,8 @@ __global__ __launch_bounds__(128) void k_kv_write(const float* __restrict__ k,
         (size_t)cell * kQ8KvBlocksPerRow + (kvh * HD + lane * 4) / 32;
     const float kp[4] = {kx.x * kf, kx.y * kf, kx.z * kf, kx.w * kf};
     const float vp[4] = {vx.x * vf, vx.y * vf, vx.z * vf, vx.w * vf};
-    KvQ8StoreQuad((Q8KvBlock*)kc + blk, kp, lane);
-    KvQ8StoreQuad((Q8KvBlock*)vc + blk, vp, lane);
+    Q8KvStoreQuad((Q8KvBlock*)kc + blk, kp, lane);
+    Q8KvStoreQuad((Q8KvBlock*)vc + blk, vp, lane);
     return;
   }
   __half2* kp =
@@ -4018,8 +4018,8 @@ __global__ __launch_bounds__(128) void k_kv_conv_write(KvConv cv, int n,
         (size_t)cell * kQ8KvBlocksPerRow + (kvh * HD + lane * 4) / 32;
     const float kp[4] = {kx.x * kf, kx.y * kf, kx.z * kf, kx.w * kf};
     const float vp[4] = {vx.x * vf, vx.y * vf, vx.z * vf, vx.w * vf};
-    KvQ8StoreQuad((Q8KvBlock*)kc + blk, kp, lane);
-    KvQ8StoreQuad((Q8KvBlock*)vc + blk, vp, lane);
+    Q8KvStoreQuad((Q8KvBlock*)kc + blk, kp, lane);
+    Q8KvStoreQuad((Q8KvBlock*)vc + blk, vp, lane);
     return;
   }
   __half2* kp =

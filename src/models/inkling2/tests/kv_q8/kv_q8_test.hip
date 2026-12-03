@@ -47,8 +47,8 @@ using gufo::core::kv_codec::RowCodec;
 using gufo::models::inkling2::kKvRowElements;
 using gufo::models::inkling2::fast::kQ8KvBlocksPerRow;
 using gufo::models::inkling2::fast::KvQ8LoadHalf8;
-using gufo::models::inkling2::fast::KvQ8StoreQuad;
-using gufo::models::inkling2::fast::KvQ8StoreWarp;
+using gufo::core::kv_codec::device::Q8KvStoreQuad;
+using gufo::core::kv_codec::device::Q8KvStoreWarp;
 using gufo::models::inkling2::fast::Q8KvBlock;
 
 constexpr std::uint32_t kRows = 5;
@@ -73,7 +73,7 @@ __global__ void StoreWarpRow(const float* __restrict__ in,
   const std::uint32_t warp = threadIdx.x >> 5;
   const std::size_t element =
       static_cast<std::size_t>(warp) * 32 + lane;  // < kKvRowElements
-  KvQ8StoreWarp(out + row * kQ8KvBlocksPerRow + warp,
+  Q8KvStoreWarp(out + row * kQ8KvBlocksPerRow + warp,
                 in[row * kKvRowElements + element], lane);
 }
 
@@ -92,7 +92,7 @@ __global__ void StoreQuadRow(const float* __restrict__ in,
   for (std::uint32_t i = 0; i < 4; ++i) {
     values[i] = in[row * kKvRowElements + element + i];
   }
-  KvQ8StoreQuad(out + row * kQ8KvBlocksPerRow + element / 32, values, lane);
+  Q8KvStoreQuad(out + row * kQ8KvBlocksPerRow + element / 32, values, lane);
 }
 
 /// Reads a packed row back eight elements at a time, the way the attention

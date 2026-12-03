@@ -1,7 +1,8 @@
 # Inkling 2 Mini implementation notes
 
 Developer detail behind the [public model page](../../../models/inkling-2-mini.md).
-[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Forward pass](FORWARD.md)
+[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Forward pass](FORWARD.md) ·
+[q8_0 K/V](KV-Q8.md)
 
 Supported target: `unsloth/Inkling-2-Mini-GGUF` revision `8078d149286e`,
 `Inkling-2-Mini-UD-Q4_K_XL.gguf`, in the layout mainline llama.cpp loads
@@ -36,8 +37,10 @@ and `THIRD_PARTY.md` carry its license and attributions. Changes made here:
 - The runner claims demand-mapped state and exposes the state account, so
   `--sessions` share memory when they do not all fit at full context. The
   default context is the model's native 1,048,576 tokens.
-- No environment variables: the tuning, profiling and debug switches were
-  removed with the code paths only they reached (MALL prefetch, second decode
+- One environment variable: `INKLING_KV_CACHE_TYPE` selects the K/V row format
+  (`f16`, the default, or `q8_0`); see [q8_0 K/V](KV-Q8.md). The tuning,
+  profiling and debug switches were removed with the code paths only they
+  reached (MALL prefetch, second decode
   stream, alternative MoE-down kernel, tap printing, slow generic prefill
   paths).
 - Prefill and decode read the router and loop-controller weights as exact

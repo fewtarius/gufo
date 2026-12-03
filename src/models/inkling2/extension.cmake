@@ -7,6 +7,7 @@ gufo_extension_target(
   NAME gufo_inkling2
   SOURCES
     config.cpp
+    kv_format.cpp
     weights.cpp
     probe.cpp
     extension.cpp
@@ -136,6 +137,25 @@ gufo_extension_target(
     gufo_inkling2_hip
 )
 
+# The q8_0 KV store and loader, checked against the host codec. Its source is
+# HIP, which its metadata declares as a requirement, so it is built only where
+# the HIP backend is enabled.
+gufo_extension_target(
+  NAME inkling2_kv_q8_test
+  SOURCES
+    tests/kv_q8/kv_q8_test.hip
+  LINK_LIBRARIES
+    gufo_core
+    hip::host
+)
+if(TARGET inkling2_kv_q8_test)
+  gufo_extension_hip_sources(inkling2_kv_q8_test
+    SOURCES
+      tests/kv_q8/kv_q8_test.hip
+  )
+  target_include_directories(inkling2_kv_q8_test PRIVATE ${PROJECT_SOURCE_DIR})
+endif()
+
 if(TARGET inkling2_probe_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
   set_tests_properties(inkling2.probe PROPERTIES LABELS inkling2)
@@ -143,6 +163,10 @@ endif()
 if(TARGET inkling2_policy_test)
   add_test(NAME inkling2.policy COMMAND inkling2_policy_test)
   set_tests_properties(inkling2.policy PROPERTIES LABELS inkling2)
+endif()
+if(TARGET inkling2_kv_q8_test)
+  add_test(NAME inkling2.kv_q8 COMMAND inkling2_kv_q8_test)
+  set_tests_properties(inkling2.kv_q8 PROPERTIES LABELS "inkling2;gpu;hip")
 endif()
 if(TARGET inkling2_text_test)
   add_test(NAME inkling2.text COMMAND inkling2_text_test)

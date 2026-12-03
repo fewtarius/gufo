@@ -11,6 +11,8 @@
 
 #include "src/models/inkling2/hip/fast.hpp"
 
+#include "src/models/inkling2/hip/kv_q8.hpp"
+
 namespace gufo::models::inkling2::fast {
 namespace {
 
@@ -1996,6 +1998,16 @@ __device__ __forceinline__ void kvprep_block(const KvPrepArgs& a, int kvh,
   const float kf = fminf(1.0f, a.qk_thr / (sqrtf(kss) + 1e-6f));
   const float vf = rsqrtf(vss * (1.0f / 128.0f) + a.eps);
   const int cell = pos % slot->cap;
+  if (slot->q8) {
+    // One warp of 32 lanes covers exactly one 32-value block: a head is 128
+    // values and the lanes are consecutive inside it, so c % 32 is the lane.
+    Q8KvBlock* kb = (Q8KvBlock*)slot->k;
+    Q8KvBlock* vb = (Q8KvBlock*)slot->v;
+    const std::size_t blk = (std::size_t)cell * kQ8KvBlocksPerRow + c / 32;
+    KvQ8StoreWarp(kb + blk, kc * kf, d & 31);
+    KvQ8StoreWarp(vb + blk, vc * vf, d & 31);
+    return;
+  }
   ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
   ((__half*)slot->v)[(size_t)cell * 1024 + c] = __float2half(vc * vf);
 }
@@ -2573,6 +2585,43 @@ __global__ void __launch_bounds__(256)
 // position) ----------------
 namespace ia {
 constexpr int HD = 128, NH = 24, NKV = 8, RD = 16, WIN = 1024, CELL = NKV * HD;
+/// Eight consecutive elements of row `row` of a K or V plane, at element offset
+/// `element` within that row.
+///
+/// The f16 plane is read as one uint4. The q8_0 plane reconstructs the eight
+/// from the one block that holds them, which needs `element` to be a multiple of
+/// 8; every caller here reads a head at `kvh * HD + c * 8`, and both 128 and 8
+/// divide the 32-element block.
+template <bool Q8>
+__device__ __forceinline__ uint4 LoadRow8(const void* plane, std::size_t row,
+                                          std::size_t element) {
+  if constexpr (Q8) {
+    return KvQ8LoadHalf8(plane, row, element);
+  } else {
+    return *(const uint4*)((const __half*)plane + row * CELL + element);
+  }
+}
+
+/// Four consecutive elements of row `row` of a K or V plane, as one uint2.
+///
+/// The q8_0 case needs `element` to be a multiple of 4. The decode attention
+/// reads a head at `kvh * HD + lane * 4`, and both 128 and 4 divide the
+/// 32-element block.
+template <bool Q8>
+__device__ __forceinline__ uint2 LoadRow4(const void* plane, std::size_t row,
+                                          std::size_t element) {
+  if constexpr (Q8) {
+    const __half2 lo = KvQ8LoadHalf4(plane, row, element);
+    const __half2 hi = KvQ8LoadHalf4(plane, row, element + 2);
+    uint2 out;
+    __builtin_memcpy(&out, &lo, sizeof(lo));
+    __builtin_memcpy((char*)&out + sizeof(lo), &hi, sizeof(hi));
+    return out;
+  } else {
+    return *(const uint2*)((const __half*)plane + row * CELL + element);
+  }
+}
+
 typedef _Float16 h16;
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
@@ -2632,7 +2681,7 @@ __device__ __forceinline__ int row_chunk(int chunk, int swa, int p) {
 }
 
 // NQ = 1 (3 rows: the 3 q heads of one kv head)
-template<int NW>
+template<int NW, bool Q8>
 __device__ __forceinline__ void attn_decode_body(const AttnArgs& a) {
   constexpr int NR = 3;
   __shared__ __attribute__((aligned(16))) __half sQ[16][HD + 8];
@@ -2713,17 +2762,16 @@ __device__ __forceinline__ void attn_decode_body(const AttnArgs& a) {
 
   for (int jt = lo + w * 16; jt < hi; jt += NW * 16) {
     const int pk = min(jt + q16, hi - 1);
-    const uint4* kp = (const uint4*)(kc + (size_t)(pk % cap) * CELL + kvh * HD);
+    const size_t krow = (size_t)(pk % cap);
     uint4 kr[16];
 #pragma unroll
     for (int u = 0; u < 16; u++)
-      kr[u] = kp[u];
+      kr[u] = LoadRow8<Q8>(kc, krow, kvh * HD + u * 8);
     uint2 vr[16];
 #pragma unroll
     for (int k = 0; k < 16; k++) {
       const int pv = min(jt + k, hi - 1);
-      vr[k] =
-          *(const uint2*)(vc + (size_t)(pv % cap) * CELL + kvh * HD + lane * 4);
+      vr[k] = LoadRow4<Q8>(vc, (size_t)(pv % cap), kvh * HD + lane * 4);
     }
     v8f c = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -2836,9 +2884,9 @@ __device__ __forceinline__ void attn_decode_body(const AttnArgs& a) {
   }
 }
 
-template<int NW>
+template<int NW, bool Q8>
 __global__ __launch_bounds__(NW * 32) void attn_decode(AttnArgs a) {
-  attn_decode_body<NW>(a);
+  attn_decode_body<NW, Q8>(a);
 }
 
 // The rows of one verification step (consecutive positions of one session) in
@@ -2848,7 +2896,7 @@ __global__ __launch_bounds__(NW * 32) void attn_decode(AttnArgs a) {
 // 0 for every row); keys past a row's position are masked, which leaves its
 // sums exactly as attn_decode computes them, so each row's result is
 // attn_decode's.
-template<int NW, int NB>
+template<int NW, int NB, bool Q8>
 __global__ __launch_bounds__(NW * 32) void attn_decode_rows(AttnArgs a) {
   constexpr int NR = 3 * NB;
   // blockIdx.x = kv head * groups + group: a step's groups of up to NB rows
@@ -2937,17 +2985,16 @@ __global__ __launch_bounds__(NW * 32) void attn_decode_rows(AttnArgs a) {
 
   for (int jt = lo + w * 16; jt < hi; jt += NW * 16) {
     const int pk = min(jt + q16, hi - 1);
-    const uint4* kp = (const uint4*)(kc + (size_t)(pk % cap) * CELL + kvh * HD);
+    const size_t krow = (size_t)(pk % cap);
     uint4 kr[16];
 #pragma unroll
     for (int u = 0; u < 16; u++)
-      kr[u] = kp[u];
+      kr[u] = LoadRow8<Q8>(kc, krow, kvh * HD + u * 8);
     uint2 vr[16];
 #pragma unroll
     for (int k = 0; k < 16; k++) {
       const int pv = min(jt + k, hi - 1);
-      vr[k] =
-          *(const uint2*)(vc + (size_t)(pv % cap) * CELL + kvh * HD + lane * 4);
+      vr[k] = LoadRow4<Q8>(vc, (size_t)(pv % cap), kvh * HD + lane * 4);
     }
     v8f c = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -3123,7 +3170,7 @@ __global__ __launch_bounds__(128) void decode_reduce(AttnArgs a) {
 // decode_reduce combines the splits in its own launch (24 heads x rows blocks
 // in parallel; folded into the last split block it serialises the three heads
 // of a kv head, 0.5% slower per token). Same arithmetic as the three launches.
-template<int NW>
+template<int NW, bool Q8>
 __global__ __launch_bounds__(NW * 32) void attn_decode_fused(AttnArgs a,
                                                              KvPrepArgs kv) {
   __shared__ float red[32];
@@ -3136,7 +3183,7 @@ __global__ __launch_bounds__(NW * 32) void attn_decode_fused(AttnArgs a,
       __syncthreads();
     }
   }
-  attn_decode_body<NW>(a);
+  attn_decode_body<NW, Q8>(a);
 }
 }  // namespace ia
 
@@ -3880,7 +3927,7 @@ __global__ void k_scatter(const int* __restrict__ ids,
 __global__ __launch_bounds__(128) void k_kv_write(const float* __restrict__ k,
                                                   const float* __restrict__ v,
                                                   int n, int pos0, int cap,
-                                                  __half* kc, __half* vc,
+                                                  void* kc, void* vc, int q8,
                                                   float qk_thr, float eps) {
   using namespace ia;
   const int lane = threadIdx.x & 31, gw = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -3895,8 +3942,19 @@ __global__ __launch_bounds__(128) void k_kv_write(const float* __restrict__ k,
   float kf = fminf(1.0f, qk_thr / (sqrtf(ks) + 1e-6f));
   float vf = rsqrtf(vs * (1.0f / HD) + eps);
   int cell = (pos0 + t) % cap;
-  __half2* kp = (__half2*)(kc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  __half2* vp = (__half2*)(vc + (size_t)cell * CELL + kvh * HD + lane * 4);
+  if (q8) {
+    const size_t blk =
+        (size_t)cell * kQ8KvBlocksPerRow + (kvh * HD + lane * 4) / 32;
+    const float kp[4] = {kx.x * kf, kx.y * kf, kx.z * kf, kx.w * kf};
+    const float vp[4] = {vx.x * vf, vx.y * vf, vx.z * vf, vx.w * vf};
+    KvQ8StoreQuad((Q8KvBlock*)kc + blk, kp, lane);
+    KvQ8StoreQuad((Q8KvBlock*)vc + blk, vp, lane);
+    return;
+  }
+  __half2* kp =
+      (__half2*)((__half*)kc + (size_t)cell * CELL + kvh * HD + lane * 4);
+  __half2* vp =
+      (__half2*)((__half*)vc + (size_t)cell * CELL + kvh * HD + lane * 4);
   kp[0] = __floats2half2_rn(kx.x * kf, kx.y * kf);
   kp[1] = __floats2half2_rn(kx.z * kf, kx.w * kf);
   vp[0] = __floats2half2_rn(vx.x * vf, vx.y * vf);
@@ -3933,8 +3991,8 @@ __device__ __forceinline__ float conv_elem(const float* x, const float* st,
 }
 __global__ __launch_bounds__(128) void k_kv_conv_write(KvConv cv, int n,
                                                        int pos0, int cap,
-                                                       __half* kc, __half* vc,
-                                                       float qk_thr,
+                                                       void* kc, void* vc,
+                                                       int q8, float qk_thr,
                                                        float eps) {
   using namespace ia;
   const int lane = threadIdx.x & 31, gw = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -3955,8 +4013,19 @@ __global__ __launch_bounds__(128) void k_kv_conv_write(KvConv cv, int n,
   float kf = fminf(1.0f, qk_thr / (sqrtf(ks) + 1e-6f));
   float vf = rsqrtf(vs * (1.0f / HD) + eps);
   int cell = (pos0 + t) % cap;
-  __half2* kp = (__half2*)(kc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  __half2* vp = (__half2*)(vc + (size_t)cell * CELL + kvh * HD + lane * 4);
+  if (q8) {
+    const size_t blk =
+        (size_t)cell * kQ8KvBlocksPerRow + (kvh * HD + lane * 4) / 32;
+    const float kp[4] = {kx.x * kf, kx.y * kf, kx.z * kf, kx.w * kf};
+    const float vp[4] = {vx.x * vf, vx.y * vf, vx.z * vf, vx.w * vf};
+    KvQ8StoreQuad((Q8KvBlock*)kc + blk, kp, lane);
+    KvQ8StoreQuad((Q8KvBlock*)vc + blk, vp, lane);
+    return;
+  }
+  __half2* kp =
+      (__half2*)((__half*)kc + (size_t)cell * CELL + kvh * HD + lane * 4);
+  __half2* vp =
+      (__half2*)((__half*)vc + (size_t)cell * CELL + kvh * HD + lane * 4);
   kp[0] = __floats2half2_rn(kx.x * kf, kx.y * kf);
   kp[1] = __floats2half2_rn(kx.z * kf, kx.w * kf);
   vp[0] = __floats2half2_rn(vx.x * vf, vx.y * vf);
@@ -4009,6 +4078,7 @@ struct PfArgs {
 };
 namespace ia {
 constexpr int PF_KS = HD + 8;  // K tile row stride (halves)
+
 __device__ __forceinline__ uint32_t as_u32(v2h v) {
   return __builtin_bit_cast(uint32_t, v);
 }
@@ -4031,7 +4101,7 @@ __device__ __forceinline__ float xor16f(float v) {
 // probability exchange between half-waves uses permlanex16 / v_perm. The
 // online softmax steps over 16 keys from the block's first key (0 on global
 // layers, the window's start on window layers).
-template<int NTT, int KT>
+template <int NTT, int KT, bool Q8>
 __global__ __launch_bounds__(NTT * 96) void attn_prefill_db(PfArgs a) {
   using namespace ia;
   constexpr int PF_KT = KT, PF_VS = KT + 8;
@@ -4101,8 +4171,7 @@ __global__ __launch_bounds__(NTT * 96) void attn_prefill_db(PfArgs a) {
       if (idx < PF_KT * 16) {
         const int key = idx >> 4, c = idx & 15;
         const int pos = min(kbase + key, plast);
-        rk[j] = *(const uint4*)(a.kc + (size_t)(pos % a.cap) * CELL + kvh * HD +
-                                c * 8);
+        rk[j] = LoadRow8<Q8>(a.kc, (size_t)(pos % a.cap), kvh * HD + c * 8);
       }
     }
 #pragma unroll
@@ -4112,10 +4181,8 @@ __global__ __launch_bounds__(NTT * 96) void attn_prefill_db(PfArgs a) {
         const int kp = idx >> 4, c = idx & 15;
         const int p0_ = min(kbase + 2 * kp, plast),
                   p1_ = min(kbase + 2 * kp + 1, plast);
-        rv[j][0] = *(const uint4*)(a.vc + (size_t)(p0_ % a.cap) * CELL +
-                                   kvh * HD + c * 8);
-        rv[j][1] = *(const uint4*)(a.vc + (size_t)(p1_ % a.cap) * CELL +
-                                   kvh * HD + c * 8);
+        rv[j][0] = LoadRow8<Q8>(a.vc, (size_t)(p0_ % a.cap), kvh * HD + c * 8);
+        rv[j][1] = LoadRow8<Q8>(a.vc, (size_t)(p1_ % a.cap), kvh * HD + c * 8);
       }
     }
     if (tid < BTR * 2) {
@@ -4976,13 +5043,20 @@ void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb) {
   Chk("kvprep");
 }
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb) {
-  ia::attn_decode<4><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a);
+  if (a.q8)
+    ia::attn_decode<4, true><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a);
+  else
+    ia::attn_decode<4, false><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a);
   ia::decode_reduce<<<dim3(24, 1, nb), 128, 0, s>>>(a);
   Chk("attn_decode");
 }
 void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
                   int nb) {
-  ia::attn_decode_fused<4><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a, kv);
+  if (a.q8)
+    ia::attn_decode_fused<4, true><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a, kv);
+  else
+    ia::attn_decode_fused<4, false><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a,
+                                                                          kv);
   ia::decode_reduce<<<dim3(24, 1, nb), 128, 0, s>>>(a);
   Chk("attn_decode_fused");
 }
@@ -4993,19 +5067,36 @@ void AttnDecodeRows(hipStream_t s, const AttnArgs& a0, int nb) {
   // groups in the same launch
   const int groups = nb <= 5 ? 1 : 2, per = (nb + groups - 1) / groups;
   const dim3 grid(8 * groups, a.nsplit, 1);
-  switch (per) {
-    case 2:
-      ia::attn_decode_rows<4, 2><<<grid, 128, 0, s>>>(a);
-      break;
-    case 3:
-      ia::attn_decode_rows<4, 3><<<grid, 128, 0, s>>>(a);
-      break;
-    case 4:
-      ia::attn_decode_rows<4, 4><<<grid, 128, 0, s>>>(a);
-      break;
-    default:
-      ia::attn_decode_rows<4, 5><<<grid, 128, 0, s>>>(a);
-      break;
+  if (a.q8) {
+    switch (per) {
+      case 2:
+        ia::attn_decode_rows<4, 2, true><<<grid, 128, 0, s>>>(a);
+        break;
+      case 3:
+        ia::attn_decode_rows<4, 3, true><<<grid, 128, 0, s>>>(a);
+        break;
+      case 4:
+        ia::attn_decode_rows<4, 4, true><<<grid, 128, 0, s>>>(a);
+        break;
+      default:
+        ia::attn_decode_rows<4, 5, true><<<grid, 128, 0, s>>>(a);
+        break;
+    }
+  } else {
+    switch (per) {
+      case 2:
+        ia::attn_decode_rows<4, 2, false><<<grid, 128, 0, s>>>(a);
+        break;
+      case 3:
+        ia::attn_decode_rows<4, 3, false><<<grid, 128, 0, s>>>(a);
+        break;
+      case 4:
+        ia::attn_decode_rows<4, 4, false><<<grid, 128, 0, s>>>(a);
+        break;
+      default:
+        ia::attn_decode_rows<4, 5, false><<<grid, 128, 0, s>>>(a);
+        break;
+    }
   }
   ia::decode_reduce<<<dim3(24, 1, nb), 128, 0, s>>>(a);
   Chk("attn_decode_rows");
@@ -5553,12 +5644,11 @@ void AttnPrefill(hipStream_t s, const PrefillAttn& a) {
     const KvConv cv{a.kraw, a.vraw, a.kst,  a.vst,       a.kw,
                     a.vw,   a.kdyn, a.vdyn, a.conv_scale};
     k_kv_conv_write<<<(a.n * 8 + 3) / 4, 128, 0, s>>>(
-        cv, a.n, a.pos0, a.cap, static_cast<__half*>(a.kc),
-        static_cast<__half*>(a.vc), a.qk_thr, a.eps);
+        cv, a.n, a.pos0, a.cap, a.kc, a.vc, a.q8, a.qk_thr, a.eps);
   } else {
-    k_kv_write<<<(a.n * 8 + 3) / 4, 128, 0, s>>>(
-        a.k, a.v, a.n, a.pos0, a.cap, static_cast<__half*>(a.kc),
-        static_cast<__half*>(a.vc), a.qk_thr, a.eps);
+    k_kv_write<<<(a.n * 8 + 3) / 4, 128, 0, s>>>(a.k, a.v, a.n, a.pos0, a.cap,
+                                                 a.kc, a.vc, a.q8, a.qk_thr,
+                                                 a.eps);
   }
   k_qr_prep<<<(a.n * 24 + 3) / 4, 128, 0, s>>>(
       a.q, a.r, a.qscale, a.rclip, a.n, a.pos0, a.swa, a.qk_thr, a.r_thr,
@@ -5581,10 +5671,18 @@ void AttnPrefill(hipStream_t s, const PrefillAttn& a) {
   // 128-query blocks (pp32K attention 33.6 -> 27.4 ms per visit). Window
   // visits keep 64-query blocks: their first key follows the block's first
   // query, so a larger block would regroup their softmax steps.
-  if (!a.swa && a.pos0 >= 1024 && a.n >= 512)
-    attn_prefill_db<8, 32><<<dim3((a.n + 127) / 128, 8), 768, 0, s>>>(pa);
-  else
-    attn_prefill_db<4, 32><<<dim3((a.n + 63) / 64, 8), 384, 0, s>>>(pa);
+  const bool wide = !a.swa && a.pos0 >= 1024 && a.n >= 512;
+  if (a.q8) {
+    if (wide)
+      attn_prefill_db<8, 32, true><<<dim3((a.n + 127) / 128, 8), 768, 0,
+                                      s>>>(pa);
+    else
+      attn_prefill_db<4, 32, true><<<dim3((a.n + 63) / 64, 8), 384, 0, s>>>(pa);
+  } else if (wide) {
+    attn_prefill_db<8, 32, false><<<dim3((a.n + 127) / 128, 8), 768, 0, s>>>(pa);
+  } else {
+    attn_prefill_db<4, 32, false><<<dim3((a.n + 63) / 64, 8), 384, 0, s>>>(pa);
+  }
   Chk("attn_prefill");
 }
 

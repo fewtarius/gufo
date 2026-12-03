@@ -30,6 +30,7 @@ class StateAccount;
 
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dspark.hpp"
+#include "src/models/inkling2/kv_format.hpp"
 #include "src/models/inkling2/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -138,6 +139,10 @@ private:
   std::size_t verify_row0_ = 0;  // its first row in the verification step
   Drafter::State draft_;         // DSpark context (Engine::AttachDrafter)
   std::size_t bytes_ = 0;
+  /// Bytes of one K or V row of every slot and of the drafter's context, which
+  /// all share the Engine's format. The cache layer copies rows by byte offset,
+  /// so it needs this rather than assuming the F16 width.
+  std::size_t kv_row_bytes_ = KvRowBytes(KvCacheType::kF16);
   mutable std::vector<float> logits_;
   // The logits of the last token on the device (Engine::Step and
   // CommitVerify without host rows); logits_ is refreshed from them when
@@ -146,7 +151,7 @@ private:
   mutable bool logits_stale_ = false;
   std::size_t vocab_ = 0;
   struct Slot {
-    void* k = nullptr;  // f16 [rows][1024]
+    void* k = nullptr;  // [rows][1024] values, f16 or packed q8_0
     void* v = nullptr;
     float* conv = nullptr;  // [6656][3]
     bool global = false;
@@ -184,6 +189,13 @@ public:
   /// Rows of one sliding-window ring (window + ubatch); the cache layer
   /// sizes against it.
   [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
+  /// How a K or V row is stored. Set from `INKLING_KV_CACHE_TYPE` by
+  /// `Create`, before any state is declared, and fixed for the Engine.
+  [[nodiscard]] KvCacheType kv_cache_type() const { return kv_cache_type_; }
+  /// Bytes of one K or V row: `KvRowBytes(kv_cache_type())`.
+  [[nodiscard]] std::size_t kv_row_bytes() const {
+    return KvRowBytes(kv_cache_type_);
+  }
 
   [[nodiscard]] std::unique_ptr<Session> NewSession();
   void Reset(Session& s);
@@ -385,6 +397,7 @@ private:
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
+  KvCacheType kv_cache_type_ = KvCacheType::kF16;
   Tap tap_;
   std::mutex mutex_;
 };

@@ -1151,6 +1151,7 @@ struct Engine::Impl {
       pa.rclip = DF(L.attn_rel_clip);
       pa.kc = slot.k;
       pa.vc = slot.v;
+      pa.q8 = eng->kv_cache_type() == KvCacheType::kQ8_0 ? 1 : 0;
       pa.qn = p_qn16;
       pa.rn = p_rn;
       pa.bt = F.bt;
@@ -1657,6 +1658,7 @@ struct Engine::Impl {
       fs::AttnArgs aa{};
       aa.slot = slot;
       aa.pos = pos;
+      aa.q8 = eng->kv_cache_type() == KvCacheType::kQ8_0 ? 1 : 0;
       aa.q = Qb;
       aa.r = Rb;
       aa.qscale = DS(L.attn_q_clip);
@@ -2542,6 +2544,10 @@ std::unique_ptr<Engine> Engine::Create(
   try {
     auto e = std::unique_ptr<Engine>(new Engine());
     std::string why;
+    // The K/V cache format, before any state is declared: q8_0 stores an
+    // ordinary row in 53.125% of the F16 bytes, at the cost of a lossy round
+    // trip. F16 stays the default. See docs/kv-codec.md.
+    e->kv_cache_type_ = ParseKvCacheType(std::getenv(kKvCacheTypeEnv));
     auto bound = Inkling2Weights::Bind(*reader, &why);
     if (!bound) {
       if (error)
@@ -2616,7 +2622,7 @@ void Engine::CalibrateDecodePrefetch() {
 Engine::StateLayout Engine::DeclareState() const {
   StateLayout layout;
   auto& state = layout.state;
-  const std::size_t kv_row = static_cast<std::size_t>(kKV) * 2;  // f16
+  const std::size_t kv_row = kv_row_bytes();
   const std::size_t ring = 1024 + ubatch_;
   for (int i = 0; i < 48; ++i) {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
@@ -2636,15 +2642,19 @@ Engine::StateLayout Engine::DeclareState() const {
   layout.logits =
       state.Fixed(static_cast<std::size_t>(weights_.config.n_vocab_text) * 4);
   if (impl_ != nullptr && impl_->dsp) {
+    // The drafter's context is f16 whatever the target cache format is (see
+    // SessionStateAccess::RowStream), so it is sized at the f16 width and not
+    // at `kv_row`, which is narrower under q8_0.
+    const std::size_t draft_row = KvRowBytes(KvCacheType::kF16);
     for (int l = 0; l < 3; ++l) {
       if (Drafter::WindowLayer(l)) {
-        layout.dk[l] = state.Fixed(kv_row * ring);
-        layout.dv[l] = state.Fixed(kv_row * ring);
+        layout.dk[l] = state.Fixed(draft_row * ring);
+        layout.dv[l] = state.Fixed(draft_row * ring);
       } else {
         layout.dk[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
+            state.Context({.row_bytes = draft_row, .rows = max_context_});
         layout.dv[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
+            state.Context({.row_bytes = draft_row, .rows = max_context_});
       }
     }
     layout.df = state.Fixed(2304 * 4);
@@ -2674,6 +2684,7 @@ std::unique_ptr<Session> Engine::NewSession() {
     throw std::runtime_error("inkling2: session state: " + error);
   const auto& state = *s->state_;
   s->bytes_ = state.allocated_bytes();
+  s->kv_row_bytes_ = kv_row_bytes();
   const std::size_t ring = 1024 + ubatch_;
   fs::SlotEntry host[48];
   for (int i = 0; i < 48; ++i) {
@@ -2688,7 +2699,8 @@ std::unique_ptr<Session> Engine::NewSession() {
       s->regions_.push_back(state.region(layout.k[i]));
       s->regions_.push_back(state.region(layout.v[i]));
     }
-    host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0};
+    host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows),
+               kv_cache_type_ == KvCacheType::kQ8_0 ? 1 : 0};
   }
   s->tbl_ = state.data(layout.table);
   s->dlogits_ = state.data<float>(layout.logits);

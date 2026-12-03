@@ -2272,8 +2272,9 @@ cache::Identity BuildIdentity(const ext::TextRunnerOptions& options,
   id << "tokenizer_template_sha256=" << hasher.FinishHex() << '\n'
      << "template_impl=inkling2-cpp-renderer-v1\n"
      << "state_abi=" << kStateAbi << '\n'
-     << "kv_dtype=f16\nconv_dtype=f32\nlogits_dtype=f32\nlogits_vocab="
-     << c.n_vocab_text << '\n'
+     << "kv_dtype=" << KvCacheTypeName(engine.kv_cache_type())
+     << "\nconv_dtype=f32\nlogits_dtype=f32\nlogits_vocab=" << c.n_vocab_text
+     << '\n'
      << "loop=phys:" << c.n_phys << " visits:" << c.n_visits
      << " core:" << c.core_start << '-' << c.core_end
      << " passes:" << c.n_passes << " swa_window:" << c.n_swa

@@ -22,10 +22,9 @@ gufo model install inkling-2-mini
 gufo serve llm --model inkling-2-mini
 ```
 
-Pass `--mmproj PATH` to accept images. Requests name the model
-`inkling-2-mini`. Without `--context`, a session gets the model's native
-context of 1,048,576 tokens; state for the eight full-attention layer visits
-takes 32 KiB per token and is mapped only as a conversation grows.
+Pass `--mmproj PATH` to accept images. Without `--context`, a session gets the
+model's native context of 1,048,576 tokens; state for the eight full-attention
+visits takes 32 KiB per token, mapped only as a conversation grows.
 
 ## Decoding modes
 
@@ -113,7 +112,8 @@ compared with llama.cpp's HIP backend on the same weights:
 
 llama.cpp can't load the DSpark drafter yet. DSpark gains most on predictable
 text: a prose summary whose prompt comes back from the cache decodes at 77
-tokens/s.
+tokens/s. `INKLING_KV_CACHE_TYPE=q8_0` holds each K/V row in 53% of its F16
+bytes, so a long context fits ([q8_0 K/V](../internal/models/inkling-2-mini/KV-Q8.md)).
 
 The [benchmarks](../internal/models/inkling-2-mini/BENCHMARKS.md) give every
 measurement, and the [quality report](../internal/models/inkling-2-mini/QUALITY.md)

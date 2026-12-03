@@ -100,7 +100,8 @@ Inkling2CacheAdapter::Inkling2CacheAdapter(std::shared_ptr<Engine> engine,
                                            cache::Identity identity,
                                            bool durable, std::size_t plan_step)
     : engine_(std::move(engine)),
-      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter()),
+      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter(),
+              engine_->kv_row_bytes()),
       identity_(std::move(identity)),
       durable_(durable),
       plan_step_(plan_step) {
@@ -328,7 +329,7 @@ cache::Completion Inkling2CacheAdapter::CopyRowsOut(const cache::Slot& slot,
                           ? 0
                           : written - layout_.ring_rows();
   if (first > end || end > pos || (first < end && first < oldest) ||
-      bytes.size() != (end - first) * kKvRowBytes)
+      bytes.size() != (end - first) * c.descriptor.row_bytes)
     throw std::invalid_argument("invalid Inkling 2 row capture");
   if (first == end)
     return Done();
@@ -407,7 +408,7 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
     const auto valid = s.expected[id.value - 1].valid_rows;
     const auto [lo, hi] = StateLayout::RestoreRange(c.descriptor, valid);
     if (first > end || end > hi || (first < end && first < lo) ||
-        bytes.size() != (end - first) * kKvRowBytes)
+        bytes.size() != (end - first) * c.descriptor.row_bytes)
       throw std::invalid_argument("invalid Inkling 2 row restore");
     if (first < end) {
       SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,

@@ -162,6 +162,13 @@
         "testing"
       ],
       "role": "test"
+    },
+    "inkling2_kv_q8_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

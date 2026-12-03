@@ -22,7 +22,7 @@ struct SlotEntry {
   void* v;
   float* conv;
   int cap;  // KV rows (position p lives in row p % cap)
-  int pad;
+  int q8;   // the K and V rows are packed q8_0 rather than f16
 };
 
 enum Fmt : int { kFmtQ8 = 0, kFmtNvfp4 = 1 };
@@ -291,6 +291,7 @@ struct AttnArgs {
                    // [nb][3072], sink [nb][24]
   int ws_tok = 0;  // token stride of ws_m / ws_l (floats); ws_o is ws_tok * 128
   int nrows = 0;   // attn_decode_rows: rows of the step (groups of NB per z)
+  int q8 = 0;      // the K/V planes hold packed q8_0 rows
 };
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb = 1);
 /// KvPrep and the attention in one launch, then the split reduction, for rows
@@ -362,7 +363,8 @@ struct PrefillAttn {
   float conv_scale = 1.f;
   const float *q, *r;  // [n][24][128], [n][24][16] raw
   const float *qscale, *rclip;
-  void *kc, *vc;  // f16 caches
+  void *kc, *vc;  // K/V caches: f16, or q8_0 when `q8`
+  int q8 = 0;     // the caches hold packed q8_0 rows
   void* qn;       // f16 [n][3072] scratch
   float* rn;      // f32 [n][384] scratch
   const void* bt;

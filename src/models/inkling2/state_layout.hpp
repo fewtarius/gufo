@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "src/models/inkling2/config.hpp"
+#include "src/models/inkling2/kv_format.hpp"
 
 namespace gufo::models::inkling2 {
 
@@ -30,7 +31,10 @@ class Engine;
 class SessionHooks;
 
 inline constexpr std::size_t kVisits = 48;
-inline constexpr std::size_t kKvRowBytes = 1024 * 2;  // one K or V row, f16
+/// One K or V row stored as f16. The default; a session whose cache is q8_0
+/// carries `KvRowBytes(KvCacheType::kQ8_0)` instead, which is what its layout
+/// and every row copy use.
+inline constexpr std::size_t kKvRowBytes = KvRowBytes(KvCacheType::kF16);
 inline constexpr std::size_t kConvBytesPerVisit =
     6656 * 3 * 4;  // F32 [6656][3]
 inline constexpr std::size_t kConvBytes = kVisits * kConvBytesPerVisit;
@@ -82,13 +86,18 @@ public:
   /// `ring_rows`: rows of one sliding-window ring (at least window + chunk -
   /// 1). `drafter`: the session also holds a DSpark drafter's context.
   StateLayout(const Inkling2Config& config, std::uint32_t ring_rows,
-              bool drafter = false);
+              bool drafter = false,
+              std::size_t kv_row_bytes = KvRowBytes(KvCacheType::kF16));
 
   [[nodiscard]] std::span<const StateComponent> components() const {
     return components_;
   }
   [[nodiscard]] const StateComponent& Component(cache::ComponentId id) const;
   [[nodiscard]] std::uint32_t ring_rows() const { return ring_rows_; }
+  /// Bytes of one K or V row: the F16 width, or the packed width when the
+  /// Engine's cache is q8_0. Every row copy and every component descriptor uses
+  /// it, so a checkpoint of a q8_0 session is 53.125% of the F16 one.
+  [[nodiscard]] std::size_t kv_row_bytes() const { return kv_row_bytes_; }
   [[nodiscard]] std::size_t logits_bytes() const { return logits_bytes_; }
   [[nodiscard]] std::size_t vocab() const { return vocab_; }
   [[nodiscard]] bool drafter() const { return drafter_; }
@@ -114,7 +123,7 @@ public:
 private:
   std::vector<StateComponent> components_;
   std::uint32_t ring_rows_;
-  std::size_t logits_bytes_, vocab_;
+  std::size_t logits_bytes_, vocab_, kv_row_bytes_;
   bool drafter_;
 };
 
@@ -170,6 +179,9 @@ private:
     void* base;
     std::size_t rows;
     bool global;
+    /// Bytes per row. The drafter's context stays f16 whatever the target's
+    /// cache format is, so a stream carries its own width.
+    std::size_t row_bytes;
   };
   static Stream RowStream(const Session&, std::uint32_t visit, bool value);
 };

@@ -87,7 +87,10 @@ struct CountingGuard final : gc::MutationGuard {
       const auto have = pos[id.value - 1].valid_rows;
       if (first < have && id.value > 3) {
         const auto stop = std::min<gc::Rows>(end, have);
-        std::vector<std::byte> buf((stop - first) * i2::kKvRowBytes);
+        // The row width is the session's, not the F16 default: a q8_0 cache
+        // captures narrower rows, and CopyRowsOut requires an exact size.
+        std::vector<std::byte> buf((stop - first) *
+                                   adapter->layout().kv_row_bytes());
         NullStream st;
         auto done = adapter->CopyRowsOut(*slot, id, first, stop, buf, st);
         if (done.Wait() == gc::TransferResult::kSucceeded)

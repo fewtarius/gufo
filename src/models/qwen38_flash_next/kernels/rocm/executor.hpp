@@ -177,10 +177,15 @@ private:
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
-    __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
-    __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
+    /// [max_context] rows of `kv_heads*d` values, in the session's K/V
+    /// format: binary16 halves, or 34-byte q8_0 blocks when it is packed.
+    void* k_cache{nullptr};
+    void* v_cache{nullptr};
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
+    /// The format of k_cache/v_cache. The trunk session's caches follow the
+    /// request; the predictor keeps its own binary16 caches.
+    KvFormat format{KvFormat::kF16};
   };
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
@@ -338,6 +343,9 @@ public:
     /// Per-layer stages (stages.hpp); null runs the GGUF defaults. Must
     /// outlive the executor.
     ext::qwen::flash_next::Stages* stages{nullptr};
+    /// Storage for the session K/V rows. Unset keeps binary16, the format
+    /// the model's own context was measured in.
+    std::optional<KvFormat> kv_format;
   };
 
   ~Executor();
@@ -620,6 +628,10 @@ public:
 
   [[nodiscard]] const Config& config() const noexcept {
     return model_->config();
+  }
+  /// The format the session K/V rows are stored in.
+  [[nodiscard]] KvFormat kv_format() const noexcept {
+    return options_.kv_format.value_or(KvFormat::kF16);
   }
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
     return options_.max_batch;

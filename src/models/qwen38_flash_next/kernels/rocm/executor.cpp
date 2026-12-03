@@ -28,6 +28,7 @@
 
 #include "qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
@@ -1706,10 +1707,11 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache = state.data<__half>(ids.k);
-      at.v_cache = state.data<__half>(ids.v);
+      at.k_cache = state.data<std::uint8_t>(ids.k);
+      at.v_cache = state.data<std::uint8_t>(ids.v);
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
+      at.format = kv_format();
       s->kv_regions_.push_back(state.region(ids.k));
       s->kv_regions_.push_back(state.region(ids.v));
       s->pooled_regions_.push_back(state.region(ids.block_k));
@@ -2058,7 +2060,11 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const Config& c = config();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = c.AttentionKvDim() * sizeof(__half);
+  const std::uint32_t kv_elements = c.AttentionKvDim();
+  // The row a session declares is the row its attention writes. Packed rows
+  // are shorter, and the cache, the serializer and the load estimate all
+  // follow this one number.
+  const std::size_t kv_row = KvRowBytes(kv_elements, kv_format());
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2069,10 +2075,10 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const gufo::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
-  const auto attention = [&] {
+  const auto attention = [&](std::size_t row_bytes) {
     SessionStateLayout::Layer ids;
-    ids.k = state.Context({.row_bytes = kv_row, .rows = max_context});
-    ids.v = state.Context({.row_bytes = kv_row, .rows = max_context});
+    ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
+    ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
     return ids;
@@ -2086,7 +2092,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
       ids.state = state.Fixed(std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim *
                               c.ssm_head_dim * sizeof(float));
     } else {
-      ids = attention();
+      ids = attention(kv_row);
     }
   }
   if (c.ple_layer >= 0)
@@ -2099,7 +2105,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp = attention();
+    // The drafter keeps its own context in f16 whatever the target rows are.
+    layout.mtp = attention(KvRowBytes(kv_elements, KvFormat::kF16));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows =
@@ -2275,7 +2282,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     if (a.k_cache != nullptr && s.position_ != 0)
       RerotateKeys(a.k_cache, a.k_cache, 0, s.position_, c.num_kv_heads,
                    c.head_dim, c.rotary_dim, 1, c.rope_theta, a.rope, from, to,
-                   stream_);
+                   stream_, a.format);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
@@ -2285,7 +2292,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0)
     RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
                  c.num_kv_heads, c.head_dim, c.rotary_dim, 1, c.rope_theta,
-                 mtp_rope, from, to, stream_);
+                 mtp_rope, from, to, stream_, KvFormat::kF16);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
@@ -3461,6 +3468,7 @@ bool Executor::DefaultAttention(
     bool project_output, PassCheckpoints checkpoints) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
+  const std::uint32_t kv_row_elements = kv_row;
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
   bool prepared = false;
@@ -3470,14 +3478,14 @@ bool Executor::DefaultAttention(
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
         c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64;
+        c.rotary_dim == 64 && !KvFormatIsPacked(s.format);
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
-          s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps, stream_,
-          s.rope, yarn_);
+          static_cast<__half*>(s.k_cache), static_cast<__half*>(s.v_cache),
+          n_tokens, pos, c.rope_theta, c.rms_eps, stream_, s.rope, yarn_);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -3491,7 +3499,7 @@ bool Executor::DefaultAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, c.num_heads,
           c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
-          c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, s.format);
       if (!prepared) {
         UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, c.num_heads, c.head_dim, kv_row, stream_);
@@ -3533,8 +3541,10 @@ bool Executor::DefaultAttention(
          c.rope_theta, stream_, s.rope, yarn_);
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
-    StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
-    StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    StoreKv(s_.k, s.k_cache, n_tokens, kv_row_elements, pos, stream_,
+            s.format);
+    StoreKv(s_.v, s.v_cache, n_tokens, kv_row_elements, pos, stream_,
+            s.format);
   }
 
   // A sparse decode pass runs its whole indexer in one launch (see
@@ -3668,12 +3678,13 @@ bool Executor::DefaultAttention(
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                 pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                c.compress_ratio, stream_, last)) &&
+                c.compress_ratio, stream_, last, s.format)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
                                 dense_rows, pos, c.num_heads, c.num_kv_heads,
-                                c.head_dim, c.compress_ratio, stream_, last));
+                                c.head_dim, c.compress_ratio, stream_, last,
+                                s.format));
   };
   if (checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens) {
     // Sparse tiles compact the union of their queries' selected keys.
@@ -3706,7 +3717,7 @@ bool Executor::DefaultAttention(
                   c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
                   split ? s_.attn_counts : nullptr,
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-                  c.indexer_top_k);
+                  c.indexer_top_k, s.format);
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
@@ -5201,7 +5212,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
 }
 
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '6'};
+                                             'N', 'A', 'P', '7'};
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -5213,6 +5224,9 @@ struct SnapshotHeader {
   std::uint32_t conv_elems;
   std::uint32_t state_elems;
   std::uint32_t kv_row;
+  /// KvFormat the K/V rows are stored in. A payload written by a packed
+  /// session must not be restored into an f16 one: the bytes differ.
+  std::uint32_t kv_format;
   std::uint32_t indexer_head_dim;
   std::uint32_t compress_ratio;
   std::uint32_t hc_dim;
@@ -5240,7 +5254,7 @@ static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
 namespace {
 
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
-                                  const Session& session) {
+                                  const Session& session, KvFormat kv_format) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
   h.num_layers = c.num_layers;
@@ -5248,6 +5262,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
   h.kv_row = c.AttentionKvDim();
+  h.kv_format = static_cast<std::uint32_t>(kv_format);
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
   h.hc_dim = c.HcDim();
@@ -5276,7 +5291,7 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
   return h.magic == mine.magic && h.num_layers == mine.num_layers &&
          h.full_attention_interval == mine.full_attention_interval &&
          h.conv_elems == mine.conv_elems && h.state_elems == mine.state_elems &&
-         h.kv_row == mine.kv_row &&
+         h.kv_row == mine.kv_row && h.kv_format == mine.kv_format &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
@@ -5325,8 +5340,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
               std::uint64_t{h.ple_elems} * sizeof(float), "PLE history")) {
     return 0;
   }
-  const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+  const std::size_t kv_row_bytes =
+      KvRowBytes(h.kv_row, KvFormatFromOrdinal(h.kv_format));
+  const std::uint64_t kv_bytes = std::uint64_t{h.position} * kv_row_bytes;
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -5337,9 +5353,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+                  kv_row_bytes) ||
           !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+                  kv_row_bytes)) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -5386,14 +5402,15 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             "draft pooled keys",
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
+    // The drafter keeps its own context in f16 whatever the target rows are.
+    const std::size_t draft_row_bytes =
+        KvRowBytes(h.kv_row, KvFormat::kF16);
     const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+        std::uint64_t{h.mtp_position} * draft_row_bytes;
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft K cache", draft_row_bytes, true) ||
         !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft V cache", draft_row_bytes, true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,
             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
@@ -5411,7 +5428,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5444,7 +5462,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     return false;
   }
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5578,7 +5597,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
 std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
-  auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session);
+  auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session,
+                             kv_format());
   h.position = position;
   h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
                  ? position / c.compress_ratio
@@ -5614,7 +5634,8 @@ bool Executor::RestoreSnapshot(Session& session,
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
   const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         kv_format());
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
@@ -6377,7 +6398,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
                           c.num_kv_heads, c.head_dim, c.rotary_dim,
                           &session.control_->mtp_position, c.rope_theta,
-                          c.rms_eps, stream_, attn.rope, false, yarn_)) {
+                          c.rms_eps, stream_, attn.rope, false, yarn_,
+                          KvFormat::kF16)) {
       AssignError(error_msg, "MTP cache projection failed");
       return false;
     }

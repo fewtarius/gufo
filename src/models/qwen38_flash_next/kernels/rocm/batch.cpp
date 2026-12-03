@@ -402,7 +402,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                 l.attn_k_norm.f32(), nullptr, nullptr, session.mtp_.k_cache,
                 session.mtp_.v_cache, n, 0, c.num_kv_heads, c.head_dim,
                 c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
-                c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_))
+                c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_,
+                KvFormat::kF16))
           return Fail(error, "batched MTP cache projection failed");
         StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
                   session.mtp_.index_k, n, c.indexer_head_dim,
@@ -452,6 +453,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.v_cache = session.mtp_.v_cache;
       attention.index_k = session.mtp_.index_k;
       attention.block_k = session.mtp_.block_k;
+      attention.format = KvFormat::kF16;
       const bool sparse = session.mtp_.position + n > c.indexer_top_k;
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = sparse ? complete - session.mtp_.blocks : 0;

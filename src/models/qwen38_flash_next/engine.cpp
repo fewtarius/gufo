@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <limits>
@@ -111,6 +112,13 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   m->options_ = options;
+  try {
+    m->options_.kv_format =
+        options.kv_format ? *options.kv_format : KvFormatFromEnvironment();
+  } catch (const std::exception& e) {
+    AssignError(error_msg, e.what());
+    return nullptr;
+  }
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::flash_next::CreateGgufWeightSource();
   m->stages_ = stages ? std::move(stages)
@@ -135,6 +143,14 @@ std::shared_ptr<Model> Model::Load(
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
+  try {
+    // A packed row needs a whole number of blocks; refuse any other geometry
+    // before a session declares its state.
+    KvRowBytes(c.AttentionKvDim(), *m->options_.kv_format);
+  } catch (const std::exception& e) {
+    AssignError(error_msg, e.what());
+    return nullptr;
+  }
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
@@ -353,6 +369,10 @@ std::string Model::DraftIdentity() const {
 
 const Config& Model::config() const noexcept {
   return weights_->config;
+}
+
+KvFormat Model::kv_format() const noexcept {
+  return options_.kv_format.value_or(KvFormat::kF16);
 }
 
 std::size_t Model::ResidentBytes() const noexcept {

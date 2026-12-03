@@ -247,7 +247,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       context_(context),
       layout_(model_ ? model_->config() : Config{},
               mode == core::SessionMode::kSpeculative, context,
-              model_ ? model_->executor_->max_speculative() : 0),
+              model_ ? model_->executor_->max_speculative() : 0,
+              model_ ? model_->kv_format() : KvFormat::kF16),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -264,6 +265,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(mode == core::SessionMode::kSpeculative);
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
+  // A packed row is a different number of bytes per token, so a checkpoint
+  // written in one format must not be restored into another.
+  put(static_cast<std::uint32_t>(model_->kv_format()));
   put(model_->DecodeConcurrency());
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);

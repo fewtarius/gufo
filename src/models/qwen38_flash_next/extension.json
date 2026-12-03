@@ -159,6 +159,12 @@
       "windows_build": true
     },
     {
+      "target": "qwen38_flash_next_kv_format_test",
+      "ctest": "qwen38_flash_next\\.kv_format",
+      "check_pr": true,
+      "windows_build": true
+    },
+    {
       "target": "qwen38_flash_next_mtp_sampling_test",
       "ctest": "qwen38_flash_next\\.mtp_sampling",
       "check_pr": true,

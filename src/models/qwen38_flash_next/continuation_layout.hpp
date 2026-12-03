@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 
@@ -50,8 +51,12 @@ using ContinuationBackingClass = cache::BackingClass;
 
 class ContinuationLayout {
 public:
+  // `format` is the target's K/V row format. The drafter keeps f16 rows
+  // whatever it is, as it does on the GPU (batch.cpp points at the draft's
+  // own cache).
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
-                     std::uint32_t kept_rows);
+                     std::uint32_t kept_rows,
+                     KvFormat format = KvFormat::kF16);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

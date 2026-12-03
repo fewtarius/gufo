@@ -1,7 +1,7 @@
 # Qwen3.8 Flash-Next implementation notes
 
 Developer detail behind the [public model page](../../../models/qwen3.8-flash-next.md).
-[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Experiments](EXPERIMENTS.md) · [ROCm](ROCM.md)
+[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Experiments](EXPERIMENTS.md) · [ROCm](ROCM.md) · [q8_0 KV cache](KV-Q8.md)
 
 Hybrid recurrent/QSA mixture-of-experts text/image model on gfx1151.
 Supported target: `unsloth/Qwen3.8-Flash-Next-GGUF`, **UD-Q4_K_XL** (four shards),
@@ -128,8 +128,9 @@ No GGUF key enables YaRN.
 Prefill chunks whose visible context exceeds 262144 tokens use the per-token
 attention kernel rather than the fused WMMA kernel. Memory grows with used
 context and selected rollback depth (about 27.5 KiB per context token with
-MTP, measured on gfx1151); admission reserves the configured capacity before
-creating sessions.
+MTP, or 14.5 KiB with `QWEN_KV_CACHE_TYPE=q8_0`; measured on gfx1151);
+admission reserves the configured capacity before creating sessions. See
+[the q8_0 KV cache](KV-Q8.md).
 
 ## Images
 

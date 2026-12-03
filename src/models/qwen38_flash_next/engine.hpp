@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 
@@ -62,6 +63,10 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// K/V row format. Empty reads QWEN_KV_CACHE_TYPE at load, which is f16
+  /// when the variable is unset. A value here overrides the environment,
+  /// which is how a caller selects a format without setting one.
+  std::optional<KvFormat> kv_format{};
 };
 
 class Session;
@@ -138,6 +143,8 @@ public:
   /// WeightSource::DraftIdentity: the bound MTP block's cache identity.
   [[nodiscard]] std::string DraftIdentity() const;
   [[nodiscard]] const Config& config() const noexcept;
+  /// The format the session K/V rows are stored in.
+  [[nodiscard]] KvFormat kv_format() const noexcept;
   [[nodiscard]] const tokenization::QwenTokenizer& tokenizer() const noexcept {
     return *tokenizer_;
   }

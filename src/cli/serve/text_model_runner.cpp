@@ -278,7 +278,7 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
       }
       if (resources.state_shortfall_remedy.has_value()) {
         message << "; set " << *resources.state_shortfall_remedy
-                << " to halve the session state, which fits";
+                << " to shrink the session state, which then fits";
       } else if (fitting == 0) {
         message << ", reduce --context";
       }

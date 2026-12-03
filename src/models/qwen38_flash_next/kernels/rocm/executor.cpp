@@ -2056,7 +2056,8 @@ bool Executor::UnshareKv(Session& session, bool draft, std::uint32_t first,
 }
 
 Executor::SessionStateLayout Executor::DeclareSessionState(
-    core::SessionMode mode, std::uint32_t max_context) const {
+    core::SessionMode mode, std::uint32_t max_context,
+    std::optional<KvFormat> format) const {
   const Config& c = config();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
@@ -2064,7 +2065,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   // The row a session declares is the row its attention writes. Packed rows
   // are shorter, and the cache, the serializer and the load estimate all
   // follow this one number.
-  const std::size_t kv_row = KvRowBytes(kv_elements, kv_format());
+  const std::size_t kv_row =
+      KvRowBytes(kv_elements, format.value_or(kv_format()));
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2151,8 +2153,9 @@ std::size_t Executor::DemandMappedBytes(core::SessionMode mode,
 
 std::size_t Executor::SessionBytes(core::SessionMode mode,
                                    std::uint32_t max_context,
-                                   std::uint32_t rollback_depth) const {
-  return DeclareSessionState(mode, max_context)
+                                   std::uint32_t rollback_depth,
+                                   std::optional<KvFormat> format) const {
+  return DeclareSessionState(mode, max_context, format)
              .state.Bytes(gufo::mem::StateBytes::kSize) +
          RollbackBytes(rollback_depth);
 }

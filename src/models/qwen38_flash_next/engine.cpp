@@ -379,8 +379,8 @@ std::size_t Model::ResidentBytes() const noexcept {
   return device_->resident_bytes() + (vision_ ? vision_->ResidentBytes() : 0);
 }
 
-std::size_t Model::SessionBytes(core::SessionMode mode,
-                                std::uint32_t context) const {
+std::size_t Model::SessionBytes(core::SessionMode mode, std::uint32_t context,
+                                std::optional<KvFormat> format) const {
   const std::size_t vision =
       vision_ ? std::size_t{context} * (config().hidden_size * sizeof(float) +
                                         3 * sizeof(std::int32_t)) +
@@ -389,7 +389,8 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
   return executor_->SessionBytes(mode, context,
                                  mode == core::SessionMode::kSpeculative
                                      ? executor_->max_speculative() - 1
-                                     : 0) +
+                                     : 0,
+                                 format) +
          vision;
 }
 

@@ -128,7 +128,7 @@ No GGUF key enables YaRN.
 Prefill chunks whose visible context exceeds 262144 tokens use the per-token
 attention kernel rather than the fused WMMA kernel. Memory grows with used
 context and selected rollback depth (about 27.5 KiB per context token with
-MTP, or 14.5 KiB with `QWEN_KV_CACHE_TYPE=q8_0`; measured on gfx1151);
+MTP, or 16.25 KiB with `QWEN_KV_CACHE_TYPE=q8_0`; measured on gfx1151);
 admission reserves the configured capacity before creating sessions. See
 [the q8_0 KV cache](KV-Q8.md).
 

@@ -28,11 +28,13 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/logging.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/continuation_identity.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/probe.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 #include "src/models/qwen38_flash_next/stages.hpp"
@@ -371,11 +373,32 @@ public:
                                : gufo::core::SessionMode::kAutoregressive;
     const auto session_bytes = model_->SessionBytes(mode, max_context_);
     std::optional<std::size_t> capacity;
+    // Named by the refusal when a coarser K/V plane would fit this context.
+    std::optional<std::string> remedy;
     if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
       const auto deferred = model_->DeferredScratchBytes();
       capacity =
           memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
       gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
+      // The report names the format, since it decides the row this claim is
+      // priced with; a serve that does not fit is read against it.
+      server::Logger::Info(
+          "loader",
+          std::string("event=kv_format kind=qwen-flash-next format=") +
+              KvFormatName(model_->kv_format()) +
+              " context=" + std::to_string(max_context_) +
+              " state_mib=" +
+              std::to_string(session_bytes / (1024ULL * 1024ULL)) +
+              " capacity_mib=" +
+              std::to_string(*capacity / (1024ULL * 1024ULL)));
+      // Packing the K/V planes is what makes a long context fit on a machine
+      // that holds the weights: the refusal offers it instead of only
+      // suggesting a shorter context.
+      if (model_->kv_format() == KvFormat::kF16 && session_bytes > *capacity) {
+        if (model_->SessionBytes(mode, max_context_, KvFormat::kQ8_0) <=
+            *capacity)
+          remedy = "QWEN_KV_CACHE_TYPE=q8_0";
+      }
     }
     // Admission charges complete snapshot payloads. Flash-Next can retain
     // mutable state and protected K/V rows in private device storage.
@@ -391,6 +414,7 @@ public:
         .requires_device_runtime_lock = true,
         .demand_mapped_state_bytes =
             model_->DemandMappedBytes(mode, max_context_),
+        .state_shortfall_remedy = remedy,
     };
   }
 

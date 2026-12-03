@@ -150,8 +150,12 @@ public:
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
   /// Worst-case private device state, including the configured rollback cap.
-  [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
-                                         std::uint32_t context) const;
+  ///
+  /// `format` overrides the loaded K/V format, so admission can price the same
+  /// session under a coarser cache than the one this model was opened with.
+  [[nodiscard]] std::size_t SessionBytes(
+      core::SessionMode mode, std::uint32_t context,
+      std::optional<KvFormat> format = std::nullopt) const;
   /// The part of SessionBytes() a session maps only as it writes it (K/V
   /// regions); zero without demand mapping.
   [[nodiscard]] std::size_t DemandMappedBytes(core::SessionMode mode,

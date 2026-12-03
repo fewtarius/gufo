@@ -70,9 +70,10 @@ Memory grows with the context in use: about 27.5 KiB per token with MTP. Gufo
 reserves the configured capacity when it starts.
 
 `QWEN_KV_CACHE_TYPE=q8_0` stores the full-attention K/V rows in q8_0, 53.125%
-of their F16 bytes, and brings the per-token cost to about 14.5 KiB. It is a
-memory trade, not a speed one: decode reads the weights rather than the cache.
-The variable accepts `f16` or `q8_0` and rejects anything else at model load.
+of their F16 bytes, and takes 11.25 KiB/token off the cache, to about 16.25
+KiB with the MTP predictor loaded. It is a memory trade, not a speed one:
+decode reads the weights rather than the cache. The variable accepts `f16` or
+`q8_0` and rejects anything else at model load.
 
 ```sh
 QWEN_KV_CACHE_TYPE=q8_0 gufo serve llm --model "$MODEL" --context 262144

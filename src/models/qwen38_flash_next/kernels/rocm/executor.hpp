@@ -364,9 +364,11 @@ public:
                                     std::string* error_msg) const;
   /// Bytes one session's state takes: its declared state
   /// (DeclareSessionState) plus `rollback_depth` rollback rows.
-  [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
-                                         std::uint32_t max_context,
-                                         std::uint32_t rollback_depth) const;
+  /// `format` overrides the loaded K/V format for pricing only.
+  [[nodiscard]] std::size_t SessionBytes(
+      core::SessionMode mode, std::uint32_t max_context,
+      std::uint32_t rollback_depth,
+      std::optional<KvFormat> format = std::nullopt) const;
   /// Bytes of `depth` rollback rows of a session (EnsureRollback).
   [[nodiscard]] std::size_t RollbackBytes(std::uint32_t depth) const noexcept;
   /// The part of SessionBytes() a session maps only as it writes it: its
@@ -696,8 +698,11 @@ private:
   };
   /// The state CreateSession() allocates and SessionBytes() and
   /// DemandMappedBytes() count.
+  /// `format` overrides the loaded K/V format, so a caller can price a session
+  /// under a cache format this executor was not opened with.
   [[nodiscard]] SessionStateLayout DeclareSessionState(
-      core::SessionMode mode, std::uint32_t max_context) const;
+      core::SessionMode mode, std::uint32_t max_context,
+      std::optional<KvFormat> format = std::nullopt) const;
 
   /// Visits every device region of a snapshot in payload order with
   /// (device pointer or null when sizing, payload offset, bytes, name).

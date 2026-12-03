@@ -37,9 +37,10 @@ The other 36 hold recurrent state whose size does not grow with context. The
 
 With the shared-Q8 MTP predictor loaded, add its own 1-layer F16 cache (2
 KiB/token in both formats) plus the pooled block keys and the indexer ring:
-about 27.5 KiB/token at F16 against 14.5 at q8_0. The switch buys the whole
-difference in context capacity, which is what the long-context section of the
-[model page](../../../models/qwen3.8-flash-next.md) is bounded by.
+about 27.5 KiB/token at F16 against 16.25 at q8_0, measured on gfx1151. The
+11.25 KiB/token the switch saves is exactly the trunk planes - the rest of the
+per-token cost is format-independent. That is what the long-context section of
+the [model page](../../../models/qwen3.8-flash-next.md) is bounded by.
 
 ## What it covers, and what it does not
 
@@ -108,3 +109,41 @@ tests use the model's declared geometry, and the production engine builds with
 the switch, but the first real serve is still owed. `llm serve --kv-cache
 q8_0` is the check: the engine parses `QWEN_KV_CACHE_TYPE`, a deep prompt
 returns coherent output, and `/proc/<pid>/environ` carries the variable.
+
+## How a serve proves which row it got
+
+Three readings, in increasing strength:
+
+1. **The environment.** `/proc/<pid>/environ` carries
+   `QWEN_KV_CACHE_TYPE=q8_0`. This only proves the adapter exported it.
+2. **The plan.** The load writes one line to the `loader` component:
+
+   ```
+   event=kv_format kind=qwen-flash-next format=q8_0 context=262144
+   state_mib=... capacity_mib=...
+   ```
+
+   `state_mib` is the session's declared state, priced with that row. This
+   proves the engine read the variable.
+3. **The difference.** Run the same model and context twice, once at `f16` and
+   once at `q8_0`, and diff `state_mib`. The only regions whose size depends on
+   the format are the 12 full-attention layers' K and V planes; the MTP
+   drafter is pinned to F16, and every other region is F32 or F16 whatever the
+   switch says. The delta is therefore exact:
+
+   | context | rows | delta |
+   | ---: | ---: | ---: |
+   | 262,144 | 24 x 262,144 | 2,880 MiB |
+   | 409,600 | 24 x 409,600 | 4,500 MiB |
+
+   A few MiB either way is tile padding; anything larger means the row did not
+   change and the variable did not reach the engine.
+
+When the state does not fit, the refusal names the switch. The claim prices the
+model at its loaded format and, when the same session would fit at `q8_0`,
+reports `set QWEN_KV_CACHE_TYPE=q8_0 to shrink the session state, which then
+fits` in place of the generic advice to lower `--context`.
+
+**The two formats do not share a cache.** The continuation identity carries the
+format, so a component cache written at `f16` is not restored into a `q8_0`
+session, or the reverse.

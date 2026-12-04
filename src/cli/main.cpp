@@ -78,25 +78,43 @@ void Flush() {
   gufo::cli::FlushOutput();
 }
 
-// A command exception escapes a callback as it escaped `main` before:
-// noexcept turns it into std::terminate instead of unwinding through Rust.
+// A command exception must not unwind through the Rust frame that called this
+// callback, which is undefined behavior, so the shims are noexcept. Reporting
+// it here keeps the command from aborting the process with a core dump: the
+// one-shot commands print the reason and exit 1, as they do for a model that
+// fails to load. `Serve` keeps terminating: its process handlers report a
+// serving exception.
+template<typename Run>
+std::int32_t ReportFailure(Run&& run) noexcept {
+  try {
+    const int code = run();
+    Flush();
+    return code;
+  } catch (const std::exception& error) {
+    std::cerr << "Error: " << error.what() << '\n';
+  } catch (...) {
+    std::cerr << "Error: the command failed with an unknown exception\n";
+  }
+  Flush();
+  return 1;
+}
 
 std::int32_t Diagnose(const GufoCliDiagnoseRequest* request) noexcept {
-  const int code = gufo::cli::RunDiagnose({
-      .json = request->json,
-      .fingerprint = request->fingerprint,
-      .validate_artifact = gufo::cli::Native(request->validate_artifact),
-      .benchmark = gufo::cli::Native(request->benchmark),
-      .backends = gufo::cli::Native(request->backends),
-      .warmup = request->warmup,
-      .repetitions = request->repetitions,
-      .duration_ms = request->duration_ms,
-      .working_set_mib = gufo::cli::Native(request->working_set_mib),
-      .output = gufo::cli::Native(request->output),
-      .section = gufo::cli::Native(request->section),
+  return ReportFailure([request] {
+    return gufo::cli::RunDiagnose({
+        .json = request->json,
+        .fingerprint = request->fingerprint,
+        .validate_artifact = gufo::cli::Native(request->validate_artifact),
+        .benchmark = gufo::cli::Native(request->benchmark),
+        .backends = gufo::cli::Native(request->backends),
+        .warmup = request->warmup,
+        .repetitions = request->repetitions,
+        .duration_ms = request->duration_ms,
+        .working_set_mib = gufo::cli::Native(request->working_set_mib),
+        .output = gufo::cli::Native(request->output),
+        .section = gufo::cli::Native(request->section),
+    });
   });
-  Flush();
-  return code;
 }
 
 void PrintBanner(const GufoCliBytes* options, std::size_t count) noexcept {
@@ -135,27 +153,30 @@ std::int32_t Serve(GufoCliRegistry* registry,
 std::int32_t Prompt(GufoCliRegistry* registry,
                     const GufoCliTextRequest* request,
                     bool* print_usage) noexcept {
-  const int code = gufo::cli::RunPrompt(
-      registry->registry, gufo::cli::TextCommandLineOf(*request), print_usage);
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunPrompt(registry->registry,
+                                gufo::cli::TextCommandLineOf(*request),
+                                print_usage);
+  });
 }
 
 std::int32_t Chat(GufoCliRegistry* registry, const GufoCliTextRequest* request,
                   bool* print_usage) noexcept {
-  const int code = gufo::cli::RunChat(
-      registry->registry, gufo::cli::TextCommandLineOf(*request), print_usage);
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunChat(registry->registry,
+                              gufo::cli::TextCommandLineOf(*request),
+                              print_usage);
+  });
 }
 
 std::int32_t Bench(GufoCliRegistry* registry,
                    const GufoCliBenchRequest* request,
                    bool* print_usage) noexcept {
-  const int code = gufo::cli::RunBench(
-      registry->registry, gufo::cli::BenchCommandLineOf(*request), print_usage);
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunBench(registry->registry,
+                               gufo::cli::BenchCommandLineOf(*request),
+                               print_usage);
+  });
 }
 
 std::int32_t Probe() noexcept {
@@ -166,39 +187,40 @@ std::int32_t Probe() noexcept {
 
 std::int32_t Decide(GufoCliRegistry* registry,
                     const GufoCliDecideRequest* request) noexcept {
-  const int code = gufo::cli::RunDecide(
-      registry->registry,
-      {.model = PathOf(request->model),
-       .mmproj = PathOf(request->mmproj),
-       .request = PathOf(request->request),
-       .context = request->context,
-       .jsonl = request->jsonl,
-       .provider_options =
-           Strings(request->provider_options, request->provider_option_count)});
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunDecide(
+        registry->registry,
+        {.model = PathOf(request->model),
+         .mmproj = PathOf(request->mmproj),
+         .request = PathOf(request->request),
+         .context = request->context,
+         .jsonl = request->jsonl,
+         .provider_options = Strings(request->provider_options,
+                                     request->provider_option_count)});
+  });
 }
 
 std::int32_t Transcribe(GufoCliRegistry* registry,
                         const GufoCliTranscribeRequest* request) noexcept {
-  const int code = gufo::cli::RunTranscribe(
-      registry->registry,
-      {.model = PathOf(request->model),
-       .mmproj = PathOf(request->mmproj),
-       .audio = PathOf(request->audio),
-       .language = Native(request->language),
-       .context = Native(request->prompt),
-       .format = Native(request->format),
-       .maximum_tokens = request->max_tokens,
-       .capacity = request->context,
-       .repeat = request->repeat,
-       .warmup = request->warmup,
-       .live = request->live,
-       .positionals = Strings(request->positionals, request->positional_count),
-       .provider_options =
-           Strings(request->provider_options, request->provider_option_count)});
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunTranscribe(
+        registry->registry,
+        {.model = PathOf(request->model),
+         .mmproj = PathOf(request->mmproj),
+         .audio = PathOf(request->audio),
+         .language = Native(request->language),
+         .context = Native(request->prompt),
+         .format = Native(request->format),
+         .maximum_tokens = request->max_tokens,
+         .capacity = request->context,
+         .repeat = request->repeat,
+         .warmup = request->warmup,
+         .live = request->live,
+         .positionals =
+             Strings(request->positionals, request->positional_count),
+         .provider_options = Strings(request->provider_options,
+                                     request->provider_option_count)});
+  });
 }
 
 std::int32_t Speak(const GufoCliSpeakRequest* request) noexcept {
@@ -220,11 +242,11 @@ std::int32_t Speak(const GufoCliSpeakRequest* request) noexcept {
   options.seed = request->seed;
   options.temperature = request->temperature;
   options.top_k = request->top_k;
-  const int code = gufo::cli::RunSpeak(
-      std::move(options),
-      Strings(request->positionals, request->positional_count));
-  Flush();
-  return code;
+  return ReportFailure([&] {
+    return gufo::cli::RunSpeak(
+        std::move(options),
+        Strings(request->positionals, request->positional_count));
+  });
 }
 
 std::optional<int> Override(GufoCliVideoOverride value) {
@@ -263,9 +285,8 @@ std::int32_t Video(const GufoCliVideoRequest* request,
   overrides.reuse = Override(request->reuse);
   overrides.no_audio = request->no_audio;
   overrides.no_mux = request->no_mux;
-  const int code = gufo::cli::RunVideo(std::move(arguments), print_usage);
-  Flush();
-  return code;
+  return ReportFailure(
+      [&] { return gufo::cli::RunVideo(std::move(arguments), print_usage); });
 }
 
 }  // namespace

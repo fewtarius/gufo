@@ -31,7 +31,7 @@ from gufo.serving_bench import (
 
 from .artifacts import artifact_path, load_artifact, merge_rows, new_artifact, public_command, save_artifact
 from .config import BenchConfig, TableSpec
-from .servers import HipMemory, Server, drop_file_cache, wait_process_exit
+from .servers import HipMemory, Server, drop_file_cache, require_clean_device, wait_process_exit
 
 print = functools.partial(print, flush=True)  # progress must reach redirected logs immediately
 
@@ -849,6 +849,7 @@ RUNNERS = {
 
 
 def run_table(session: Session, table: TableSpec) -> None:
+    require_clean_device(session.gufo_binary, label=f"{table.id} ({session.target})")
     if (session.target == "reference" and table.kind != "loading"
             and not session.config.data["reference"].get("stage_timings", True)):
         raise RuntimeError(

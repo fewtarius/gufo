@@ -110,6 +110,7 @@ def cmd_run(config: BenchConfig, args: argparse.Namespace) -> int:
     if config.category != "llm":
         raise SystemExit(f"category {config.category!r} is not implemented yet")
     from . import llm
+    from .servers import prune_orphans
 
     root = config.root
     gufo_binary = args.gufo if args.gufo.is_absolute() else (root / args.gufo)
@@ -133,6 +134,8 @@ def cmd_run(config: BenchConfig, args: argparse.Namespace) -> int:
         depths=[int(d) for d in args.depths.split(",")] if args.depths else None,
         modes=args.mode or None, context=args.context,
     )
+    for pid in prune_orphans(session.log_dir):
+        print(f"stopped leftover bench server pid {pid} from an interrupted run")
     wanted = _table_ids(args.table)
     tables = [t for t in config.tables() if not wanted or t.id in wanted]
     unknown = wanted - {t.id for t in config.tables()}

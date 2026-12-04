@@ -17,6 +17,13 @@ from typing import Any
 
 DEFAULT_READY_TIMEOUT = 3600.0
 
+# An idle device holds the kernel's own allocations and whatever the desktop
+# keeps resident. Anything past this is another process's work, and measuring
+# beside it describes the sharing instead of the server under test.
+IDLE_DEVICE_GIB = 2.0
+
+SERVER_PREFIXES = ("gufo", "llama-server", "llama-mtmd", "ds4-server")
+
 
 def free_port() -> int:
     with socket.socket() as sock:
@@ -137,6 +144,85 @@ class HipMemory:
         return (total.value - free.value) / (1024 ** 3)
 
 
+def device_holders() -> list[str]:
+    """Processes that look like an inference server, for a gate's message."""
+    if sys.platform == "win32":
+        return []
+    completed = subprocess.run(["ps", "-eo", "pid=,etime=,args="], capture_output=True, text=True)
+    holders: list[str] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) < 3:
+            continue
+        pid, elapsed, args = fields
+        if Path(args.split()[0]).name.startswith(SERVER_PREFIXES):
+            holders.append(f"pid {pid} up {elapsed}: {args[:200]}")
+    return holders
+
+
+def require_clean_device(gufo_binary: Path, *, label: str) -> float | None:
+    """Refuse to measure on a device another process already holds.
+
+    A server started beside a foreign allocation runs against a heap it does
+    not own: the fit is judged wrong, loads are OOM killed, and throughput
+    reports the contention. The measured allocation is the only reliable
+    signal, because every process's HIP memory is visible to an outsider.
+    """
+    hip = HipMemory.for_binary(gufo_binary)
+    if hip is None:
+        return None
+    used = hip.used_gib()
+    if used is None:
+        return None
+    if used <= IDLE_DEVICE_GIB:
+        print(f"device idle: {used:.2f} GiB allocated before {label}")
+        return used
+    holders = "\n".join(f"  {holder}" for holder in device_holders())
+    raise SystemExit(
+        f"refusing to measure {label}: the device already holds {used:.2f} GiB\n"
+        f"{holders or '  no server process found; the allocation belongs to something else'}\n"
+        "Numbers taken beside a foreign allocation describe the sharing, not the server. "
+        "Stop the process that owns the device and rerun."
+    )
+
+
+_LIVE: "set[Server]" = set()
+_HANDLED = False
+
+
+def _stop_live_and_exit(signum: int, frame: Any) -> None:
+    for server in list(_LIVE):
+        try:
+            server.stop()
+        except OSError:
+            pass
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _install_lifecycle_handlers() -> None:
+    """Stop every live server when the driver is told to exit.
+
+    The server runs in its own session so the terminal's interrupt cannot
+    reach it before its evidence is collected. That leaves stop() as the only
+    thing that ever reclaims the device, and a driver that is signalled never
+    reaches it.
+    """
+    global _HANDLED
+    if _HANDLED:
+        return
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            signal.signal(signum, _stop_live_and_exit)
+        except (OSError, ValueError):
+            # Not the main thread, or a signal the platform will not take.
+            continue
+    _HANDLED = True
+
+
 class Server:
     """A benchmark server process bound to a private loopback port."""
 
@@ -165,9 +251,12 @@ class Server:
         # interrupt never reaches the server and stop() can signal it alone.
         group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32"
                  else {"start_new_session": True})
+        _install_lifecycle_handlers()
         self.process = subprocess.Popen(
             self.command, stdout=log, stderr=subprocess.STDOUT, env=env, **group,
         )
+        _LIVE.add(self)
+        self._record_pid()
         try:
             deadline = started + timeout
             url = self.base_url + self.readiness
@@ -195,24 +284,48 @@ class Server:
             raise
 
     def stop(self) -> None:
-        if self.process is None or self.process.poll() is not None:
+        if self.process is None:
             return
-        if sys.platform == "win32":
-            # CTRL_BREAK reaches the new process group only; Gufo and
-            # llama-server shut down gracefully on it.
-            self.process.send_signal(signal.CTRL_BREAK_EVENT)
-            try:
-                self.process.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-            return
-        os.killpg(self.process.pid, signal.SIGTERM)
         try:
-            self.process.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait()
+            if self.process.poll() is None:
+                if sys.platform == "win32":
+                    # CTRL_BREAK reaches the new process group only; Gufo and
+                    # llama-server shut down gracefully on it.
+                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                    try:
+                        self.process.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait()
+                else:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                    try:
+                        self.process.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                        self.process.wait()
+        finally:
+            _LIVE.discard(self)
+            self._forget_pid()
+
+    def _pid_path(self) -> Path:
+        return self.log_path.with_name(self.log_path.name + ".pid")
+
+    def _record_pid(self) -> None:
+        """Leave the pid beside the log so an interrupted run can be reclaimed."""
+        if sys.platform == "win32" or self.process is None:
+            return
+        record = {"pid": self.process.pid, "command": self.command, "log": str(self.log_path)}
+        try:
+            self._pid_path().write_text(json.dumps(record))
+        except OSError:
+            pass
+
+    def _forget_pid(self) -> None:
+        try:
+            self._pid_path().unlink()
+        except OSError:
+            pass
 
     def __enter__(self) -> "Server":
         return self.start()
@@ -229,3 +342,77 @@ def wait_process_exit(server: Server) -> None:
     server.stop()
     # Give the driver time to release device memory before the next launch.
     time.sleep(2.0)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _owns(pid: int, argv0: str) -> bool:
+    """True while the pid still runs the command that recorded it."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False  # exited, waiting to be reaped
+    running = raw.split(b"\0", 1)[0].decode(errors="replace")
+    return Path(running).name == Path(argv0).name
+
+
+def _wait_gone(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.25)
+    return not _alive(pid)
+
+
+def _signal_group(pid: int, signum: int) -> None:
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError as denied:
+        raise SystemExit(f"cannot stop leftover bench server pid {pid}: {denied}") from denied
+
+
+def prune_orphans(log_dir: Path) -> list[int]:
+    """Stop servers an interrupted driver left holding the device.
+
+    Each server records its pid beside its log while it runs. A driver that
+    is killed never reaches stop(), and the next run would otherwise measure
+    beside the orphan without seeing it: every launch takes a fresh port.
+    """
+    if sys.platform == "win32" or not log_dir.exists():
+        return []
+    pruned: list[int] = []
+    for record_path in sorted(log_dir.rglob("*.log.pid")):
+        try:
+            record = json.loads(record_path.read_text())
+            pid = int(record["pid"])
+            argv0 = str(record.get("command", [""])[0])
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            record_path.unlink(missing_ok=True)
+            continue
+        if not _alive(pid) or not _owns(pid, argv0):
+            # Gone, or the pid now belongs to someone else.
+            record_path.unlink(missing_ok=True)
+            continue
+        _signal_group(pid, signal.SIGTERM)
+        if not _wait_gone(pid, 60.0):
+            _signal_group(pid, signal.SIGKILL)
+            _wait_gone(pid, 10.0)
+        record_path.unlink(missing_ok=True)
+        pruned.append(pid)
+    if pruned:
+        # The device settles once the kernels are unmapped.
+        time.sleep(2.0)
+    return pruned

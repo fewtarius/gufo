@@ -130,6 +130,7 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
     case WeightType::kQ5_1:
     case WeightType::kQ4_K:
     case WeightType::kQ5_K:
+    case WeightType::kQ6_K:
       break;
   }
   return 0.0f;
@@ -148,6 +149,7 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
     case WeightType::kQ5_1:
     case WeightType::kQ4_K:
     case WeightType::kQ5_K:
+    case WeightType::kQ6_K:
       break;
   }
   return 0;

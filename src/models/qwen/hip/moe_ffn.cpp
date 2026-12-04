@@ -100,7 +100,8 @@ namespace {
 /// the vector route.
 [[nodiscard]] bool DownMatrixSupported(core::GgmlType type) noexcept {
   return type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K ||
-         type == core::GgmlType::kQ5_1 || type == core::GgmlType::kQ8_0;
+         type == core::GgmlType::kQ5_1 || type == core::GgmlType::kQ6_K ||
+         type == core::GgmlType::kQ8_0;
 }
 
 /// Below this many tokens the grouped matrix route cannot fill the device and
@@ -132,6 +133,9 @@ int LaunchMatrixMoe(core::GgmlType type, const void* w, const float* x,
                                   stream);
     case core::GgmlType::kQ5_1:
       return qfn_mmq_q5_1_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
+                                  stream);
+    case core::GgmlType::kQ6_K:
+      return qfn_mmq_q6_K_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
                                   stream);
     case core::GgmlType::kQ8_0:
       return qfn_mmq_q8_0_moe_raw(w, x, ids, out, m, k, tokens, experts, used,

@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
@@ -240,6 +241,29 @@ Experts MakeQuantizedQ5_1(std::size_t e, std::size_t m, std::size_t k,
   return w;
 }
 
+/// Random Q6_K blocks, dequantized by the CPU oracle every other route in
+/// this tree is checked against.
+Experts MakeQ6K(std::size_t e, std::size_t m, std::size_t k,
+                std::uint32_t seed) {
+  Experts w;
+  const std::size_t blocks = e * m * (k / 256);
+  w.packed.resize(blocks * 210);
+  w.values.resize(e * m * k);
+  for (std::size_t b = 0; b < blocks; ++b) {
+    std::uint8_t* blk = w.packed.data() + b * 210;
+    for (int i = 0; i < 128; ++i)
+      blk[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
+    for (int i = 0; i < 64; ++i)
+      blk[128 + i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
+    for (int i = 0; i < 16; ++i)
+      blk[192 + i] = static_cast<std::uint8_t>(1 + NextRandom(&seed) % 3);
+    const __half d = __float2half(Uniform(&seed, 0.002F) + 0.003F);
+    std::memcpy(blk + 208, &d, 2);
+    gufo::quant::DequantizeQ6_K(blk, w.values.data() + b * 256, 256);
+  }
+  return w;
+}
+
 /// Random Q8_0 blocks: d and 32 signed codes.
 Experts MakeQ8_0(std::size_t e, std::size_t m, std::size_t k,
                  std::uint32_t seed) {
@@ -274,6 +298,7 @@ const char* TypeName(q::WeightType type) {
   return type == q::WeightType::kQ4_K   ? "Q4_K"
          : type == q::WeightType::kQ5_K ? "Q5_K"
          : type == q::WeightType::kQ5_1 ? "Q5_1"
+         : type == q::WeightType::kQ6_K ? "Q6_K"
                                         : "Q8_0";
 }
 
@@ -671,6 +696,73 @@ void ReportVectorAccuracy() {
       }
     }
   }
+}
+
+/// The down projection's Q6_K rows take the vector route one slot at a time
+/// below the matrix route's floor and one grouped matrix pass above it. Both
+/// compute the same projection over the same quantized activations, so the
+/// choice of route must not move the result by more than its summation order.
+void CheckQ6KDownRoutes() {
+  constexpr int experts = 8, rows = 2560, cols = 512, tokens = 40;
+  const auto w = MakeQ6K(experts, rows, cols, 0x0606A5A5U);
+  std::vector<float> x(tokens * cols);
+  std::uint32_t seed = 61;
+  for (float& v : x)
+    v = Uniform(&seed, 2.0F);
+  std::vector<std::int32_t> ids(tokens);
+  for (int t = 0; t < tokens; ++t)
+    ids[t] = t % experts;
+  auto* dw = Upload(w.packed);
+  auto* dx = Upload(x);
+  auto* di = Upload(ids);
+  const std::vector<float> zeros(tokens * rows);
+  auto* d_vector = Upload(zeros);
+  auto* d_matrix = Upload(zeros);
+  for (int t = 0; t < tokens; ++t)
+    if (qfn_mmq_moe_vec(static_cast<int>(q::WeightType::kQ6_K), dw,
+                        dx + t * cols, di + t, d_vector + t * rows, rows, cols,
+                        1, experts, 1, nullptr))
+      throw std::runtime_error("Q6_K vector route launch failed");
+  if (qfn_mmq_q6_K_moe_raw(dw, dx, di, d_matrix, rows, cols, tokens, experts, 1,
+                           nullptr) != 0)
+    throw std::runtime_error("Q6_K matrix route launch failed");
+  const auto vector = Download(d_vector, zeros.size());
+  const auto matrix = Download(d_matrix, zeros.size());
+  const auto xq = Q8_1Activations(x);
+  double worst = 0.0, vector_worst = 0.0, error = 0.0, norm = 0.0, scale = 0.0;
+  for (int t = 0; t < tokens; ++t) {
+    for (int row = 0; row < rows; ++row) {
+      const float* wr = w.values.data() +
+                        (static_cast<std::size_t>(ids[t]) * rows + row) * cols;
+      double ref = 0.0;
+      for (int i = 0; i < cols; ++i)
+        ref += static_cast<double>(wr[i]) * xq[static_cast<std::size_t>(t) *
+                                                   cols +
+                                               i];
+      const std::size_t at = static_cast<std::size_t>(t) * rows + row;
+      if (!std::isfinite(matrix[at]) || !std::isfinite(vector[at]))
+        throw std::runtime_error("Q6_K down output is not finite");
+      const double e = static_cast<double>(matrix[at]) - vector[at];
+      worst = std::max(worst, std::abs(static_cast<double>(matrix[at]) - ref));
+      vector_worst =
+          std::max(vector_worst, std::abs(static_cast<double>(vector[at]) - ref));
+      error += e * e;
+      norm += static_cast<double>(vector[at]) * vector[at];
+      scale = std::max(scale, std::abs(ref));
+    }
+  }
+  std::cout << "Q6_K down " << rows << "x" << cols << " n=" << tokens
+            << ": worst |vector - q8_1 reference| " << vector_worst
+            << ", worst |matrix - q8_1 reference| " << worst
+            << ", NMSE matrix vs vector " << error / norm << '\n';
+  if (worst > 1e-2 * scale || vector_worst > 1e-2 * scale ||
+      error > 1e-4 * norm)
+    throw std::runtime_error("Q6_K matrix route disagrees with the vector "
+                             "route over the same rows");
+  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
+                  static_cast<void*>(di), static_cast<void*>(d_vector),
+                  static_cast<void*>(d_matrix)})
+    (void)hipFree(p);
 }
 
 void CheckVectorGrouping(bool down = false) {
@@ -1331,6 +1423,7 @@ int main() {
     if (!routes)
       throw std::runtime_error("routed expert rows depend on the pass route");
     ReportVectorAccuracy();
+    CheckQ6KDownRoutes();
     CheckVectorGrouping();
     CheckVectorGrouping(true);
     CheckPairedMmq();

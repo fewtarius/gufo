@@ -426,6 +426,10 @@ __global__ void LinearSpeculativeSamplingKernel(
   const std::size_t end = (vocab_size * (tid + 1U)) / blockDim.x;
 
   __shared__ float shared_max[kSamplingThreads];
+  // The draft token's weight per segment. Its own array: reusing
+  // shared_max would overwrite the maximum another warp has not
+  // read yet.
+  __shared__ float draft_weights[kSamplingThreads];
   __shared__ float segment_sums[kSamplingThreads];
   __shared__ float segment_prefix[kSamplingThreads];
   __shared__ float target_total;
@@ -476,7 +480,7 @@ __global__ void LinearSpeculativeSamplingKernel(
     }
   }
   segment_sums[tid] = local_sum;
-  shared_max[tid] = local_draft_weight;
+  draft_weights[tid] = local_draft_weight;
   __syncthreads();
 
   if (tid == 0) {
@@ -484,7 +488,7 @@ __global__ void LinearSpeculativeSamplingKernel(
     draft_target_probability = 0.0F;
     for (std::size_t segment = 0; segment < blockDim.x; ++segment) {
       target_total += segment_sums[segment];
-      draft_target_probability += shared_max[segment];
+      draft_target_probability += draft_weights[segment];
     }
     draft_target_probability /= target_total;
     accepted =

@@ -37,6 +37,10 @@ std::atomic<unsigned> native_creations{}, live_streams{}, live_events{};
 std::atomic<unsigned> system_release_events{}, stream_synchronizations{};
 std::atomic<unsigned> event_waits{}, event_records{};
 int fail_native_creation{-1};
+// hipErrorOutOfMemory is the driver's out-of-resources code, which the pool
+// retries once (it is what a just-reclaimed queue reports). A sweep that
+// wants a hard refusal asks for a different error.
+hipError_t fail_native_error{hipErrorOutOfMemory};
 bool fail_event_record{};
 std::atomic<bool> fail_copy_after_submission{}, fail_event_wait{};
 std::atomic<bool> fail_stream_wait{}, fail_event_query{};
@@ -106,6 +110,7 @@ void TransferConstructionFailures() {
   // fail each creation in turn, including failures after complete pairs and
   // after a stream whose matching event could not be created. The lease must
   // be refused rather than left half-built, and nothing may outlive the pool.
+  fail_native_error = hipErrorInvalidDevice;
   for (int failure = 0; failure < 10; ++failure) {
     native_creations = 0;
     fail_native_creation = failure;
@@ -123,7 +128,23 @@ void TransferConstructionFailures() {
     assert(refused == 1 && native_creations == unsigned(failure + 1));
     assert(!live_streams && !live_events);
   }
+  // The driver's out-of-resources code, on the other hand, is the one a
+  // reclaimed queue reports, so the pool takes the same creation once more
+  // instead of refusing: a host that is genuinely out of memory fails both
+  // attempts and the refusal above still happens.
+  native_creations = 0;
+  fail_native_creation = 0;
+  fail_native_error = hipErrorOutOfMemory;
+  {
+    TransferPool pool(1);
+    auto stream = pool.TryAcquire();
+    // The refused stream, the retried stream, and the slot's event.
+    assert(stream && native_creations == 3 && live_streams == 1 &&
+           live_events == 1);
+  }
+  assert(!live_streams && !live_events);
   fail_native_creation = -1;
+  fail_native_error = hipErrorOutOfMemory;
 }
 
 void TransferPreservationOwnership() {
@@ -240,7 +261,9 @@ void TransferCompletionOwnership() {
 void SharedTransferConstructionAndCounts() {
   using namespace gufo;
   // Two shared native streams and five event leases: fail each creation in
-  // turn across the leases that bring them into existence.
+  // turn across the leases that bring them into existence. A hard error, so
+  // the pool's out-of-resources retry does not stand in for the refusal.
+  fail_native_error = hipErrorInvalidDevice;
   for (int failure = 0; failure < 7; ++failure) {
     native_creations = 0;
     fail_native_creation = failure;
@@ -259,6 +282,7 @@ void SharedTransferConstructionAndCounts() {
     assert(!live_streams && !live_events);
   }
   fail_native_creation = -1;
+  fail_native_error = hipErrorOutOfMemory;
   struct Case {
     std::size_t sessions, streams, leases;
   };
@@ -967,7 +991,7 @@ hipError_t hipMemGetInfo(std::size_t* free, std::size_t* total) {
 }
 hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned) {
   if (int(native_creations.fetch_add(1)) == fail_native_creation)
-    return hipErrorOutOfMemory;
+    return fail_native_error;
   *stream = new NativeStream;
   ++live_streams;
   return hipSuccess;
@@ -1001,7 +1025,7 @@ hipError_t hipStreamQuery(hipStream_t stream) {
 }
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags) {
   if (int(native_creations.fetch_add(1)) == fail_native_creation)
-    return hipErrorOutOfMemory;
+    return fail_native_error;
   *event = new NativeEvent;
   if (flags & hipEventReleaseToSystem)
     ++system_release_events;

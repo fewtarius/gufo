@@ -2878,7 +2878,8 @@ std::size_t Engine::session_bytes(std::uint32_t context) const {
   // The layout the cache layer builds is the one the sessions allocate, so
   // the arithmetic is asked of it rather than repeated here.
   return models::inkling2::StateLayout(weights_.config, ring_rows(),
-                                       DraftShape::Of(drafter()), kv_row_bytes())
+                                       DraftShape::Of(drafter()),
+                                       kv_row_bytes())
       .SessionBytes(context);
 }
 

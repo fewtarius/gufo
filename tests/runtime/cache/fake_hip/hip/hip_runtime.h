@@ -12,7 +12,8 @@ enum hipError_t {
   hipSuccess,
   hipErrorInvalidValue,
   hipErrorOutOfMemory,
-  hipErrorNotReady
+  hipErrorNotReady,
+  hipErrorInvalidDevice
 };
 enum hipMemcpyKind { hipMemcpyHostToDevice, hipMemcpyDeviceToHost };
 inline constexpr unsigned hipHostMallocDefault = 0;

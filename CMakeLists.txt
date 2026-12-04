@@ -1101,6 +1101,11 @@ endfunction()
   add_test(NAME heap_placement_test COMMAND heap_placement_test)
   set_tests_properties(heap_placement_test PROPERTIES LABELS "cpu;hip;core")
 
+  add_executable(context_fit_test tests/core/context_fit_test.cpp)
+  target_link_libraries(context_fit_test PRIVATE gufo_core)
+  add_test(NAME context_fit_test COMMAND context_fit_test)
+  set_tests_properties(context_fit_test PROPERTIES LABELS "cpu;hip;core")
+
   add_executable(admission_memory_test tests/core/admission_memory_test.cpp)
   target_link_libraries(admission_memory_test PRIVATE gufo_core)
   add_test(NAME admission_memory_test COMMAND admission_memory_test)

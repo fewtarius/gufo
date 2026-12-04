@@ -35,6 +35,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host_budget.hpp"
 #include "gufo/ext/speculative_verifier.hpp"
+#include "gufo/ext/experimental/context_fit.hpp"
 #include "src/families/qwen/config/qwen_config.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/hip_common/execution_policy.hpp"
@@ -56,12 +57,6 @@ constexpr std::size_t kQwenMaxResumeTokens = 9;
 // leaves the draft caught up and cannot rewind (FinishSpeculativeDecode).
 static_assert(kQwenMaxResumeTokens ==
               hip::QwenDFlashGpuDraftBackend::kMaxPendingRows + 1);
-
-// The context the device clamp reports lands on a 4096-token boundary so it
-// stays off the exact edge of the heap, and never falls below the floor a
-// session needs to hold a prompt and an answer.
-constexpr std::uint32_t kContextBoundary = 4096;
-constexpr std::uint32_t kMinClampContext = 1024;
 
 [[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks() {
   return {[] { return ext::HostSnapshotCeilingBytes(); },
@@ -1741,27 +1736,13 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(
       // held back, so a device whose heap cannot satisfy the flat reserve
       // still gets the context its free memory can carry.
       const std::uint64_t budget = hip::HeapBudget(heap_free);
-      std::uint32_t best = 0;
-      std::uint32_t low = 1;
-      std::uint32_t high = native;
-      while (low <= high) {
-        const std::uint32_t middle = low + (high - low) / 2;
-        if (footprint(middle) <= budget) {
-          best = middle;
-          low = middle + 1;
-        } else {
-          high = middle - 1;
-        }
-      }
-      std::uint32_t chosen = native;
-      if (best < native) {
-        const std::uint32_t boundary =
-            (best / kContextBoundary) * kContextBoundary;
-        chosen = boundary >= kMinClampContext
-                     ? boundary
-                     : (best > 0 ? best : kMinClampContext);
-        chosen = std::min(chosen, native);
-      }
+      const auto fit = hip::FitContext(native, budget, footprint);
+      // The cache layer reports a context under the floor by failing its own
+      // allocation, so a heap that carries nothing keeps the floor rather
+      // than the 0 FitContext reports.
+      const std::uint32_t chosen =
+          fit.clamped ? (fit.context != 0 ? fit.context : hip::kMinClampContext)
+                      : native;
       if (chosen != native) {
         server::Logger::Info(
             "loader",

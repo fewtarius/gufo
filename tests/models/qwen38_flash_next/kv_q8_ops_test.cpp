@@ -25,8 +25,8 @@
 #include <vector>
 
 #include "src/core/kv_codec/codec.hpp"
-#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
@@ -121,8 +121,7 @@ std::vector<T> Download(const HipBuffer<T>* source, std::size_t count) {
 }
 
 std::size_t CacheBytes(KvFormat format, std::uint32_t rows) {
-  return static_cast<std::size_t>(rows) *
-         qfn::KvRowBytes(kKvWidth, format);
+  return static_cast<std::size_t>(rows) * qfn::KvRowBytes(kKvWidth, format);
 }
 
 /// A cache read back as the values attention sees.
@@ -143,7 +142,8 @@ std::vector<float> DecodeCache(const HipBuffer<std::byte>& cache,
     codec::DecodeRow(
         std::span<const std::byte>(bytes.data() + row * row_bytes, row_bytes),
         codec::RowCodec::kQ8_0,
-        std::span<float>(values.data() + std::size_t(row) * kKvWidth, kKvWidth));
+        std::span<float>(values.data() + std::size_t(row) * kKvWidth,
+                         kKvWidth));
   }
   return values;
 }
@@ -192,14 +192,15 @@ void CheckOutput(const std::vector<float>& packed,
   double scale = 0.0, worst = 0.0;
   for (std::size_t i = 0; i < exact.size(); ++i) {
     scale = std::max(scale, static_cast<double>(std::abs(exact[i])));
-    worst = std::max(worst, static_cast<double>(std::abs(packed[i] - exact[i])));
+    worst =
+        std::max(worst, static_cast<double>(std::abs(packed[i] - exact[i])));
   }
   const double budget = 0.02 * scale + 1e-4;
   std::cout << "  " << label << ": max error " << worst << " of " << scale
             << " (budget " << budget << ")\n";
   if (worst > budget) {
-    throw std::runtime_error(std::string(label) + " diverged: " +
-                             std::to_string(worst) + " over " +
+    throw std::runtime_error(std::string(label) +
+                             " diverged: " + std::to_string(worst) + " over " +
                              std::to_string(budget));
   }
 }
@@ -226,8 +227,7 @@ void CheckStoreRoundTrip(std::uint32_t n, std::uint32_t start) {
   std::cout << "q8_0 store round trip n=" << n << " start=" << start << ":\n";
   for (std::uint32_t row = start; row < start + n; ++row) {
     const std::size_t base = static_cast<std::size_t>(row) * kKvWidth;
-    const std::size_t first =
-        static_cast<std::size_t>(row - start) * kKvWidth;
+    const std::size_t first = static_cast<std::size_t>(row - start) * kKvWidth;
     CheckPacked(std::vector<float>(decoded.begin() + base,
                                    decoded.begin() + base + kKvWidth),
                 std::vector<float>(values.begin() + first,
@@ -238,8 +238,7 @@ void CheckStoreRoundTrip(std::uint32_t n, std::uint32_t start) {
 
 /// One packed input into two caches: f16 and q8_0.
 struct Preparation {
-  HipBuffer<float> packed, q_gamma, k_gamma, query16, gate16, query_q8,
-      gate_q8;
+  HipBuffer<float> packed, q_gamma, k_gamma, query16, gate16, query_q8, gate_q8;
   HipBuffer<std::byte> k16, v16, k_q8, v_q8;
   HipBuffer<std::uint32_t> pos;
   std::uint32_t n{0}, start{0}, rows{0}, stride{0};
@@ -278,8 +277,8 @@ struct Preparation {
                              void* k, void* v) {
       if (!q::PrepareAttention(packed.get(), stride, q_gamma.get(),
                                k_gamma.get(), query, gate, k, v, n, kHeads,
-                               kKvHeads, kDim, kRotary, pos.get(), kTheta,
-                               kEps, nullptr, nullptr, true, yarn, format))
+                               kKvHeads, kDim, kRotary, pos.get(), kTheta, kEps,
+                               nullptr, nullptr, true, yarn, format))
         throw std::runtime_error("preparation rejected the geometry");
     };
     prepare(KvFormat::kF16, query16.get(), gate16.get(), k16.get(), v16.get());
@@ -349,12 +348,11 @@ void CheckRerotation(std::uint32_t n, std::uint32_t start) {
   Preparation target(n, start, Yarn(2.5F));
   // The kernel takes the slice's first row as the pointer and the row number
   // as the rope position, so the caller offsets the plane.
-  auto* slice = source.k_q8.get() + static_cast<std::size_t>(start) *
-                                       qfn::KvRowBytes(kKvWidth,
-                                                       KvFormat::kQ8_0);
+  auto* slice =
+      source.k_q8.get() + static_cast<std::size_t>(start) *
+                              qfn::KvRowBytes(kKvWidth, KvFormat::kQ8_0);
   q::RerotateKeys(slice, slice, start, n, kKvHeads, kDim, kRotary, 1, kTheta,
-                  nullptr, Yarn(1.5625F), Yarn(2.5F), nullptr,
-                  KvFormat::kQ8_0);
+                  nullptr, Yarn(1.5625F), Yarn(2.5F), nullptr, KvFormat::kQ8_0);
   CheckHip(hipDeviceSynchronize(), "rerotation ready");
   std::cout << "q8_0 rerotation n=" << n << " start=" << start << ":\n";
   CheckPacked(DecodeCache(source.k_q8, source.rows, KvFormat::kQ8_0),

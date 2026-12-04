@@ -130,6 +130,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 |---|---|
 | `src/runtime/constraint/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. |
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
+| `src/cli/main.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
 | `src/serving/text/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. `--cache-ram-bytes` itself is parsed by the Rust command line in `src/cli/dispatch`. |
 | `src/serving/api/openai_chat.cpp` | The Laguna parser reaches the model's scanner through the dialect contract instead of naming the model. |
 | `src/models/qwen/hip/dflash.hpp`, `src/models/qwen/hip/dflash/{executor.cpp,model.cpp}` | Device-side target-context injection, a rewind of the injected frontier, a persistent snapshot of that frontier, and a creation overload for a target that is not a `QwenGpuModel`. |

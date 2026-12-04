@@ -451,6 +451,7 @@ std::size_t Model::SessionBytes(core::SessionMode mode, std::uint32_t context,
   return executor_->SessionBytes(mode, context,
                                  mode == core::SessionMode::kSpeculative
                                      ? executor_->max_speculative() - 1
+                                     : 0,
                                  format) +
          vision +
          (mode == core::SessionMode::kSpeculative && dflash_

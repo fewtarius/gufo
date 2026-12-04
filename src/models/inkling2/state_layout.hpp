@@ -160,17 +160,17 @@ public:
   // they run on the default stream and are waited for.
   static void RowsOut(const Session&, std::uint32_t visit, bool value,
                       cache::Rows first, cache::Rows end, std::byte* dst,
-                      hip::TransferStream* transfer = nullptr);
+                      ::gufo::hip::TransferStream* transfer = nullptr);
   static void RowsIn(Session&, std::uint32_t visit, bool value,
                      cache::Rows first, cache::Rows end, const std::byte* src,
-                     hip::TransferStream* transfer = nullptr);
+                     ::gufo::hip::TransferStream* transfer = nullptr);
   /// `n` bytes at byte `inner` of the conv history of one visit.
   static void ConvVisitOut(const Session&, std::uint32_t visit,
                            std::size_t inner, std::size_t n, std::byte* dst,
-                           hip::TransferStream* transfer = nullptr);
+                           ::gufo::hip::TransferStream* transfer = nullptr);
   static void ConvVisitIn(Session&, std::uint32_t visit, std::size_t inner,
                           std::size_t n, const std::byte* src,
-                          hip::TransferStream* transfer = nullptr);
+                          ::gufo::hip::TransferStream* transfer = nullptr);
   /// Sets the frontier after a restore: position and (when `logits` is
   /// non-null) the logits.
   static void SetFrontier(Session&, std::size_t position, const float* logits,
@@ -180,10 +180,10 @@ public:
   static void DraftOut(const Session&, StateMeta& meta);
   static void DraftFOut(const Session&, std::size_t inner, std::size_t n,
                         std::byte* dst,
-                        hip::TransferStream* transfer = nullptr);
+                        ::gufo::hip::TransferStream* transfer = nullptr);
   static void DraftFIn(Session&, std::size_t inner, std::size_t n,
                        const std::byte* src,
-                       hip::TransferStream* transfer = nullptr);
+                       ::gufo::hip::TransferStream* transfer = nullptr);
   /// After SetFrontier: the restored drafter context, when `meta` holds one
   /// that ends at the frontier.
   static void DraftIn(Session&, const StateMeta& meta);
@@ -197,7 +197,7 @@ public:
   /// Copies `n` bytes from an arbitrary device pointer (e.g. an in-pass
   /// checkpoint buffer) to a cache host buffer via the snapshot copy path.
   static void DeviceBytesOut(const void* src, std::size_t n, std::byte* dst,
-                             hip::TransferStream* transfer = nullptr);
+                             ::gufo::hip::TransferStream* transfer = nullptr);
 
 private:
   /// One K or V row stream: a target visit's slot, or (visit >= kVisits) a

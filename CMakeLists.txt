@@ -432,6 +432,9 @@ add_library(gufo_diagnostics STATIC
   src/runtime/hip/bandwidth.cpp
   src/runtime/diagnostics/report.cpp
   src/cli/diagnose/diagnose.cpp
+  # diagnose.cpp calls ExtensionDiagnostics; every target that links this
+  # library has to find it here.
+  src/cli/extension_diagnostics.cpp
 )
 target_include_directories(gufo_diagnostics PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_json)
@@ -553,6 +556,9 @@ target_link_libraries(gufo_cli_host PUBLIC gufo_llm_cli gufo_ext_runtime
   gufo_rust)
 
 add_subdirectory(src/ext)
+# diagnose.cpp and the extension report share one library, so the report's
+# dependency on the extension runtime follows it wherever diagnostics go.
+target_link_libraries(gufo_diagnostics PRIVATE gufo_ext_runtime)
 # The extension surface includes json::parse and safetensors::Parse; programs
 # that link the runtime without gufo_core get them here. Projects that build
 # src/ext on its own stay free of Rust.
@@ -635,7 +641,6 @@ target_link_libraries(gufo_serve_launch PUBLIC gufo_http gufo_serving
 
 add_executable(gufo
   src/cli/main.cpp
-  src/cli/extension_diagnostics.cpp
   src/cli/banner.cpp
   src/cli/transcribe/transcribe.cpp
   src/cli/speak/speak.cpp

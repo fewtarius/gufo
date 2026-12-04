@@ -31,6 +31,8 @@ enum class ContinuationPart {
   kDraftRawKeys,
   kDraftResidual,
   kKeptHidden,
+  /// The DFlash2 drafter's context window (Dflash2::WindowHeader and rows).
+  kDraftWindow,
 };
 
 struct ContinuationComponent {
@@ -53,9 +55,11 @@ class ContinuationLayout {
 public:
   // `format` is the target's K/V row format. The drafter keeps f16 rows
   // whatever it is, as it does on the GPU (batch.cpp points at the draft's
-  // own cache).
+  // own cache). `draft_window_bytes`: a DFlash2 session's cached drafter
+  // window (Dflash2::kWindowBytes), zero for none.
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
-                     std::uint32_t kept_rows, KvFormat format = KvFormat::kF16);
+                     std::uint32_t kept_rows, KvFormat format = KvFormat::kF16,
+                     std::size_t draft_window_bytes = 0);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

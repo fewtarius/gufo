@@ -35,7 +35,6 @@ gufo_extension_target(
     cache_adapter.cpp
     runner.cpp
     provider.cpp
-    dspark.cpp
     dflash2.cpp
     vision/vision_image.cpp
     vision/mmproj_gguf.cpp
@@ -51,7 +50,7 @@ if(TARGET gufo_inkling2_hip)
     SOURCES
       hip/kernels.hip
       hip/fast.hip
-      hip/dspark.hip
+      hip/q8_ops.hip
       hip/dflash2.hip
       vision/vision_encoder.hip
   )
@@ -124,14 +123,6 @@ gufo_extension_target(
     gufo_inkling2_hip
 )
 gufo_extension_target(
-  NAME inkling2_dspark_head_test
-  SOURCES
-    tests/spec/dspark_head_test.cpp
-  LINK_LIBRARIES
-    gufo_inkling2_hip
-    hip::host
-)
-gufo_extension_target(
   NAME inkling2_dflash2_kernels_test
   SOURCES
     tests/spec/dflash2_kernels_test.cpp
@@ -145,6 +136,7 @@ gufo_extension_target(
     tests/cache/cache_test.cpp
   LINK_LIBRARIES
     gufo_inkling2_hip
+    hip::host
 )
 
 # The q8_0 KV store and loader, checked against the host codec. Its source is

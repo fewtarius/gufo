@@ -21,6 +21,7 @@ the rest come from upstream.
 | Qwen3.6 35B-A3B | Q4 GGUF; text | [Usage](qwen3.6-35b-a3b.md) |
 | Qwen3.8 27B | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
 | Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
+| Qwen4 35B-A3B | Sharded Q4 GGUF; text/images | [Usage](qwen4-35b-a3b.md) |
 <!-- END GENERATED MODEL TABLE -->
 
 Install a model's weights with `gufo model install <id>`, as each page shows;

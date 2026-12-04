@@ -28,6 +28,12 @@ pp2048 / tg128; depth is the cached prefix in tokens.
 
 ## Single user, DSpark
 
+Historical: upstream removed the DSpark drafter in 0.40.0 (`--speculative
+dspark` and `--dspark-model` are refused, DFlash2 is the only drafter). The
+table below is the measurement that decided it and cannot be reproduced with
+this tree.
+
+
 Shared pp, separate mixed/repetitive tg and gains. pp is the highest measured
 rate per engine and depth across both text types. With thinking off Inkling
 still thinks first, so the 128 timed tokens are its thought and the repetitive

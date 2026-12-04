@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace gufo::models::qwen38_flash_next::cpu {
@@ -62,6 +64,9 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kQ8_0:
       gufo::quant::DequantizeQ8_0(src, out, k);
       break;
+    case GgmlType::kQ5_0:
+      gufo::quant::DequantizeQ5_0(src, out, k);
+      break;
     case GgmlType::kQ5_1:
       DequantizeQ5_1(src, out, k);
       break;
@@ -78,8 +83,13 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
       gufo::quant::DequantizeQ6_K(src, out, k);
       break;
     default:
-      std::memset(out, 0, k * sizeof(float));
-      break;
+      // A row this decoder cannot read would otherwise become zeros, which
+      // feed a wrong reference into every comparison that uses it. The
+      // loaders' format lists keep such a tensor out, so this is the backstop
+      // that names what slipped through.
+      throw std::logic_error("DequantizeRow: unsupported format " +
+                             std::string(core::ToString(t.type)) + " for " +
+                             std::string(t.name));
   }
 }
 

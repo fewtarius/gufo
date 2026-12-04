@@ -25,6 +25,8 @@ struct Format {
       return {1, 2};
     case GgmlType::kQ8_0:
       return {32, 34};
+    case GgmlType::kQ5_0:
+      return {32, 22};
     case GgmlType::kQ5_1:
       return {32, 24};
     case GgmlType::kIQ4_NL:
@@ -166,10 +168,18 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    // A dense K-quant is re-encoded as Q8_0 at upload
+    // (DeviceModel::Projection): it is under 2% of a UD-Q4_K_XL file, so the
+    // copy is nearly free and no dense K-quant GEMM is needed.
+    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ5_K,
+                        GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16,
+                        GgmlType::kF32};
+    // The routed kernels decode Q4_K, Q5_K, Q5_1 and Q8_0. Routed experts in
+    // another format are re-encoded as Q8_0 at upload
+    // (DeviceModel::Projection), which keeps them loadable and costs half the
+    // bytes of a 16-bit expert.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0};
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -308,9 +318,12 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
-                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+  // The gather decodes F32/F16/BF16/Q8_0; every other format here is
+  // re-encoded as Q8_0 on the host (DeviceModel::CopyAsQ8_0) before upload.
+  w.token_embd = b.Get(
+      "token_embd.weight", c.hidden_size, c.vocab_size, 1,
+      {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K, GgmlType::kQ5_K,
+       GgmlType::kQ4_K, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output =
       b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
   if (w.output.empty()) {
@@ -327,9 +340,12 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     if (rows < c.ple_rows) {
       b.Fail("per_layer_token_embd.weight is missing or too short");
     } else {
+      // The PLE table stays in host memory and is decoded a row at a time
+      // (cpu_ops DequantizeRow), so it takes every format that decoder reads.
       w.ple_table =
           b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
+                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kQ5_0,
+                 GgmlType::kQ4_K, GgmlType::kBF16});
     }
   }
   w.layers.reserve(c.num_layers);

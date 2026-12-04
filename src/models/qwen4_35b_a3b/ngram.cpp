@@ -132,14 +132,32 @@ NgramTable::~NgramTable() {
 std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
-  const bool blocked =
-      type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ8_0;
-  const std::size_t block = blocked ? 32 : 1;
-  const std::size_t block_bytes = type == core::GgmlType::kIQ4_NL ? 18
-                                  : type == core::GgmlType::kQ8_0 ? 34
-                                                                  : 2;
-  if ((!blocked && type != core::GgmlType::kBF16) || row_dim == 0 ||
-      row_dim % block != 0) {
+  // Values one stored block holds, and how many bytes it takes. A format
+  // this table cannot decode is refused here rather than read as zeros.
+  const auto geometry = [](core::GgmlType t) {
+    switch (t) {
+      case core::GgmlType::kQ4_K:
+        return std::pair<std::size_t, std::size_t>{256, 144};
+      case core::GgmlType::kQ5_K:
+        return std::pair<std::size_t, std::size_t>{256, 176};
+      case core::GgmlType::kQ6_K:
+        return std::pair<std::size_t, std::size_t>{256, 210};
+      case core::GgmlType::kQ5_0:
+        return std::pair<std::size_t, std::size_t>{32, 22};
+      case core::GgmlType::kQ5_1:
+        return std::pair<std::size_t, std::size_t>{32, 24};
+      case core::GgmlType::kQ8_0:
+        return std::pair<std::size_t, std::size_t>{32, 34};
+      case core::GgmlType::kIQ4_NL:
+        return std::pair<std::size_t, std::size_t>{32, 18};
+      case core::GgmlType::kBF16:
+        return std::pair<std::size_t, std::size_t>{1, 2};
+      default:
+        return std::pair<std::size_t, std::size_t>{0, 0};
+    }
+  };
+  const auto [block, block_bytes] = geometry(type);
+  if (block == 0 || row_dim == 0 || row_dim % block != 0) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported n-gram table format";
     }
@@ -214,6 +232,14 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
     gufo::quant::DequantizeIQ4_NL(src, dst, row_dim_);
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ5_0) {
+    gufo::quant::DequantizeQ5_0(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ4_K) {
+    gufo::quant::DequantizeQ4_K(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ5_K) {
+    gufo::quant::DequantizeQ5_K(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ6_K) {
+    gufo::quant::DequantizeQ6_K(src, dst, row_dim_);
   } else {
 #if defined(__GNUC__) && defined(__x86_64__)
     static const bool has_avx512f = __builtin_cpu_supports("avx512f");

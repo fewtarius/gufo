@@ -197,10 +197,14 @@ struct Uploader {
       return {};
     if (t.format_state != nullptr)
       return CopyFormat(t, hint);
-    // The dense and routed kernels do not decode Q6_K, nor the dense ones
-    // Q5_K (the model file's MTP block); re-encode them as Q8_0.
+    // The routed kernels decode Q4_K, Q5_K, Q5_1 and Q8_0 only, so routed
+    // experts in Q6_K or BF16 are re-encoded as Q8_0 here. The dense kernels
+    // take Q8_0 or an unquantized format at every width, so a dense Q5_K goes
+    // the same way.
     if (t.type == core::GgmlType::kQ6_K ||
-        (t.type == core::GgmlType::kQ5_K && t.experts == 1))
+        (t.type == core::GgmlType::kBF16 && t.experts > 1) ||
+        ((t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K) &&
+         t.experts == 1))
       return CopyAsQ8_0(t);
     return Copy(t);
   }
@@ -306,7 +310,8 @@ struct Uploader {
       return {};
     }
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K) {
+        t.type != core::GgmlType::kQ5_K && t.type != core::GgmlType::kQ4_K &&
+        t.type != core::GgmlType::kBF16) {
       return Copy(t);
     }
     constexpr std::size_t kBlock = 32;
@@ -350,8 +355,19 @@ struct Uploader {
           }
           continue;
         }
-        if (t.type == core::GgmlType::kQ5_K) {
+        if (t.type == core::GgmlType::kBF16) {
+          // BF16 widens exactly. The rounding happens in the Q8_0 encode
+          // below, which is what makes a 16-bit expert half the size.
+          const auto* half = reinterpret_cast<const std::uint16_t*>(in);
+          for (std::size_t i = 0; i < t.cols; ++i) {
+            const std::uint32_t bits = static_cast<std::uint32_t>(half[i])
+                                       << 16U;
+            std::memcpy(values.data() + i, &bits, sizeof(bits));
+          }
+        } else if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, values.data(), t.cols);
         } else {
           quant::DequantizeQ6_K(in, values.data(), t.cols);
         }
@@ -661,8 +677,9 @@ struct Uploader {
     d.indexer_k = Projection(l.indexer_k);
     d.indexer_q_norm = Copy(l.indexer_q_norm);
     d.indexer_k_norm = Copy(l.indexer_k_norm);
-    d.ple_key = Copy(l.ple_key);
-    d.ple_value = Copy(l.ple_value);
+    // Both are dense projections the GEMV path reads, not per-row tables.
+    d.ple_key = Projection(l.ple_key);
+    d.ple_value = Projection(l.ple_value);
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);

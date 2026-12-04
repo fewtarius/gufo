@@ -177,6 +177,10 @@ public:
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
   [[nodiscard]] std::size_t session_bytes() const;
+  /// Device bytes one session at `context` declares, for any context at or
+  /// below max_context(): the same arithmetic session_bytes() uses, without
+  /// declaring a session. The context a load can afford is chosen with it.
+  [[nodiscard]] std::size_t session_bytes(std::uint32_t context) const;
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
   /// Tokens of one prefill pass. A pass costs about 115 ms however few tokens
@@ -186,6 +190,10 @@ public:
   static constexpr std::uint32_t kUbatch = 4096;
   [[nodiscard]] std::uint32_t ubatch() const { return ubatch_; }
   [[nodiscard]] std::uint32_t max_context() const { return max_context_; }
+  /// Declares the sessions at `context` from now on. Only call it before the
+  /// first session exists: captured graphs address the state through the slot
+  /// table and survive the change, but a live session's slots do not.
+  void SetMaxContext(std::uint32_t context);
   /// Rows of one sliding-window ring (window + ubatch); the cache layer
   /// sizes against it.
   [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }

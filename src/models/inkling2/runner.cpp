@@ -18,13 +18,17 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <hip/hip_runtime.h>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/experimental/admission_query.hpp>
+#include <gufo/ext/experimental/context_fit.hpp>
+#include <gufo/ext/experimental/heap_placement.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/image.hpp>
+#include <gufo/ext/logging.hpp>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/sha256.hpp>
@@ -2335,8 +2339,9 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
         *error = "inkling2: DSpark needs --dspark-model";
       return nullptr;
     }
+    const std::uint32_t requested_context = options.max_context;
     const std::uint32_t max_context =
-        options.max_context ? options.max_context : NativeContext(*reader);
+        requested_context ? requested_context : NativeContext(*reader);
     std::string why;
     auto tok = ::inkling2::text::Tokenizer::CreateFromGguf(*reader, &why);
     if (!tok) {
@@ -2356,6 +2361,52 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
         *error = "inkling2: " + why;
       return nullptr;
     }
+    // Auto context: the native window is a claim about the model, not about
+    // the device. Once the weights and a drafter are resident, the heap that
+    // is left decides the window. Native 1M declares 17.4 GiB of session
+    // state on a 24 GiB APU, and the load dies with a request-state claim the
+    // device cannot back. An explicit --context is honoured instead: refusing
+    // a size the operator asked for is a report, reducing it is a surprise.
+    if (requested_context == 0) {
+      std::size_t heap_free = 0;
+      std::size_t heap_total = 0;
+      if (hipMemGetInfo(&heap_free, &heap_total) == hipSuccess &&
+          heap_free > 0) {
+        const std::uint64_t reserve = hip::WeightReserve(heap_free);
+        const std::uint64_t budget = heap_free - reserve;
+        const std::size_t sessions =
+            std::max<std::size_t>(options.session_count, 1);
+        const auto fit = hip::FitContext(
+            max_context, budget, [&](std::uint32_t context) {
+              return engine->session_bytes(context) * sessions;
+            });
+        if (fit.context == 0) {
+          if (error)
+            *error =
+                "inkling2: not even " +
+                std::to_string(hip::kMinClampContext) + " tokens of context " +
+                "fit the device: " + std::to_string(sessions) +
+                " sessions at that window need " +
+                std::to_string(engine->session_bytes(hip::kMinClampContext) *
+                               sessions) +
+                " bytes, " + std::to_string(budget) + " are free";
+          return nullptr;
+        }
+        if (fit.clamped) {
+          server::Logger::LogFormatted(
+              server::LogLevel::kWarn, "inkling2",
+              "event=context_clamped native=%u context=%u sessions=%zu "
+              "session_bytes=%zu free_bytes=%zu reserve_bytes=%llu: the "
+              "native window does not fit the resident weights; the load "
+              "serves the largest context that does",
+              max_context, fit.context, sessions,
+              engine->session_bytes(fit.context), heap_free,
+              (unsigned long long)reserve);
+          engine->SetMaxContext(fit.context);
+        }
+      }
+    }
+    const std::uint32_t served_context = engine->max_context();
     if (max_context > engine->config().n_ctx_train)
       std::fprintf(stderr,
                    "inkling2: warning: context %u exceeds the model's training "
@@ -2419,9 +2470,9 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
     const int max_draft =
         dspark ? static_cast<int>(options.speculative.max_draft_tokens) : 0;
     return std::make_shared<Inkling2Runner>(
-        std::shared_ptr<Engine>(std::move(engine)), std::move(tok), max_context,
-        identity, durable, std::move(vision), std::move(vision_identity),
-        max_draft);
+        std::shared_ptr<Engine>(std::move(engine)), std::move(tok),
+        served_context, identity, durable, std::move(vision),
+        std::move(vision_identity), max_draft);
   } catch (const std::exception& e) {
     if (error)
       *error = std::string("inkling2: ") + e.what();

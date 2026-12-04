@@ -37,6 +37,24 @@ Measured on the Steam Deck (24 GiB total, `gufo prompt` fit refusal, December
 device, but q8_0 brings it within reach of a smaller one, and it is what makes
 several concurrent sessions possible where F16 allows one.
 
+## What serves instead
+
+Without `--context` the window is chosen from what the device has left once
+the weights and a drafter are resident: the loader multiplies the per-context
+session state by `--sessions`, binary-searches the largest window inside the
+heap minus the weight reserve (1 GiB), and lands on a 4096-token boundary below
+the exact fit. The same run on the deck serves at 155,648 tokens:
+
+```
+event=context_clamped native=1048576 context=155648 sessions=1
+session_bytes=3158999040 free_bytes=4236193792 reserve_bytes=1059048448
+```
+
+The arithmetic is `src/core/hip/context_fit.hpp`, shared with the Qwen clamp so
+both families round, floor and refuse the same way. A `--context` the device
+cannot back is the operator's call: the load refuses it with the numbers rather
+than reducing it.
+
 ## What it changes
 
 The rows are addressed as bytes with a byte row stride. `SlotEntry` carries a

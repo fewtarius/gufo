@@ -22,6 +22,7 @@
 
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
+#include "src/models/inkling2/state_layout.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -2664,6 +2665,18 @@ Engine::StateLayout Engine::DeclareState() const {
 
 std::size_t Engine::session_bytes() const {
   return DeclareState().state.Bytes(mem::StateBytes::kSize);
+}
+
+std::size_t Engine::session_bytes(std::uint32_t context) const {
+  // The layout the cache layer builds is the one the sessions allocate, so
+  // the arithmetic is asked of it rather than repeated here.
+  return models::inkling2::StateLayout(weights_.config, ring_rows(),
+                                       has_drafter(), kv_row_bytes())
+      .SessionBytes(context);
+}
+
+void Engine::SetMaxContext(std::uint32_t context) {
+  max_context_ = context;
 }
 
 std::size_t Engine::demand_mapped_bytes() const {

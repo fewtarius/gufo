@@ -23,8 +23,14 @@ gufo serve llm --model inkling-2-mini
 ```
 
 Pass `--mmproj PATH` to accept images. Without `--context`, a session gets the
-model's native context of 1,048,576 tokens; state for the eight full-attention
-visits takes 32 KiB per token, mapped only as a conversation grows.
+largest context the device holds, up to the model's native 1,048,576 tokens.
+State for the eight full-attention visits takes 17 KiB per token in q8_0 K/V,
+mapped only as a conversation grows, so the native window is a claim about the
+model and not about the device: a 24 GiB APU with the weights resident serves
+155,648 tokens and reports
+`event=context_clamped native=1048576 context=155648`. `--context` is taken as
+given: a window the device cannot back is refused with the reason, never
+quietly reduced.
 
 ## Decoding modes
 

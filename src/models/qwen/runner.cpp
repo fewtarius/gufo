@@ -24,6 +24,7 @@
 
 #include "gufo/ext/component_cache_resources.hpp"
 #include "gufo/ext/experimental/admission_query.hpp"
+#include "gufo/ext/experimental/context_fit.hpp"
 #include "gufo/ext/experimental/heap_placement.hpp"
 #include "gufo/ext/experimental/state_memory.hpp"
 #include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
@@ -35,7 +36,6 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host_budget.hpp"
 #include "gufo/ext/speculative_verifier.hpp"
-#include "gufo/ext/experimental/context_fit.hpp"
 #include "src/families/qwen/config/qwen_config.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/hip_common/execution_policy.hpp"
@@ -1048,8 +1048,7 @@ public:
         const std::size_t coarse_state =
             hip::QwenGpuArena::KvBytes(model_->GetConfig(), max_context_,
                                        coarse) +
-            hip::QwenGpuArena::RecurrentStateBytes(model_->GetConfig(),
-                                                   coarse);
+            hip::QwenGpuArena::RecurrentStateBytes(model_->GetConfig(), coarse);
         const std::size_t coarse_mandatory =
             coarse_state + usage.temporary_scratch_bytes + kRequestReserveBytes;
         if (coarse_mandatory <= *capacity &&

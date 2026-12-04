@@ -1,8 +1,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -16,8 +16,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "gufo/ext/logging.hpp"
 #include "gufo/ext/experimental/heap_placement.hpp"
+#include "gufo/ext/logging.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -978,8 +978,9 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (hipMemGetInfo(&heap_free_after_runtime, &heap_total_after_runtime) ==
             hipSuccess &&
         heap_free_after_runtime < heap_free_at_entry) {
-      g_runtime_objects_bytes.store(heap_free_at_entry - heap_free_after_runtime,
-                                    std::memory_order_relaxed);
+      g_runtime_objects_bytes.store(
+          heap_free_at_entry - heap_free_after_runtime,
+          std::memory_order_relaxed);
     }
 
     const std::size_t hidden_size = config_.hidden_size;
@@ -1151,8 +1152,8 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
             "context " + std::to_string(max_context_) + " needs " +
             std::to_string(mib(kv_bytes)) +
             " MiB of session state and the device pool has " +
-            std::to_string(mib(budget)) +
-            " MiB free after the arena (" + std::to_string(mib(heap_free)) +
+            std::to_string(mib(budget)) + " MiB free after the arena (" +
+            std::to_string(mib(heap_free)) +
             " MiB less the dispatch reserve). Serve a context of " +
             std::to_string(fits / 1024 * 1024) + " or less.");
       }

@@ -29,13 +29,13 @@ void CheckHip(hipError_t error, const char* operation) {
 }
 
 // Host-pinned storage for an output the test reads back and compares. Reading a
-// device allocation back was unreliable on this UMA part: the download sometimes
-// returned contents a kernel had already replaced, and the symptom moved to a
-// different side output when one buffer's allocation changed, while atomic
-// counters in both writers showed every element stored exactly once. Pinned
-// memory is the memory the GPU wrote, so the comparison sees the arithmetic
-// instead of the copy path.
-template <typename V>
+// device allocation back was unreliable on this UMA part: the download
+// sometimes returned contents a kernel had already replaced, and the symptom
+// moved to a different side output when one buffer's allocation changed, while
+// atomic counters in both writers showed every element stored exactly once.
+// Pinned memory is the memory the GPU wrote, so the comparison sees the
+// arithmetic instead of the copy path.
+template<typename V>
 class HipHostBuffer {
 public:
   explicit HipHostBuffer(std::size_t count) : count_(count) {
@@ -54,7 +54,9 @@ public:
   HipHostBuffer& operator=(const HipHostBuffer&) = delete;
 
   [[nodiscard]] V* get() noexcept { return data_; }
-  [[nodiscard]] std::size_t bytes() const noexcept { return count_ * sizeof(V); }
+  [[nodiscard]] std::size_t bytes() const noexcept {
+    return count_ * sizeof(V);
+  }
 
 private:
   V* data_{nullptr};

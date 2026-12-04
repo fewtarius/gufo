@@ -2,8 +2,6 @@
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_KERNELS_HPP_
 
 #include <hip/hip_fp16.h>
-
-#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -11,6 +9,7 @@
 #include <gufo/ext/families/qwen/hip_common/rope.hpp>
 #include <gufo/ext/sampling.hpp>
 
+#include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
 /// Model-private HIP launchers for everything outside the quantized GEMM
@@ -743,14 +742,13 @@ void Attention(const float* q, const void* k_cache, const void* v_cache,
 /// Session::Feed keeps its own passes there, and the serving runner rounds
 /// pass ends and checkpoints to TextRunnerCapabilities::prefill_alignment
 /// (asserted in TextRunnerPool::Request::Prefill).
-bool WmmaCausalAttention(const float* q, const float* gate,
-                         const void* k_cache, const void* v_cache,
-                         const std::uint32_t* mask, std::uint32_t mask_words,
-                         float* out, std::uint32_t n_tokens,
-                         std::uint32_t start_pos, std::uint32_t heads,
-                         std::uint32_t kv_heads, std::uint32_t d,
-                         std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false,
+bool WmmaCausalAttention(const float* q, const float* gate, const void* k_cache,
+                         const void* v_cache, const std::uint32_t* mask,
+                         std::uint32_t mask_words, float* out,
+                         std::uint32_t n_tokens, std::uint32_t start_pos,
+                         std::uint32_t heads, std::uint32_t kv_heads,
+                         std::uint32_t d, std::uint32_t ratio,
+                         hipStream_t stream, bool last_only = false,
                          KvFormat format = KvFormat::kF16);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.

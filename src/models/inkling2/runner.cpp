@@ -11,6 +11,8 @@
 // content hash of every image.
 #include "src/models/inkling2/runner.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,7 +20,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <hip/hip_runtime.h>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/experimental/admission_query.hpp>
 #include <gufo/ext/experimental/context_fit.hpp>
@@ -2376,15 +2377,15 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
         const std::uint64_t budget = heap_free - reserve;
         const std::size_t sessions =
             std::max<std::size_t>(options.session_count, 1);
-        const auto fit = hip::FitContext(
-            max_context, budget, [&](std::uint32_t context) {
+        const auto fit =
+            hip::FitContext(max_context, budget, [&](std::uint32_t context) {
               return engine->session_bytes(context) * sessions;
             });
         if (fit.context == 0) {
           if (error)
             *error =
-                "inkling2: not even " +
-                std::to_string(hip::kMinClampContext) + " tokens of context " +
+                "inkling2: not even " + std::to_string(hip::kMinClampContext) +
+                " tokens of context " +
                 "fit the device: " + std::to_string(sessions) +
                 " sessions at that window need " +
                 std::to_string(engine->session_bytes(hip::kMinClampContext) *

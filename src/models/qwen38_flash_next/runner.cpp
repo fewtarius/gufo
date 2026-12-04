@@ -386,8 +386,7 @@ public:
           "loader",
           std::string("event=kv_format kind=qwen-flash-next format=") +
               KvFormatName(model_->kv_format()) +
-              " context=" + std::to_string(max_context_) +
-              " state_mib=" +
+              " context=" + std::to_string(max_context_) + " state_mib=" +
               std::to_string(session_bytes / (1024ULL * 1024ULL)) +
               " capacity_mib=" +
               std::to_string(*capacity / (1024ULL * 1024ULL)));
@@ -668,13 +667,14 @@ public:
         detail += " (" + std::to_string(bad) + " of " +
                   std::to_string(logits.size()) + " values,";
         detail += " first=" + std::to_string(static_cast<double>(first));
-        detail += "). The GPU reported no error from the forward, so the "
-                  "device is still healthy and the model read memory it "
-                  "should not have - usually a KV cache larger than the "
-                  "device can back, or a device that has not settled after "
-                  "the previous server released it. Restart the server and "
-                  "wait about a minute before starting it again; use a "
-                  "smaller context if it keeps happening.";
+        detail +=
+            "). The GPU reported no error from the forward, so the "
+            "device is still healthy and the model read memory it "
+            "should not have - usually a KV cache larger than the "
+            "device can back, or a device that has not settled after "
+            "the previous server released it. Restart the server and "
+            "wait about a minute before starting it again; use a "
+            "smaller context if it keeps happening.";
         throw std::runtime_error(detail);
       }
     }

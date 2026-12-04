@@ -2583,11 +2583,10 @@ template<std::uint32_t kHeadsPerBlock, bool kYarn, KvFormat kFormat>
 __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
-    float* __restrict__ q, float* __restrict__ gate,
-    void* __restrict__ k_cache, void* __restrict__ v_cache,
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
-    std::uint32_t rotary, const std::uint32_t* start_pos, float theta,
-    float eps, const qwen::vision::DeviceRope* rope,
+    float* __restrict__ q, float* __restrict__ gate, void* __restrict__ k_cache,
+    void* __restrict__ v_cache, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t rotary, const std::uint32_t* start_pos,
+    float theta, float eps, const qwen::vision::DeviceRope* rope,
     [[maybe_unused]] YarnRope yarn) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
@@ -2641,7 +2640,7 @@ __global__ void PrepareAttentionKernel(
             row[head * 2 * d + d + tid];
       else
         StoreKvBlockWarp<kFormat>(
-            v_cache, std::size_t(*start_pos + t), head * d + column, kv_width,
+            v_cache, std::size_t(*start_pos + t), head* d + column, kv_width,
             row[2 * width + kv_width + head * d + tid], lane);
     }
   }
@@ -2692,7 +2691,7 @@ __global__ void PrepareAttentionKernel(
     const std::uint32_t head = first + j - heads;
     if (tid < d)
       StoreKvBlockWarp<kFormat>(k_cache, std::size_t(*start_pos + t),
-                                head * d + column, kv_width, rotated[j][tid],
+                                head* d + column, kv_width, rotated[j][tid],
                                 lane);
   }
 }
@@ -2874,8 +2873,8 @@ __global__ void RerotateKeysKernel(
   const std::uint32_t warps = blockDim.x / 32;
   for (std::uint32_t block = warp; block * kKvBlockElements < head_dim;
        block += warps)
-    StoreKvBlockWarp<kFormat>(destination, row,
-                              head + block * kKvBlockElements, row_width,
+    StoreKvBlockWarp<kFormat>(destination, row, head + block * kKvBlockElements,
+                              row_width,
                               values[block * kKvBlockElements + lane], lane);
 }
 
@@ -4734,8 +4733,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       const bool live = key_position < context_end;
-      dst[n] = live ? LoadKvGroup<kFormat>(k_cache, key_position,
-                                           head_off + d8, kWmmaKvWidth)
+      dst[n] = live ? LoadKvGroup<kFormat>(k_cache, key_position, head_off + d8,
+                                           kWmmaKvWidth)
                     : make_uint4(0u, 0u, 0u, 0u);
     }
   };
@@ -10040,16 +10039,13 @@ namespace {
 /// differ only in the store: the arithmetic above is shared by both
 /// instantiations, so a row's values cannot depend on its format.
 template<KvFormat kFormat>
-void LaunchPrepareAttention(const float* packed, std::uint32_t stride,
-                            const float* q_gamma, const float* k_gamma,
-                            float* q, float* gate, void* k_cache,
-                            void* v_cache, std::uint32_t n_tokens,
-                            std::uint32_t heads, std::uint32_t kv_heads,
-                            std::uint32_t d, std::uint32_t rotary_dim,
-                            const std::uint32_t* start_pos, float theta,
-                            float eps, hipStream_t stream,
-                            const qwen::vision::DeviceRope* rope, bool prefill,
-                            const YarnRope& yarn) {
+void LaunchPrepareAttention(
+    const float* packed, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, void* k_cache, void* v_cache,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+    float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, bool prefill, const YarnRope& yarn) {
   if (yarn.enabled != 0) {
     if (!prefill && n_tokens < 32) {
       hipLaunchKernelGGL((PrepareAttentionKernel<1, true, kFormat>),
@@ -10099,8 +10095,7 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
   }
   // A packed row is addressed in 32-value blocks, so a head has to end on a
   // block boundary and every warp that stores one has to be whole.
-  if (KvFormatIsPacked(format) &&
-      (d % kKvBlockElements != 0 || d > kThreads)) {
+  if (KvFormatIsPacked(format) && (d % kKvBlockElements != 0 || d > kThreads)) {
     return false;
   }
   if (n_tokens == 0)
@@ -10337,14 +10332,13 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
   return (std::uint32_t{1} << kWmmaMemberShift) * kWmmaRatio;
 }
 
-bool WmmaCausalAttention(const float* q, const float* gate,
-                         const void* k_cache, const void* v_cache,
-                         const std::uint32_t* mask, std::uint32_t mask_words,
-                         float* out, std::uint32_t n_tokens,
-                         std::uint32_t start_pos, std::uint32_t heads,
-                         std::uint32_t kv_heads, std::uint32_t d,
-                         std::uint32_t ratio, hipStream_t stream,
-                         bool last_only, KvFormat format) {
+bool WmmaCausalAttention(const float* q, const float* gate, const void* k_cache,
+                         const void* v_cache, const std::uint32_t* mask,
+                         std::uint32_t mask_words, float* out,
+                         std::uint32_t n_tokens, std::uint32_t start_pos,
+                         std::uint32_t heads, std::uint32_t kv_heads,
+                         std::uint32_t d, std::uint32_t ratio,
+                         hipStream_t stream, bool last_only, KvFormat format) {
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
     return false;
@@ -10368,17 +10362,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
     if (KvFormatIsPacked(format))
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true,
-                                     KvFormat::kQ8_0>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group);
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                    true, KvFormat::kQ8_0>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group);
     else
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true,
-                                     KvFormat::kF16>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group);
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                    true, KvFormat::kF16>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group);
     return true;
   }
   const std::uint32_t first_group =
@@ -10387,17 +10381,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
       kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
   if (KvFormatIsPacked(format))
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false,
-                                   KvFormat::kQ8_0>),
-        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-        mask_words, out, start_pos, n_tokens, first_group);
+    hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                  false, KvFormat::kQ8_0>),
+                       grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                       v_cache, mask, mask_words, out, start_pos, n_tokens,
+                       first_group);
   else
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false,
-                                   KvFormat::kF16>),
-        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-        mask_words, out, start_pos, n_tokens, first_group);
+    hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                  false, KvFormat::kF16>),
+                       grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                       v_cache, mask, mask_words, out, start_pos, n_tokens,
+                       first_group);
   return true;
 }
 

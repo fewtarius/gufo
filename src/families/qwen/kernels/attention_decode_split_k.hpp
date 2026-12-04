@@ -209,9 +209,8 @@ struct SplitKAttentionHead {
         for (unsigned vector = 0; vector < 2; ++vector) {
           __half2 lower, upper;
           KeyPairs(key, Vector(lane, original * 2 + vector) * 4, lower, upper);
-          partial[original] +=
-              DotHalf4<MixedFma>(query_values[original * 2 + vector], lower,
-                                 upper, negative_zero);
+          partial[original] += DotHalf4<MixedFma>(
+              query_values[original * 2 + vector], lower, upper, negative_zero);
         }
       }
       return (partial[0] + partial[2]) + (partial[1] + partial[3]);

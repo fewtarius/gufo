@@ -736,16 +736,15 @@ void CheckQ6KDownRoutes() {
                         (static_cast<std::size_t>(ids[t]) * rows + row) * cols;
       double ref = 0.0;
       for (int i = 0; i < cols; ++i)
-        ref += static_cast<double>(wr[i]) * xq[static_cast<std::size_t>(t) *
-                                                   cols +
-                                               i];
+        ref += static_cast<double>(wr[i]) *
+               xq[static_cast<std::size_t>(t) * cols + i];
       const std::size_t at = static_cast<std::size_t>(t) * rows + row;
       if (!std::isfinite(matrix[at]) || !std::isfinite(vector[at]))
         throw std::runtime_error("Q6_K down output is not finite");
       const double e = static_cast<double>(matrix[at]) - vector[at];
       worst = std::max(worst, std::abs(static_cast<double>(matrix[at]) - ref));
-      vector_worst =
-          std::max(vector_worst, std::abs(static_cast<double>(vector[at]) - ref));
+      vector_worst = std::max(vector_worst,
+                              std::abs(static_cast<double>(vector[at]) - ref));
       error += e * e;
       norm += static_cast<double>(vector[at]) * vector[at];
       scale = std::max(scale, std::abs(ref));
@@ -757,11 +756,12 @@ void CheckQ6KDownRoutes() {
             << ", NMSE matrix vs vector " << error / norm << '\n';
   if (worst > 1e-2 * scale || vector_worst > 1e-2 * scale ||
       error > 1e-4 * norm)
-    throw std::runtime_error("Q6_K matrix route disagrees with the vector "
-                             "route over the same rows");
-  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
-                  static_cast<void*>(di), static_cast<void*>(d_vector),
-                  static_cast<void*>(d_matrix)})
+    throw std::runtime_error(
+        "Q6_K matrix route disagrees with the vector "
+        "route over the same rows");
+  for (void* p :
+       {static_cast<void*>(dw), static_cast<void*>(dx), static_cast<void*>(di),
+        static_cast<void*>(d_vector), static_cast<void*>(d_matrix)})
     (void)hipFree(p);
 }
 

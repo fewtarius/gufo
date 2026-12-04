@@ -48,9 +48,9 @@ using gufo::core::kv_codec::device::WarpMaxAbs;
 [[nodiscard]] __device__ __forceinline__ const Q8KvBlock& KvQ8BlockAt(
     const void* plane, std::size_t row, std::size_t element,
     std::uint32_t row_elements) {
-  return static_cast<const Q8KvBlock*>(plane)
-      [row * (row_elements / kKvBlockElements) +
-       element / kKvBlockElements];
+  return static_cast<const Q8KvBlock*>(
+      plane)[row * (row_elements / kKvBlockElements) +
+             element / kKvBlockElements];
 }
 
 /// The block holding `element` of `row` in a packed plane, for writing.
@@ -58,26 +58,24 @@ using gufo::core::kv_codec::device::WarpMaxAbs;
     void* plane, std::size_t row, std::size_t element,
     std::uint32_t row_elements) {
   return static_cast<Q8KvBlock*>(plane) +
-         row * (row_elements / kKvBlockElements) +
-         element / kKvBlockElements;
+         row * (row_elements / kKvBlockElements) + element / kKvBlockElements;
 }
 
 /// Eight consecutive values of `row` as eight binary16 values in one uint4.
 /// `element` must be a multiple of 8.
 template<KvFormat kFormat>
-[[nodiscard]] __device__ __forceinline__ uint4 LoadKvGroup(
-    const void* plane, std::size_t row, std::size_t element,
-    std::uint32_t row_elements) {
+[[nodiscard]] __device__ __forceinline__ uint4
+LoadKvGroup(const void* plane, std::size_t row, std::size_t element,
+            std::uint32_t row_elements) {
   if constexpr (kFormat == KvFormat::kQ8_0) {
     const Q8KvBlock& block = KvQ8BlockAt(plane, row, element, row_elements);
     return DequantizeQ8Group(
         &block, static_cast<std::uint32_t>(element % kKvBlockElements));
   }
   uint4 packed;
-  __builtin_memcpy(&packed,
-                   static_cast<const __half*>(plane) +
-                       row * row_elements + element,
-                   sizeof(packed));
+  __builtin_memcpy(
+      &packed, static_cast<const __half*>(plane) + row * row_elements + element,
+      sizeof(packed));
   return packed;
 }
 
@@ -89,11 +87,11 @@ template<KvFormat kFormat>
     std::uint32_t row_elements) {
   if constexpr (kFormat == KvFormat::kQ8_0) {
     const Q8KvBlock& block = KvQ8BlockAt(plane, row, element, row_elements);
-    return Q8KvDequantize(block,
-                          static_cast<std::uint32_t>(element % kKvBlockElements));
+    return Q8KvDequantize(
+        block, static_cast<std::uint32_t>(element % kKvBlockElements));
   }
-  return __half2float(static_cast<const __half*>(plane)[row * row_elements +
-                                                       element]);
+  return __half2float(
+      static_cast<const __half*>(plane)[row * row_elements + element]);
 }
 
 /// Stores one 32-element block: each lane holds the value of one element and
@@ -104,8 +102,7 @@ template<KvFormat kFormat>
 /// reduction, so a divergent warp would reduce over whatever the inactive lanes
 /// held.
 template<KvFormat kFormat>
-__device__ __forceinline__ void StoreKvBlockWarp(void* plane,
-                                                 std::size_t row,
+__device__ __forceinline__ void StoreKvBlockWarp(void* plane, std::size_t row,
                                                  std::size_t element_base,
                                                  std::uint32_t row_elements,
                                                  float value,

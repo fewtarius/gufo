@@ -68,9 +68,8 @@ enum class KvFormat : std::uint8_t {
 /// maps it to the default rather than throwing inside a size computation.
 [[nodiscard]] constexpr KvFormat KvFormatFromOrdinal(
     std::uint32_t value) noexcept {
-  return value == static_cast<std::uint32_t>(KvFormat::kQ8_0)
-             ? KvFormat::kQ8_0
-             : KvFormat::kF16;
+  return value == static_cast<std::uint32_t>(KvFormat::kQ8_0) ? KvFormat::kQ8_0
+                                                              : KvFormat::kF16;
 }
 
 /// The format an operator asked for.

@@ -432,8 +432,8 @@ void TestVerificationAttentionMatchesScalarRows() {
             true);
       }
       gufo::hip::LaunchCausalDecodeAttention(
-          d_q, d_gate, nullptr, nullptr, compact, d_batched, layer, start,
-          rows, max_context, num_heads, num_kv_heads, head_dim, nullptr,
+          d_q, d_gate, nullptr, nullptr, compact, d_batched, layer, start, rows,
+          max_context, num_heads, num_kv_heads, head_dim, nullptr,
           {d_scratch, scratch_elements});
       HIP_CHECK(hipDeviceSynchronize());
       HIP_CHECK(hipMemcpy(scalar.data(), d_scalar, rows * width * sizeof(float),

@@ -41,17 +41,17 @@ std::string ToolJson(const ChatTool& tool) {
   if (!tool.definition_json.empty()) {
     return PythonJson(tool.definition_json);
   }
-  std::string out =
-      "{\"type\": \"function\", \"function\": {\"name\": " +
-      json::Value(tool.name).tojson();
+  std::string out = "{\"type\": \"function\", \"function\": {\"name\": " +
+                    json::Value(tool.name).tojson();
   // Only the members the caller actually filled in, as the template would
   // omit them.
   if (!tool.description.empty()) {
     out += ", \"description\": " + json::Value(tool.description).tojson();
   }
-  out += ", \"parameters\": " +
-         PythonJson(tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
-         "}}";
+  out +=
+      ", \"parameters\": " +
+      PythonJson(tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
+      "}}";
   return out;
 }
 

@@ -1301,13 +1301,14 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       detail += " (" + std::to_string(bad) + " of " +
                 std::to_string(logits_.size()) + " values,";
       detail += " first=" + std::to_string(static_cast<double>(first));
-      detail += "). The GPU reported no error from the forward, so the "
-                "device is still healthy and the model read memory it "
-                "should not have - usually a KV cache larger than the "
-                "device can back, or a device that has not settled after "
-                "the previous server released it. Restart the server and "
-                "wait about a minute before starting it again; use a "
-                "smaller context if it keeps happening.";
+      detail +=
+          "). The GPU reported no error from the forward, so the "
+          "device is still healthy and the model read memory it "
+          "should not have - usually a KV cache larger than the "
+          "device can back, or a device that has not settled after "
+          "the previous server released it. Restart the server and "
+          "wait about a minute before starting it again; use a "
+          "smaller context if it keeps happening.";
       AssignError(error_msg, detail);
       return false;
     }

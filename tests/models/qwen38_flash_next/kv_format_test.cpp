@@ -74,8 +74,7 @@ void CheckNames() {
           "q8_0 must be spelled q8_0");
   Require(!qfn::KvFormatIsPacked(qfn::KvFormat::kF16),
           "f16 rows are not packed");
-  Require(qfn::KvFormatIsPacked(qfn::KvFormat::kQ8_0),
-          "q8_0 rows are packed");
+  Require(qfn::KvFormatIsPacked(qfn::KvFormat::kQ8_0), "q8_0 rows are packed");
 }
 
 void CheckEnvironment() {

@@ -131,8 +131,8 @@ public:
   [[nodiscard]] explicit operator bool() const noexcept { return on_; }
 
   void Report(std::string_view phase, const float* device_row,
-              std::size_t elements, std::uint32_t position,
-              std::int32_t layer, hipStream_t stream) {
+              std::size_t elements, std::uint32_t position, std::int32_t layer,
+              hipStream_t stream) {
     if (!on_ || device_row == nullptr || elements == 0) {
       return;
     }
@@ -251,8 +251,8 @@ public:
   /// the ordering faults this audit exists to find, so the rows are collected
   /// on the device and downloaded once, in Flush().
   void Record(std::string_view phase, const float* device_row,
-              std::size_t elements, std::uint32_t position,
-              std::int32_t layer, hipStream_t stream) {
+              std::size_t elements, std::uint32_t position, std::int32_t layer,
+              hipStream_t stream) {
     if (!on_ || device_row == nullptr || elements == 0)
       return;
     // Every record is one row, so the slot width is fixed once and can never
@@ -270,8 +270,7 @@ public:
     }
     if (rows_.size() >= kSlots)
       return;
-    auto* slot = static_cast<float*>(slab_) +
-                 (rows_.size() * slot_elements_);
+    auto* slot = static_cast<float*>(slab_) + (rows_.size() * slot_elements_);
     if (hipMemcpyAsync(slot, device_row, elements * sizeof(float),
                        hipMemcpyDeviceToDevice, stream) != hipSuccess)
       return;
@@ -333,8 +332,7 @@ private:
     const std::scoped_lock lock{detail::DispatchTelemetryOutputMutex()};
     std::clog << "{\"component\":\"gufo.numeric\",\"event\":\"" << phase
               << "\",\"position\":" << position << ",\"layer\":" << layer
-              << ",\"elements\":" << elements
-              << ",\"nonFinite\":" << non_finite
+              << ",\"elements\":" << elements << ",\"nonFinite\":" << non_finite
               << ",\"firstNonFinite\":" << first << ",\"min\":" << low
               << ",\"max\":" << high << "}\n";
     if (non_finite != 0 && std::getenv("GUFO_NUMERIC_AUDIT_DUMP") != nullptr) {
@@ -594,12 +592,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       audit.Record(phase, base, row_elements, start_pos,
                    static_cast<std::int32_t>(l), arena_.stream);
       if (batch_size > 1) {
-        audit.Record(phase,
-                     base + static_cast<std::size_t>(batch_size - 1) *
-                                row_elements,
-                     row_elements,
-                     start_pos + static_cast<std::uint32_t>(batch_size - 1),
-                     static_cast<std::int32_t>(l), arena_.stream);
+        audit.Record(
+            phase,
+            base + static_cast<std::size_t>(batch_size - 1) * row_elements,
+            row_elements,
+            start_pos + static_cast<std::uint32_t>(batch_size - 1),
+            static_cast<std::int32_t>(l), arena_.stream);
       }
     };
 
@@ -1088,8 +1086,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     }
     if (audit && audit_layers) {
       audit.Record("prefill_layer",
-                   arena_.d_hidden + static_cast<std::size_t>(batch_size - 1) *
-                                         hidden_size,
+                   arena_.d_hidden +
+                       static_cast<std::size_t>(batch_size - 1) * hidden_size,
                    hidden_size, last_position, static_cast<std::int32_t>(l),
                    arena_.stream);
       audit.Record("prefill_layer_first", arena_.d_hidden, hidden_size,
@@ -1124,9 +1122,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   last_hidden_offset_ = (batch_size - 1) * hidden_size;
 
   if (audit) {
-    audit.Report("prefill_tail",
-                 arena_.d_hidden + static_cast<std::size_t>(last_hidden_offset_),
-                 hidden_size, last_position, -1, arena_.stream);
+    audit.Report(
+        "prefill_tail",
+        arena_.d_hidden + static_cast<std::size_t>(last_hidden_offset_),
+        hidden_size, last_position, -1, arena_.stream);
     audit.ReportRows("prefill_chunk", arena_.d_hidden, batch_size, hidden_size,
                      start_pos, -1, arena_.stream);
   }

@@ -55,8 +55,7 @@ public:
   // whatever it is, as it does on the GPU (batch.cpp points at the draft's
   // own cache).
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
-                     std::uint32_t kept_rows,
-                     KvFormat format = KvFormat::kF16);
+                     std::uint32_t kept_rows, KvFormat format = KvFormat::kF16);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

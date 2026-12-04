@@ -723,8 +723,8 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
     if (gufo::hip::LaunchQwenWmmaAttention(
             query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
             value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
-            static_cast<std::uint32_t>(context),
-            kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream)) {
+            static_cast<std::uint32_t>(context), kAttentionHeads,
+            kAttentionKvHeads, kAttentionHeadDim, stream)) {
       selected_backend = "wmma";
       return;
     }
@@ -733,15 +733,15 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
       gufo::hip::LaunchBatchedAttention(
           query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
           value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
-          static_cast<std::uint32_t>(context),
-          kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream);
+          static_cast<std::uint32_t>(context), kAttentionHeads,
+          kAttentionKvHeads, kAttentionHeadDim, stream);
       return;
     }
     if (gufo::hip::LaunchBatchedAttentionTile(
             query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
             value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
-            static_cast<std::uint32_t>(context),
-            kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream)) {
+            static_cast<std::uint32_t>(context), kAttentionHeads,
+            kAttentionKvHeads, kAttentionHeadDim, stream)) {
       selected_backend = "tiled";
       return;
     }
@@ -753,8 +753,8 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
     gufo::hip::LaunchBatchedAttention(
         query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
         value_cache.Get(), compact_f16, output.Get(), 0, 0, context,
-        static_cast<std::uint32_t>(context),
-        kAttentionHeads, kAttentionKvHeads, kAttentionHeadDim, stream);
+        static_cast<std::uint32_t>(context), kAttentionHeads, kAttentionKvHeads,
+        kAttentionHeadDim, stream);
   };
   auto samples_us = MeasureKernel(options, marker, stream, launch);
   VerifyFiniteNonzero(output);

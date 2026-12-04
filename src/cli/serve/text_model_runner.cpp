@@ -376,9 +376,10 @@ struct TextRunnerPool::Impl {
       // payloads until a session needs the pages back (src/mem/lendable.hpp);
       // zero unless the backend can lend them, and zero on a unified host,
       // where a host pin and a session row are the same physical page.
-      const auto borrowable = resources.unified_host_and_device
-                                  ? 0
-                                  : mem::StateLedger::Process().BorrowableBytes();
+      const auto borrowable =
+          resources.unified_host_and_device
+              ? 0
+              : mem::StateLedger::Process().BorrowableBytes();
       const auto automatic =
           AutomaticRetainedBytes(resources, state_count) + borrowable;
       const auto ceiling =
@@ -512,8 +513,9 @@ struct TextRunnerPool::Impl {
     const auto kept = HostReserve(sample);
     const auto after_resident =
         kept > sample.state_resident ? kept - sample.state_resident : 0;
-    return after_resident > sample.outstanding ? after_resident - sample.outstanding
-                                               : 0;
+    return after_resident > sample.outstanding
+               ? after_resident - sample.outstanding
+               : 0;
   }
 
   // The free CMA pages are pinned for the driver's own use, so a host is short

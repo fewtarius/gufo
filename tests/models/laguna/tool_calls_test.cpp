@@ -49,8 +49,7 @@ int main() {
     // tag, so the scan does not replay the arguments it already accepted.
     const auto closing = std::string_view("</arg_value>");
     if (call.arguments.size() == 2) {
-      Check(call.arguments[0].progress ==
-                text.find(closing) + closing.size(),
+      Check(call.arguments[0].progress == text.find(closing) + closing.size(),
             "first argument progress is its closing tag");
       Check(call.arguments[1].progress ==
                 text.size() - LagunaToolSyntax::kCallClose.size(),

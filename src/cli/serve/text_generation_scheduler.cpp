@@ -2436,9 +2436,9 @@ struct TextGenerationScheduler::Impl {
           "scheduler",
           "event=capture_stall request=" + std::to_string(request->id) +
               " parked_ms=" +
-              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 parked)
-                                 .count()) +
+              std::to_string(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(parked)
+                      .count()) +
               " prompt_tokens=" + std::to_string(request->prompt.size()) +
               " prefill_tokens=" +
               std::to_string(request->result.prefill_tokens) +

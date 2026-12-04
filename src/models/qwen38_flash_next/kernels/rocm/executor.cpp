@@ -3544,10 +3544,8 @@ bool Executor::DefaultAttention(
          c.rope_theta, stream_, s.rope, yarn_);
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
-    StoreKv(s_.k, s.k_cache, n_tokens, kv_row_elements, pos, stream_,
-            s.format);
-    StoreKv(s_.v, s.v_cache, n_tokens, kv_row_elements, pos, stream_,
-            s.format);
+    StoreKv(s_.k, s.k_cache, n_tokens, kv_row_elements, pos, stream_, s.format);
+    StoreKv(s_.v, s.v_cache, n_tokens, kv_row_elements, pos, stream_, s.format);
   }
 
   // A sparse decode pass runs its whole indexer in one launch (see
@@ -5406,8 +5404,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
     // The drafter keeps its own context in f16 whatever the target rows are.
-    const std::size_t draft_row_bytes =
-        KvRowBytes(h.kv_row, KvFormat::kF16);
+    const std::size_t draft_row_bytes = KvRowBytes(h.kv_row, KvFormat::kF16);
     const std::uint64_t mtp_kv_bytes =
         std::uint64_t{h.mtp_position} * draft_row_bytes;
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
@@ -5431,8 +5428,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         kv_format());
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session, kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5465,8 +5461,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     return false;
   }
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         kv_format());
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session, kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5600,8 +5595,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
 std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
-  auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session,
-                             kv_format());
+  auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session, kv_format());
   h.position = position;
   h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
                  ? position / c.compress_ratio
@@ -5637,8 +5631,7 @@ bool Executor::RestoreSnapshot(Session& session,
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
   const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         kv_format());
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session, kv_format());
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
@@ -6397,12 +6390,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
               std::size_t{2} * c.AttentionQDim() * layout.RowBytes();
     kv.rows = 2 * c.AttentionKvDim();
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
-        !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
-                          nullptr, attn.k_cache, attn.v_cache, n, 0,
-                          c.num_kv_heads, c.head_dim, c.rotary_dim,
-                          &session.control_->mtp_position, c.rope_theta,
-                          c.rms_eps, stream_, attn.rope, false, yarn_,
-                          KvFormat::kF16)) {
+        !PrepareAttention(
+            s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr, nullptr,
+            attn.k_cache, attn.v_cache, n, 0, c.num_kv_heads, c.head_dim,
+            c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
+            c.rms_eps, stream_, attn.rope, false, yarn_, KvFormat::kF16)) {
       AssignError(error_msg, "MTP cache projection failed");
       return false;
     }

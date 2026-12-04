@@ -355,10 +355,18 @@ void detail::TransferPoolState::EnsureLane(std::size_t index) {
   auto& lane = lanes[index];
   if (lane.stream)
     return;
-  Check(priority == 0
-            ? hipStreamCreateWithFlags(&lane.stream, hipStreamNonBlocking)
-            : hipStreamCreateWithPriority(&lane.stream, hipStreamNonBlocking,
-                                          priority));
+  const auto create = [&] {
+    return priority == 0
+               ? hipStreamCreateWithFlags(&lane.stream, hipStreamNonBlocking)
+               : hipStreamCreateWithPriority(&lane.stream, hipStreamNonBlocking,
+                                             priority);
+  };
+  const hipError_t status = create();
+  // A driver that has just reclaimed a destroyed stream's queue reports the
+  // next creation as hipErrorOutOfMemory (HSA out-of-resources); one more
+  // attempt takes the reclaimed queue. A device that is genuinely out of
+  // memory fails both.
+  Check(status == hipErrorOutOfMemory ? create() : status);
 }
 
 void detail::TransferPoolState::EnsureSlot(std::size_t index) {
@@ -366,7 +374,13 @@ void detail::TransferPoolState::EnsureSlot(std::size_t index) {
   if (slot.event == nullptr) {
     const unsigned flags =
         hipEventDisableTiming | (shared ? hipEventReleaseToSystem : 0);
-    Check(hipEventCreateWithFlags(&slot.event, flags));
+    const auto create = [&] {
+      return hipEventCreateWithFlags(&slot.event, flags);
+    };
+    const hipError_t status = create();
+    // Same reclaim window as EnsureLane's stream: a device that is genuinely
+    // out of memory fails both attempts.
+    Check(status == hipErrorOutOfMemory ? create() : status);
   }
   if (engine != nullptr && !slot.has_fence) {
     slot.fence = engine->CreateFence();

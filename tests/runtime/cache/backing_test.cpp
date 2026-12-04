@@ -813,7 +813,9 @@ void Transfers() {
         stream->Copy(nullptr, nullptr, 0, hip::CopyDirection::kDeviceToHost, 1);
     assert(empty.Wait() == Result::kSucceeded);
   }
-  assert(allocations == before + 2);  // only the explicitly created other pool
+  // The two leases above create their lane and event lazily (four native
+  // handles), and the other pool adds its own two on its first lease.
+  assert(allocations == before + 6);
   assert(hipFree(device) == hipSuccess);
 }
 void BoundTransfers() {
@@ -997,6 +999,13 @@ void BorrowedPoolLifetime() {
 }
 void AcquireAllocationFailure() {
   hip::TransferPool pool(1);
+  // The lane and its event are created on the first lease, and the driver
+  // makes allocations of its own there. Warm them first so the injected
+  // failure lands on the stream object this test is about.
+  {
+    auto warm = pool.TryAcquire();
+    assert(warm != nullptr);
+  }
   fail_stream_new = true;
   observe_allocation_cleanup = true;
   Throws<std::bad_alloc>([&] { (void)pool.TryAcquire(); });

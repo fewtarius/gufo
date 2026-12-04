@@ -3,9 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/gguf_reader.hpp>
 #include <string>
-
-#include "src/core/gguf_reader.hpp"
 
 namespace gufo::hip {
 

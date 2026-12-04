@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "src/core/kv_codec/codec.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 
 namespace gufo::hip {
 

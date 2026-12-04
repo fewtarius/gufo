@@ -10,14 +10,14 @@
 // block is the index modulo 32.
 //
 // The numeric contract is the shared codec's; see docs/kv-codec.md and
-// src/core/kv_codec/kv_q8_device.hpp.
+// src/runtime/quant/kv_codec/kv_q8_device.hpp.
 #ifndef GUFO_FAMILIES_QWEN_KERNELS_KV_Q8_HPP_
 #define GUFO_FAMILIES_QWEN_KERNELS_KV_Q8_HPP_
 
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/kv_codec/kv_q8_device.hpp"
+#include "src/runtime/quant/kv_codec/kv_q8_device.hpp"
 
 namespace gufo::hip::detail {
 

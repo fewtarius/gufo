@@ -194,9 +194,12 @@ public:
   /// first session exists: captured graphs address the state through the slot
   /// table and survive the change, but a live session's slots do not.
   void SetMaxContext(std::uint32_t context);
-  /// Rows of one sliding-window ring (window + ubatch); the cache layer
-  /// sizes against it.
-  [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
+  /// Rows of one sliding-window ring (window + ubatch; the window of a
+  /// DFlash2 drafter's layers, 2048, when one is attached, else 1024); the
+  /// cache layer sizes against it.
+  [[nodiscard]] std::uint32_t ring_rows() const {
+    return ring_window_ + ubatch_;
+  }
   /// How a K or V row is stored. Set from `INKLING_KV_CACHE_TYPE` by
   /// `Create`, before any state is declared, and fixed for the Engine.
   [[nodiscard]] KvCacheType kv_cache_type() const { return kv_cache_type_; }
@@ -270,7 +273,7 @@ public:
   /// (up to 63 copied ones).
   static constexpr std::size_t kMaxVerifyRows = 64;
   /// Rows of a verification step of several sessions, in all.
-  static constexpr std::size_t kMaxBatchVerifyRows = 16;
+  static constexpr std::size_t kMaxBatchVerifyRows = 32;
   /// One decode step (one token each) for up to 8 distinct sessions under a
   /// single lock. The runner's `AdvanceBatch` calls it. M3: one graph launch
   /// reads the weights once for all tokens (GEMV -> small GEMM over the tokens,
@@ -352,6 +355,8 @@ public:
   /// position).
   [[nodiscard]] bool AttachDrafter(const std::string& path, std::string* error);
   [[nodiscard]] bool has_drafter() const;
+  /// The attached drafter (null without one).
+  [[nodiscard]] const Drafter* drafter() const;
   [[nodiscard]] bool DraftReady(const Session& s) const;
   int Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
               float* confidence = nullptr, const Drafter::More& more = {},
@@ -390,7 +395,8 @@ private:
     mem::StateDeclaration state{Session::kKvMarginRows};
     std::array<mem::StateBufferId, 48> k{}, v{}, conv{};
     mem::StateBufferId table{};
-    std::array<mem::StateBufferId, 3> dk{}, dv{};  // with a drafter
+    std::array<mem::StateBufferId, Drafter::kMaxLayers> dk{},
+        dv{};  // with a drafter
     mem::StateBufferId df{};
     mem::StateBufferId logits{};
   };
@@ -406,6 +412,7 @@ private:
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
   KvCacheType kv_cache_type_ = KvCacheType::kF16;
+  std::uint32_t ring_window_ = 1024;
   Tap tap_;
   std::mutex mutex_;
 };

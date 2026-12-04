@@ -151,12 +151,12 @@ quality; successful optimizations become the default, without extra switches.
 - Fork-only models live entirely under their own `src/models/<model>/`
   directory. When a fork model needs a change in an upstream file, keep the
   change minimal and record it in [FORK.md](FORK.md).
-- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
+- Follow [src/AGENTS.md](src/AGENTS.md) for where code goes and the layout rules CI enforces.
+- Follow [src/platform/ffi/rust_bundle/AGENTS.md](src/platform/ffi/rust_bundle/AGENTS.md) for Rust components.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
-  [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their
-  definitions when reviewing or changing behavior, and keep reference fixtures
-  independent.
+  [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their definitions
+  when reviewing or changing behavior, and keep reference fixtures independent.
 - The K/V row codec contract is [docs/kv-codec.md](docs/kv-codec.md). A model
   that stores a cache row at a narrower format follows it, and its device path
   is checked against the host codec byte for byte.
@@ -166,7 +166,7 @@ quality; successful optimizations become the default, without extra switches.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing
   documentation. Each `CLAUDE.md` is a symlink to the `AGENTS.md` beside it, so
   editing one edits the other; do not replace a link with a copy.
-- Put Windows-specific code in `src/core/platform/`: one leaf per OS facility
+- Put Windows-specific code in `src/platform/os/`: one leaf per OS facility
   (files, pages, sockets), whose sources may branch on `_WIN32` or split into
   `<leaf>_posix.cpp`/`<leaf>_windows.cpp` selected in CMake. Outside it and
   vendored code, call the leaf, with no `windows.h` or `_WIN32`/`_MSC_VER`

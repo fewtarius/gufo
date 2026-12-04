@@ -45,7 +45,7 @@
 #include "src/models/laguna/chat_template.hpp"
 #include "src/models/laguna/gpu/engine.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/testing/compare/logit_comparator.hpp"
+#include "src/tooling/logit_compare/logit_comparator.hpp"
 
 namespace gufo::models::laguna {
 namespace {

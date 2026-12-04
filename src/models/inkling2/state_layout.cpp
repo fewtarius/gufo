@@ -13,16 +13,29 @@
 
 namespace gufo::models::inkling2 {
 
+DraftShape DraftShape::Of(const Drafter* drafter) {
+  DraftShape d;
+  if (drafter == nullptr)
+    return d;
+  d.layers = static_cast<std::uint32_t>(drafter->layers());
+  d.window = drafter->window_rows();
+  for (std::uint32_t l = 0; l < d.layers; ++l)
+    d.global[l] = !drafter->window_layer(static_cast<int>(l));
+  return d;
+}
+
 StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
-                         bool drafter, std::size_t kv_row_bytes)
+                         DraftShape drafter, std::size_t kv_row_bytes)
     : ring_rows_(ring_rows),
       logits_bytes_(std::size_t{c.n_vocab_text} * 4),
       vocab_(c.n_vocab_text),
       kv_row_bytes_(kv_row_bytes),
-      drafter_(drafter) {
-  if (ring_rows < kWindowRows + kRowsPerChunk - 1)
+      drafter_(drafter.layers > 0) {
+  if (ring_rows < std::max(kWindowRows, drafter.window) + kRowsPerChunk - 1 ||
+      drafter.layers > kMaxDraftLayers)
     throw std::invalid_argument(
         "inkling2: sliding-window ring smaller than a checkpoint keeps");
+  cache::Rows window = kWindowRows;
   const auto add = [&](Part part, cache::ComponentKind kind, std::size_t row,
                        std::size_t state, std::uint32_t visit, bool global) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);
@@ -33,7 +46,7 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
     d.row_bytes = row;
     d.rows_per_chunk = row ? kRowsPerChunk : 0;
     d.state_bytes = state;
-    d.window_rows = kind == cache::ComponentKind::kWindowRows ? kWindowRows : 0;
+    d.window_rows = kind == cache::ComponentKind::kWindowRows ? window : 0;
     components_.push_back({d, part, visit, global});
   };
   add(Part::kMeta, cache::ComponentKind::kPrivateState, 0, kMetaBytes, 0,
@@ -49,11 +62,12 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
     add(Part::kKey, kind, kv_row_bytes, 0, v, global);
     add(Part::kValue, kind, kv_row_bytes, 0, v, global);
   }
-  if (drafter) {
+  if (drafter_) {
     add(Part::kDraftF, cache::ComponentKind::kPrivateState, 0, kDraftFBytes, 0,
         false);
-    for (std::uint32_t l = 0; l < kDraftLayers; ++l) {
-      const bool global = !Drafter::WindowLayer(static_cast<int>(l));
+    window = drafter.window;
+    for (std::uint32_t l = 0; l < drafter.layers; ++l) {
+      const bool global = drafter.global[l];
       const auto kind = global ? cache::ComponentKind::kAppendRows
                                : cache::ComponentKind::kWindowRows;
       // The drafter's context is f16 whatever the target cache format is.
@@ -142,14 +156,13 @@ SessionStateAccess::Stream SessionStateAccess::RowStream(const Session& s,
                                                          bool value) {
   if (visit >= kVisits) {
     const std::uint32_t l = visit - kVisits;
-    if (l >= kDraftLayers || s.draft_.k[l] == nullptr)
+    if (l >= kMaxDraftLayers || s.draft_.k[l] == nullptr)
       throw std::invalid_argument("inkling2: no drafter layer for the visit");
     // The drafter's own context stays f16 whatever the target cache format is:
     // its store and attention kernels are separate from the target's and hold
     // only 3 layers, so packing them would add a path for little gain.
     return {value ? s.draft_.v[l] : s.draft_.k[l], s.draft_.cap[l],
-            !Drafter::WindowLayer(static_cast<int>(l)),
-            KvRowBytes(KvCacheType::kF16)};
+            !s.draft_.window[l], KvRowBytes(KvCacheType::kF16)};
   }
   const auto& sl = s.slots_.at(visit);
   return {value ? sl.v : sl.k, sl.rows, sl.global, s.kv_row_bytes_};

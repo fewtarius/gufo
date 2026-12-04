@@ -4,7 +4,7 @@
 // stores each value as a binary16; q8_0 stores each group of 32 values as one
 // binary16 scale and 32 signed codes, which is 53.125% of the F16 bytes. The
 // format and the numeric rules that let attention read a packed row back are
-// the shared codec's: see docs/kv-codec.md and src/core/kv_codec/.
+// the shared codec's: see docs/kv-codec.md and src/runtime/quant/kv_codec/.
 //
 // Flash-Next keeps K/V for every full-attention layer of every token, so the
 // cache is the part of a session that grows with the context: 12 full-attention

@@ -2,8 +2,8 @@
 //
 // The layout matches the host codec's BlockQ8_0 exactly: one binary16 scale
 // followed by 32 signed codes, 34 bytes per block, no inter-block padding.
-// The device primitives live in src/core/kv_codec/kv_q8_device.hpp so the
-// numeric contract has one home; this header keeps the Laguna spelling.
+// The device primitives live in src/runtime/quant/kv_codec/kv_q8_device.hpp so
+// the numeric contract has one home; this header keeps the Laguna spelling.
 //
 // See docs/kv-codec.md.
 #ifndef GUFO_MODELS_LAGUNA_GPU_KERNELS_KV_Q8_HPP_

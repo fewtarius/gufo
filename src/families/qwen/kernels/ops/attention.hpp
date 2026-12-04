@@ -5,9 +5,9 @@
 #include <cstdint>
 #include <span>
 
-#include "src/core/gguf_reader.hpp"
 #include "src/families/qwen/hip_common/execution_policy.hpp"
 #include "src/families/qwen/hip_common/rope.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>

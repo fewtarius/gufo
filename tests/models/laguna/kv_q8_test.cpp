@@ -1,8 +1,8 @@
 // Checks the Laguna q8_0 KV path against the host codec.
 //
 // The device store kernel and the device dequantizer have to agree with
-// src/core/kv_codec exactly: the store kernel writes the packed bytes the
-// host would write, and the dequantizer reconstructs what the host would
+// src/runtime/quant/kv_codec exactly: the store kernel writes the packed bytes
+// the host would write, and the dequantizer reconstructs what the host would
 // reconstruct. Any difference is a numeric divergence that would show up
 // as a model output change nobody could explain.
 #include "src/models/laguna/gpu/kernels/kv_q8.hpp"
@@ -19,8 +19,8 @@
 #include <random>
 #include <vector>
 
-#include "src/core/kv_codec/codec.hpp"
 #include "src/models/laguna/gpu/kernels/kernels.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 
 namespace {
 

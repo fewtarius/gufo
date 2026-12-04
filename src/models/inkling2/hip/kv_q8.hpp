@@ -1,8 +1,8 @@
 // Device-side q8_0 K/V access for the Inkling 2 Mini attention paths.
 //
-// The numerics live in src/core/kv_codec/kv_q8_device.hpp so the contract has
-// one home for every model; this header only does Inkling's addressing and
-// forwards to them.
+// The numerics live in src/runtime/quant/kv_codec/kv_q8_device.hpp so the
+// contract has one home for every model; this header only does Inkling's
+// addressing and forwards to them.
 //
 // A K or V plane holds one row per (visit, position). Row `row` starts at
 // element `row * kKvRowElements`, and within a row key-value head `kvh`

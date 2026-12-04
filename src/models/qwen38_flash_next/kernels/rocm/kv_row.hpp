@@ -7,8 +7,9 @@
 // element decides the block. Both formats are read through this header so the
 // attention kernels differ in one `if constexpr` and nowhere else.
 //
-// The numerics live in src/core/kv_codec/kv_q8_device.hpp so the contract has
-// one home for every model; this header only does Flash-Next's addressing.
+// The numerics live in src/runtime/quant/kv_codec/kv_q8_device.hpp so the
+// contract has one home for every model; this header only does Flash-Next's
+// addressing.
 //
 // Every group load here takes an offset that is a multiple of 8 and therefore
 // inside one 32-element block: heads start at `kvh * 256`, the lane offsets

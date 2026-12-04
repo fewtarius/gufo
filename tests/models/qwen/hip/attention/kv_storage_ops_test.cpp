@@ -11,16 +11,16 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "src/core/hip/hip_utils.hpp"
-#include "src/core/kv_codec/codec.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/families/qwen/kernels/ops/kv.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/runtime/hip/hip_utils.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
-#include "tests/testing/test_common.hpp"
+#include "tests/support/test_common.hpp"
 
 namespace {
 

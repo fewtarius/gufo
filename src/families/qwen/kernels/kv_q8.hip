@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/kv_codec/kv_q8_device.hpp"
+#include "src/runtime/quant/kv_codec/kv_q8_device.hpp"
 #include "src/families/qwen/kernels/kv_q8.hpp"
 #include "src/families/qwen/kernels/ops/kv.hpp"
 

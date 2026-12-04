@@ -5,7 +5,7 @@
 // values as one binary16 scale and 32 signed codes, which is 53.125% of the
 // F16 bytes. The format and the numeric rules that let attention read a packed
 // row back are the shared codec's: see docs/kv-codec.md and
-// src/core/kv_codec/.
+// src/runtime/quant/kv_codec/.
 //
 // Inkling holds K/V for all 48 visits of every token (8 global visits that keep
 // the whole history and 40 sliding-window visits that keep 1024 rows), so the

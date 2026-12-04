@@ -1,3 +1,3 @@
 #pragma once
 
-#include "src/core/hip/profile.hpp"
+#include "src/runtime/hip/profile.hpp"

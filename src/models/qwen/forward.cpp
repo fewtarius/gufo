@@ -27,7 +27,7 @@ namespace {
 
 const void* QuantizedRow(const QwenTensorRef& tensor, std::size_t row,
                          std::size_t columns) noexcept {
-  const std::size_t row_bytes = quant::QuantizedRowBytes(tensor.type, columns);
+  const std::size_t row_bytes = core::QuantizedRowBytes(tensor.type, columns);
   if (row_bytes == 0) {
     return nullptr;
   }
@@ -38,8 +38,7 @@ const void* QuantizedRow(const QwenTensorRef& tensor, std::size_t row,
 /// quantized tensor.
 QwenTensorRef ExpertSlice(const QwenTensorRef& stacked, std::size_t expert,
                           std::size_t rows, std::size_t cols) noexcept {
-  const std::size_t stride =
-      quant::QuantizedRowBytes(stacked.type, cols) * rows;
+  const std::size_t stride = core::QuantizedRowBytes(stacked.type, cols) * rows;
   return {.data = static_cast<const std::uint8_t*>(stacked.data) +
                   (expert * stride),
           .type = stacked.type,
@@ -143,7 +142,7 @@ void ForwardEmbedding(std::uint32_t token_id, const QwenTensorRef& token_embd,
         std::memcpy(&f, &u32, sizeof(float));
         hidden_out[i] = f;
       }
-    } else if (quant::QuantizedRowBytes(token_embd.type, hidden_size) != 0) {
+    } else if (core::QuantizedRowBytes(token_embd.type, hidden_size) != 0) {
       const void* row = QuantizedRow(token_embd, token_id, hidden_size);
       quant::Dequantize(token_embd.type, row, hidden_out.data(), hidden_size);
     }

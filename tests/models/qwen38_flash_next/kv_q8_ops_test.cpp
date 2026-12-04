@@ -24,10 +24,10 @@
 #include <string>
 #include <vector>
 
-#include "src/core/kv_codec/codec.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kv_format.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace codec = gufo::core::kv_codec;

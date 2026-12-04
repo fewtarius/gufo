@@ -1,7 +1,7 @@
 // Checks the Inkling 2 q8_0 KV path against the host codec.
 //
 // The store helpers the attention kernels use and the loaders they read back
-// with have to agree with src/core/kv_codec exactly: the store writes the
+// with have to agree with src/runtime/quant/kv_codec exactly: the store writes the
 // packed bytes the host would write, and the loader reconstructs what the host
 // would reconstruct. Any difference is a numeric divergence that would show up
 // as a model output change nobody could explain.
@@ -27,7 +27,7 @@
 #include <random>
 #include <vector>
 
-#include "src/core/kv_codec/codec.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 #include "src/models/inkling2/hip/kv_q8.hpp"
 
 #define HIP_CHECK(call)                                                  \

@@ -6,7 +6,7 @@
 of F16. One binary16 scale and 32 signed codes per 32 elements: a row keeps
 **53.125%** of its F16 bytes. The format and the numeric contract are in
 [../../../kv-codec.md](../../../kv-codec.md); the codec itself is
-model-agnostic and lives in `src/core/kv_codec/`.
+model-agnostic and lives in `src/runtime/quant/kv_codec/`.
 
 Flash-Next is a second Qwen extension, so it reads the same variable the
 Qwen3.5/3.8 runner does. One process's environment selects one format for the

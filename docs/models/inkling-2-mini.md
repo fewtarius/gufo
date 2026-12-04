@@ -23,14 +23,11 @@ gufo serve llm --model inkling-2-mini
 ```
 
 Pass `--mmproj PATH` to accept images. Without `--context`, a session gets the
-largest context the device holds, up to the model's native 1,048,576 tokens.
-State for the eight full-attention visits takes 17 KiB per token in q8_0 K/V,
-mapped only as a conversation grows, so the native window is a claim about the
-model and not about the device: a 24 GiB APU with the weights resident serves
-155,648 tokens and reports
-`event=context_clamped native=1048576 context=155648`. `--context` is taken as
-given: a window the device cannot back is refused with the reason, never
-quietly reduced.
+largest context the device holds, up to the model's native 1,048,576 tokens:
+the eight full-attention visits take 17 KiB per token in q8_0 K/V, mapped as a
+conversation grows. A 24 GiB APU with the weights resident serves 155,648
+tokens and reports `event=context_clamped`. `--context` is taken as given; a
+window the device cannot back is refused with the reason.
 
 ## Decoding modes
 
@@ -114,10 +111,9 @@ compared with llama.cpp's HIP backend on the same weights:
 | Decode, 8 users, in total | 189.7 tokens/s | 68.3 tokens/s |
 
 llama.cpp can't load the DFlash2 drafter yet. As of November 30, on eight chat
-prompts with the DFlash2 Q4_K_M drafter, one user decodes 91.8 tokens/s (AR
-52.3) and 8 users 148 in total (AR 117).
-`INKLING_KV_CACHE_TYPE=q8_0` holds each K/V row in 53% of its F16 bytes, so a
-long context fits ([q8_0 K/V](../internal/models/inkling-2-mini/KV-Q8.md)).
+prompts with it, one user decodes 91.8 tokens/s (AR 52.3) and 8 users 148 in
+total (AR 117). `INKLING_KV_CACHE_TYPE=q8_0` halves the K/V rows: see
+[q8_0 K/V](../internal/models/inkling-2-mini/KV-Q8.md).
 
 The [benchmarks](../internal/models/inkling-2-mini/BENCHMARKS.md) give every
 measurement, and the [quality report](../internal/models/inkling-2-mini/QUALITY.md)

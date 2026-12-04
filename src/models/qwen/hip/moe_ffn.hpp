@@ -9,6 +9,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+
 namespace gufo::hip {
 
 /// The mixture-of-experts feed-forward for one token.
@@ -43,6 +45,56 @@ void MoeFfnBatch(const models::QwenLayerWeights& layer,
                  const core::ModelConfig& config, const QwenMoeScratch& scratch,
                  std::size_t rows, const float* x, float* out,
                  hipStream_t stream, hipblasHandle_t blas = nullptr);
+
+/// One gated routed projection: the gate and up of each selected expert in a
+/// single pass over the token's input. `rows` is the gate weight's row count,
+/// `k` the input width, `tokens` the run length. Returns non-zero when the
+/// format has no gated kernel, which is what `GatedRouteSupported` decides.
+inline int LaunchGatedMoe(core::GgmlType type, const void* gate, const void* up,
+                          const float* x, const std::int32_t* ids, float* out,
+                          int rows, int k, int tokens, int experts, int used,
+                          hipStream_t stream) {
+  return qfn_mmq_moe_gated_vec(static_cast<int>(type), gate, up, x, ids, out,
+                               rows, k, tokens, experts, used, stream);
+}
+
+/// One down projection through the vector route: one slot row per token and
+/// one expert per row, launched a tile at a time by the caller.
+inline int LaunchDownVectorMoe(core::GgmlType type, const void* weights,
+                               const float* x, const std::int32_t* ids,
+                               float* out, int rows, int k, int tokens,
+                               int experts, int used, hipStream_t stream) {
+  return qfn_mmq_moe_vec(static_cast<int>(type), weights, x, ids, out, rows, k,
+                         tokens, experts, used, stream, nullptr, nullptr);
+}
+
+/// One down projection through the grouped matrix route. Returns non-zero
+/// when the format has no matrix kernel, which is what `DownMatrixSupported`
+/// decides.
+inline int LaunchMatrixMoe(core::GgmlType type, const void* weights,
+                           const float* x, const std::int32_t* ids, float* out,
+                           int rows, int k, int tokens, int experts, int used,
+                           hipStream_t stream) {
+  switch (type) {
+    case core::GgmlType::kQ4_K:
+      return qfn_mmq_q4_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                  experts, used, stream);
+    case core::GgmlType::kQ5_K:
+      return qfn_mmq_q5_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                  experts, used, stream);
+    case core::GgmlType::kQ5_1:
+      return qfn_mmq_q5_1_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                  experts, used, stream);
+    case core::GgmlType::kQ6_K:
+      return qfn_mmq_q6_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                  experts, used, stream);
+    case core::GgmlType::kQ8_0:
+      return qfn_mmq_q8_0_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                  experts, used, stream);
+    default:
+      return -1;
+  }
+}
 
 /// Runs every layer's expert kernels once outside a graph capture, so the
 /// matrix library's workspace pool is sized before the decode graph is

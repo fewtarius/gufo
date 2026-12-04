@@ -12,6 +12,8 @@
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/ops/moe.hpp"
 #include "src/families/qwen/kernels/ops/swiglu.hpp"
+#include "src/models/qwen/hip/moe_route.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq_limits.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace gufo::hip {
@@ -51,15 +53,14 @@ void MoeFfnToken(const models::QwenLayerWeights& layer,
 
   // The routed experts: the gate and up of each selected expert, then its
   // down projection.
-  if (qfn_mmq_moe_gated_vec(static_cast<int>(layer.ffn_gate_exps.type),
-                            layer.ffn_gate_exps.data, layer.ffn_up_exps.data, x,
-                            ids, act, ff, hidden, 1, experts, used,
-                            stream) != 0) {
+  if (LaunchGatedMoe(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data,
+                     layer.ffn_up_exps.data, x, ids, act, ff, hidden, 1,
+                     experts, used, stream) != 0) {
     throw std::runtime_error("qwen35moe expert gate/up projection failed");
   }
-  if (qfn_mmq_moe_vec(static_cast<int>(layer.ffn_down_exps.type),
-                      layer.ffn_down_exps.data, act, ids, down_out, hidden, ff,
-                      used, experts, 1, stream, nullptr, nullptr) != 0) {
+  if (LaunchDownVectorMoe(layer.ffn_down_exps.type, layer.ffn_down_exps.data,
+                          act, ids, down_out, hidden, ff, used, experts, 1,
+                          stream) != 0) {
     throw std::runtime_error("qwen35moe expert down projection failed");
   }
 
@@ -78,71 +79,21 @@ void MoeFfnToken(const models::QwenLayerWeights& layer,
 
 namespace {
 
-/// The most tokens one gated routed projection takes at a time. Q4_K shares
-/// each weight row across a group of rows; the other formats the projection
-/// accepts stop lower. Zero means the format has no batched route at all.
-/// These mirror the row limits the routed kernel enforces on itself.
-[[nodiscard]] std::size_t GatedRouteRows(core::GgmlType type) noexcept {
-  switch (type) {
-    case core::GgmlType::kQ4_K:
-      return 64;
-    case core::GgmlType::kQ5_K:
-    case core::GgmlType::kQ8_0:
-      return 8;
-    default:
-      return 0;
-  }
-}
+// The row limits above are the routed kernel's own. If either side moves,
+// this fails to compile rather than at a prefill.
+static_assert(GatedRouteRows(core::GgmlType::kQ4_K) == MMVQ_MAX_ROUTED_BATCH,
+              "the Q4_K gated route is the kernel's wide row limit");
+static_assert(GatedRouteRows(core::GgmlType::kQ5_K) == MMVQ_MAX_BATCH_SIZE,
+              "the Q5_K gated route is the kernel's narrow row limit");
+static_assert(GatedRouteRows(core::GgmlType::kQ8_0) == MMVQ_MAX_BATCH_SIZE,
+              "the Q8_0 gated route is the kernel's narrow row limit");
 
-/// The down projection's grouped matrix route, which shares one gather and
-/// one tiled activation quantization across all of an expert's tokens. The
-/// formats below are the ones its kernel instantiates; anything else keeps
-/// the vector route.
-[[nodiscard]] bool DownMatrixSupported(core::GgmlType type) noexcept {
-  return type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K ||
-         type == core::GgmlType::kQ5_1 || type == core::GgmlType::kQ6_K ||
-         type == core::GgmlType::kQ8_0;
-}
-
-/// Below this many tokens the grouped matrix route cannot fill the device and
-/// the vector route's per-expert grouping wins. It is a floor on work, not a
-/// correctness bound: both routes compute the same projection.
-constexpr std::size_t kMatrixRouteRows = 16;
-
-/// True when the gate and up projections both have a grouped matrix route and
-/// share a shape, which is what lets one activation buffer feed both. The
-/// formats are held to Q4_K because that is what this geometry is verified
-/// for; the dispatch itself would take the others.
-[[nodiscard]] bool PairMatrixSupported(
+/// True when the gate and up projections can share one activation buffer.
+[[nodiscard]] bool PairSharesOnePass(
     const models::QwenLayerWeights& layer) noexcept {
-  return layer.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
-         layer.ffn_up_exps.type == core::GgmlType::kQ4_K &&
-         layer.ffn_gate_exps.num_elements == layer.ffn_up_exps.num_elements;
-}
-
-/// Dispatches the routed projections' grouped matrix route by weight format.
-int LaunchMatrixMoe(core::GgmlType type, const void* w, const float* x,
-                    const std::int32_t* ids, float* out, int m, int k,
-                    int tokens, int experts, int used, hipStream_t stream) {
-  switch (type) {
-    case core::GgmlType::kQ4_K:
-      return qfn_mmq_q4_K_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
-                                  stream);
-    case core::GgmlType::kQ5_K:
-      return qfn_mmq_q5_K_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
-                                  stream);
-    case core::GgmlType::kQ5_1:
-      return qfn_mmq_q5_1_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
-                                  stream);
-    case core::GgmlType::kQ6_K:
-      return qfn_mmq_q6_K_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
-                                  stream);
-    case core::GgmlType::kQ8_0:
-      return qfn_mmq_q8_0_moe_raw(w, x, ids, out, m, k, tokens, experts, used,
-                                  stream);
-    default:
-      return -1;
-  }
+  return PairMatrixSupported(layer.ffn_gate_exps.type, layer.ffn_up_exps.type,
+                             layer.ffn_gate_exps.num_elements,
+                             layer.ffn_up_exps.num_elements);
 }
 
 /// Column-tile width for the routed expert GEMMs: the smallest tile at or above
@@ -315,8 +266,7 @@ void MoeFfnBatch(const models::QwenLayerWeights& layer,
   const std::size_t tile_rows = GatedRouteRows(layer.ffn_gate_exps.type);
   SetRoutedHints(rows, used, experts);
   const bool pair_matrix = rows >= kMatrixRouteRows &&
-                           PairMatrixSupported(layer) &&
-                           !scratch.up_out.empty();
+                           PairSharesOnePass(layer) && !scratch.up_out.empty();
   if (pair_matrix) {
     if (LaunchMatrixMoe(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data, x,
                         scratch.ids.data(), scratch.act.data(),
@@ -336,14 +286,13 @@ void MoeFfnBatch(const models::QwenLayerWeights& layer,
   } else {
     for (std::size_t begin = 0; begin < rows; begin += tile_rows) {
       const std::size_t count = std::min(tile_rows, rows - begin);
-      if (qfn_mmq_moe_gated_vec(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              x + begin * hidden, scratch.ids.data() + begin * used,
-              scratch.routed_act.data() + begin * used * ff,
-              static_cast<int>(ff), static_cast<int>(hidden),
-              static_cast<int>(count), static_cast<int>(experts),
-              static_cast<int>(used), stream) != 0) {
+      if (LaunchGatedMoe(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data,
+                         layer.ffn_up_exps.data, x + begin * hidden,
+                         scratch.ids.data() + begin * used,
+                         scratch.routed_act.data() + begin * used * ff,
+                         static_cast<int>(ff), static_cast<int>(hidden),
+                         static_cast<int>(count), static_cast<int>(experts),
+                         static_cast<int>(used), stream) != 0) {
         throw std::runtime_error("qwen35moe batched expert gate/up failed");
       }
     }
@@ -371,15 +320,14 @@ void MoeFfnBatch(const models::QwenLayerWeights& layer,
   } else {
     for (std::size_t begin = 0; begin < rows; begin += tile_rows) {
       const std::size_t count = std::min(tile_rows, rows - begin);
-      if (qfn_mmq_moe_vec(static_cast<int>(layer.ffn_down_exps.type),
-                          layer.ffn_down_exps.data,
-                          scratch.routed_act.data() + begin * used * ff,
-                          scratch.ids.data() + begin * used,
-                          scratch.down_out.data() + begin * used * hidden,
-                          static_cast<int>(hidden), static_cast<int>(ff),
-                          static_cast<int>(count * used),
-                          static_cast<int>(experts), 1, stream, nullptr,
-                          nullptr) != 0) {
+      if (LaunchDownVectorMoe(layer.ffn_down_exps.type,
+                              layer.ffn_down_exps.data,
+                              scratch.routed_act.data() + begin * used * ff,
+                              scratch.ids.data() + begin * used,
+                              scratch.down_out.data() + begin * used * hidden,
+                              static_cast<int>(hidden), static_cast<int>(ff),
+                              static_cast<int>(count * used),
+                              static_cast<int>(experts), 1, stream) != 0) {
         throw std::runtime_error("qwen35moe batched expert down failed");
       }
     }
@@ -426,14 +374,14 @@ void WarmMoeDecode(const models::QwenModelWeights& weights,
   HIP_CHECK(hipMemsetAsync(scratch.ids.data(), 0,
                            scratch.ids.size() * sizeof(std::int32_t), stream));
   for (const auto& layer : weights.layers) {
-    (void)qfn_mmq_moe_gated_vec(
-        static_cast<int>(layer.ffn_gate_exps.type), layer.ffn_gate_exps.data,
-        layer.ffn_up_exps.data, x, scratch.ids.data(), scratch.act.data(), ff,
-        hidden, 1, experts, used, stream);
-    (void)qfn_mmq_moe_vec(static_cast<int>(layer.ffn_down_exps.type),
-                          layer.ffn_down_exps.data, scratch.act.data(),
-                          scratch.ids.data(), scratch.down_out.data(), hidden,
-                          ff, used, experts, 1, stream, nullptr, nullptr);
+    (void)LaunchGatedMoe(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data,
+                         layer.ffn_up_exps.data, x, scratch.ids.data(),
+                         scratch.act.data(), ff, hidden, 1, experts, used,
+                         stream);
+    (void)LaunchDownVectorMoe(layer.ffn_down_exps.type,
+                              layer.ffn_down_exps.data, scratch.act.data(),
+                              scratch.ids.data(), scratch.down_out.data(),
+                              hidden, ff, used, experts, 1, stream);
   }
   HIP_CHECK(hipStreamSynchronize(stream));
 }

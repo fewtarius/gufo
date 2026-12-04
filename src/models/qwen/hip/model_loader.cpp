@@ -18,6 +18,7 @@
 
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/moe_route.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -407,6 +408,28 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
       *error_msg = "A Qwen tensor does not belong to any mapped GGUF shard";
     }
     return nullptr;
+  }
+
+  // A routed layer whose expert formats have no projection would throw on its
+  // first prefill. Refuse it while the model is being opened.
+  if (weights_opt->config.IsMoe()) {
+    for (std::size_t index = 0; index < weights_opt->layers.size(); ++index) {
+      const auto& layer = weights_opt->layers[index];
+      if (layer.ffn_gate_exps.data == nullptr) {
+        continue;
+      }
+      const auto problem = MoeRouteProblem(MoeRouteFormats{
+          layer.ffn_gate_exps.type, layer.ffn_up_exps.type,
+          layer.ffn_down_exps.type, layer.ffn_gate_exps.num_elements,
+          layer.ffn_up_exps.num_elements});
+      if (!problem.empty()) {
+        ReleaseWeightRegions(weight_regions);
+        if (error_msg != nullptr) {
+          *error_msg = "layer " + std::to_string(index) + ": " + problem;
+        }
+        return nullptr;
+      }
+    }
   }
 
   std::shared_ptr<const tokenization::QwenTokenizer> shared_tokenizer(

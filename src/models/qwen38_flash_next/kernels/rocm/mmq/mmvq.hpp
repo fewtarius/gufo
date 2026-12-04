@@ -1,8 +1,6 @@
 #pragma once
 #include "common.hpp"
-
-constexpr int MMVQ_MAX_BATCH_SIZE = 8;
-constexpr int MMVQ_MAX_ROUTED_BATCH = 64;
+#include "mmvq_limits.hpp"
 
 // Resolve the first dense decode function before serving; launches no work.
 int prepare_q8_decode();

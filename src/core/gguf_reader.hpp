@@ -2,6 +2,7 @@
 #define GUFO_CORE_GGUF_READER_HPP_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -47,6 +48,23 @@ enum class GgmlType : std::uint16_t {
   kI32 = 26,
   kIQ1_M = 29,
   kBF16 = 30,
+};
+
+/// Every storage type a GGUF file can name.
+///
+/// A new enumerator goes here and in `ToString`. Anything that decides which
+/// formats a provider can run iterates this list, so a format missing from it
+/// is a format no check covers.
+inline constexpr std::array<GgmlType, 25> kGgmlTypes = {
+    GgmlType::kF32,    GgmlType::kF16,     GgmlType::kQ4_0,
+    GgmlType::kQ4_1,   GgmlType::kQ5_0,    GgmlType::kQ5_1,
+    GgmlType::kQ8_0,   GgmlType::kQ8_1,    GgmlType::kQ2_K,
+    GgmlType::kQ3_K,   GgmlType::kQ4_K,    GgmlType::kQ5_K,
+    GgmlType::kQ6_K,   GgmlType::kQ8_K,    GgmlType::kIQ2_XXS,
+    GgmlType::kIQ2_XS, GgmlType::kIQ3_XXS, GgmlType::kIQ1_S,
+    GgmlType::kIQ4_NL, GgmlType::kIQ3_S,   GgmlType::kIQ2_S,
+    GgmlType::kIQ4_XS, GgmlType::kI32,     GgmlType::kIQ1_M,
+    GgmlType::kBF16,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {

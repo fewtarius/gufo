@@ -193,8 +193,14 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
+  // Both drafters copy head rows in the Q8_0 layout (draft tables, DFlash2
+  // verification); without one the Q6_K rows serve inference and the Q8_0
+  // copy is bytes nothing reads.
+  const bool keep_q8_head =
+      m->mtp_weights_ != nullptr || !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, error_msg);
+                                         *m->source_, keep_q8_head,
+                                         error_msg);
   if (!m->device_) {
     return nullptr;
   }

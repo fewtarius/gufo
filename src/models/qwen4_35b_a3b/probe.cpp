@@ -28,9 +28,14 @@ bool ProbeQwen4Gguf(const core::GgufReader& reader) {
   const auto trunk_layers = *block_count - nextn_layers;
   // Check only canonical weights bound by ModelWeights::Bind. Appended MTP
   // layers and unrelated tensors are not loaded as part of the trunk.
-  static constexpr std::array<core::GgmlType, 5> kExpertFormats = {
-      core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
-      core::GgmlType::kQ5_1, core::GgmlType::kQ8_0};
+  // The routed kernels decode Q4_K, Q5_K, Q5_1 and Q8_0. Q6_K and IQ4_XS are
+  // re-encoded at upload (DeviceModel::Projection): Q6_K as Q8_0, IQ4_XS as
+  // Q4_K, within a tenth of its own bit rate. Unsloth's UD uploads put IQ4_XS
+  // on the first expert layers of a 4-bit file, so refusing it refuses the
+  // whole file.
+  static constexpr std::array<core::GgmlType, 6> kExpertFormats = {
+      core::GgmlType::kQ4_K,  core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
+      core::GgmlType::kQ5_1, core::GgmlType::kQ8_0, core::GgmlType::kIQ4_XS};
   for (const auto& tensor : reader.GetTensors()) {
     auto name = tensor.name;
     if (!name.starts_with("blk.")) {

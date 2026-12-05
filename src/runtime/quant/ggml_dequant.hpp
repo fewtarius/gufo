@@ -180,6 +180,12 @@ void DequantizeIQ1_M(const void* src, float* dst, std::size_t k);
 [[nodiscard]] bool DequantizeRow(core::GgmlType type, const void* src,
                                  float* dst, std::size_t k);
 
+/// Quantizes `k` values (a multiple of 256) to Q4_K blocks with ggml's
+/// quantize_row_q4_K_ref arithmetic, including its weighted search for each
+/// sub-block's scale and minimum. `dst` holds k / 256 blocks of 144 bytes.
+/// The result depends only on the input values.
+void QuantizeQ4_K(const float* src, void* dst, std::size_t k);
+
 /// Returns the 512-entry IQ3_S grid table (each entry packs four uint8
 /// magnitudes).
 [[nodiscard]] const std::uint32_t* Iq3sGrid() noexcept;

@@ -478,6 +478,55 @@ void TestModelRows(const std::filesystem::path& model_path) {
                5120, kQ6Samples, 0.5780322588980198);
 }
 
+/// The IQ4_XS -> Q4_K re-encode an unsloth UD upload performs on its routed
+/// experts: the decoded values survive Q4_K at Q4_K's own precision, and the
+/// encode depends only on the input.
+void TestQ4_KReencode() {
+  constexpr std::size_t kBlocks = 64;
+  constexpr std::size_t kElements = kBlocks * kBlockElements;
+  constexpr std::size_t kIq4XsBytes = 136;
+  // Every scale nibble and every code nibble present, with a usable F16 scale
+  // in each block (the layout is opaque here, the dequantizer owns it).
+  std::vector<std::uint8_t> iq4xs(kBlocks * kIq4XsBytes);
+  for (std::size_t i = 0; i < iq4xs.size(); ++i) {
+    iq4xs[i] = static_cast<std::uint8_t>((i * 37) + 11);
+  }
+  for (std::size_t b = 0; b < kBlocks; ++b) {
+    iq4xs[b * kIq4XsBytes] = 0x66;      // F16 0x2E66, about 0.1
+    iq4xs[b * kIq4XsBytes + 1] = 0x2E;
+  }
+  std::vector<float> decoded(kElements);
+  gufo::quant::DequantizeIQ4_XS(iq4xs.data(), decoded.data(), kElements);
+
+  std::vector<std::uint8_t> encoded(kBlocks * 144);
+  gufo::quant::QuantizeQ4_K(decoded.data(), encoded.data(), kElements);
+  std::vector<std::uint8_t> again(kBlocks * 144);
+  gufo::quant::QuantizeQ4_K(decoded.data(), again.data(), kElements);
+  if (encoded != again) {
+    std::cerr << "Q4_K re-encode is not deterministic\n";
+    std::exit(1);
+  }
+
+  std::vector<float> requantized(kElements);
+  gufo::quant::DequantizeQ4_K(encoded.data(), requantized.data(), kElements);
+  double error = 0.0;
+  double signal = 0.0;
+  for (std::size_t i = 0; i < kElements; ++i) {
+    const double diff = static_cast<double>(requantized[i]) - decoded[i];
+    error += diff * diff;
+    signal += static_cast<double>(decoded[i]) * decoded[i];
+  }
+  const double relative = std::sqrt(error / signal);
+  // These bytes carry every code and the widest scales the format allows, so
+  // this is the loosest input a real expert row can produce: 0.059 measured.
+  // A broken encoder (scale packing, nibble order, d/dmin) lands far above it.
+  if (!(relative < 0.12)) {
+    std::cerr << "IQ4_XS -> Q4_K re-encode moved the values: relative RMS "
+              << relative << '\n';
+    std::exit(1);
+  }
+}
+
 /// Deterministic pseudo-random blocks of every block format, with sane F16
 /// scales patched in; the expected FNV-1a hashes of the dequantized F32 bits
 /// come from gguf-py's independent NumPy dequantizers
@@ -591,6 +640,7 @@ int main() {
   TestQ8();
   TestQ8_0();
   TestQ5_K();
+  TestQ4_KReencode();
   TestDequantizeRowMatchesGgufPy();
   if (const char* model = std::getenv("GUFO_MTP_MODEL");
       model != nullptr && std::string_view(model).size() > 0) {

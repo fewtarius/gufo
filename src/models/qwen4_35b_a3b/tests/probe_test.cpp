@@ -82,9 +82,14 @@ int main() {
       Require(!Probe(2560, type).qwen4,
               "Flash-Next's 2560-wide geometry is left to its extension");
     }
-    const auto unsupported = Probe(2048, GgmlType::kIQ4_XS);
+    // Unsloth's UD uploads put IQ4_XS on the first expert layers of a 4-bit
+    // file; the upload path re-encodes it as Q4_K, so the file is claimed.
+    const auto reencoded = Probe(2048, GgmlType::kIQ4_XS);
+    Require(reencoded.qwen4,
+            "IQ4_XS experts are claimed and re-encoded at upload");
+    const auto unsupported = Probe(2048, GgmlType::kQ2_K);
     Require(!unsupported.qwen4,
-            "an expert format the engine cannot load is not claimed");
+            "an expert format the engine cannot decode is not claimed");
     if (const char* path = std::getenv("GUFO_QWEN4_GGUF")) {
       std::string error;
       const auto reader = gufo::core::GgufReader::OpenFile(path, &error);

@@ -68,7 +68,13 @@ template<typename T>
 /// from the bytes about to be uploaded and the heap free at construction.
 class WeightAllocator {
 public:
-  explicit WeightAllocator(std::uint64_t total_weight_bytes) {
+  /// `pack` makes the load a single block handed out as packed slices. The
+  /// device heap rounds every allocation up to 2 MiB, so a load that makes
+  /// one allocation per tensor spends that rounding once per tensor: a few
+  /// hundred norms, scalars and re-encoded copies hold more waste than data.
+  /// The caller that packs takes ownership of the block through DetachArena.
+  explicit WeightAllocator(std::uint64_t total_weight_bytes,
+                           bool pack = false) {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
@@ -76,7 +82,34 @@ public:
     }
     reserve_ = WeightReserve(free_bytes);
     placement_ = ChooseWeightPlacement(free_bytes, total_weight_bytes);
+    if (!pack)
+      return;
+    // Each request already carries its own kTailMargin, so a slice is the
+    // request rounded to the alignment the kernels load at. The slack covers
+    // that rounding; a slice that still will not fit is allocated on its own.
+    const auto want = static_cast<std::size_t>(total_weight_bytes) +
+                      kArenaSlack;
+    void* base = nullptr;
+    const hipError_t status =
+        placement_ == Placement::kMalloc
+            ? AllocateDeviceOrManaged(&base, want)
+            : AllocateManaged(&base, want);
+    if (status != hipSuccess) {
+      // Sticky: clear it so the per-tensor path below sees a clean heap.
+      (void)hipGetLastError();
+      return;
+    }
+    arena_ = static_cast<std::uint8_t*>(base);
+    arena_size_ = want;
   }
+
+  ~WeightAllocator() {
+    if (arena_ != nullptr)
+      (void)hipFree(arena_);
+  }
+
+  WeightAllocator(const WeightAllocator&) = delete;
+  WeightAllocator& operator=(const WeightAllocator&) = delete;
 
   [[nodiscard]] Placement placement() const noexcept { return placement_; }
 
@@ -86,6 +119,14 @@ public:
   }
 
   [[nodiscard]] hipError_t Allocate(void** pointer, std::size_t bytes) const {
+    if (arena_ != nullptr) {
+      const std::size_t start = AlignUp(arena_used_, kArenaAlign);
+      if (start <= arena_size_ && bytes <= arena_size_ - start) {
+        arena_used_ = start + bytes;
+        *pointer = arena_ + start;
+        return hipSuccess;
+      }
+    }
     if (placement_ == Placement::kMalloc)
       return AllocateDeviceOrManaged(pointer, bytes);
     return AllocateManaged(pointer, bytes);
@@ -96,7 +137,32 @@ public:
     return Allocate(reinterpret_cast<void**>(pointer), bytes);
   }
 
+  /// True for a slice of the packed block, which the block frees as a whole
+  /// and the caller must not free on its own.
+  [[nodiscard]] bool Owns(const void* pointer) const noexcept {
+    if (arena_ == nullptr || pointer == nullptr)
+      return false;
+    const auto* begin = arena_;
+    const auto* at = static_cast<const std::uint8_t*>(pointer);
+    return at >= begin && at < begin + arena_size_;
+  }
+
+  /// Hands the packed block to the object that outlives this allocator.
+  [[nodiscard]] void* DetachArena() const noexcept {
+    void* base = arena_;
+    arena_ = nullptr;
+    arena_size_ = 0;
+    return base;
+  }
+
 private:
+  static constexpr std::size_t kArenaAlign = 256;
+  static constexpr std::size_t kArenaSlack = std::size_t{1} << 20;
+
+  static std::size_t AlignUp(std::size_t bytes, std::size_t alignment) {
+    return (bytes + alignment - 1) / alignment * alignment;
+  }
+
   static Placement Decide(std::uint64_t total_weight_bytes) {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
@@ -107,6 +173,9 @@ private:
 
   Placement placement_{Placement::kManaged};
   std::uint64_t reserve_{0};
+  mutable std::uint8_t* arena_{nullptr};
+  mutable std::size_t arena_size_{0};
+  mutable std::size_t arena_used_{0};
 };
 
 }  // namespace gufo::hip

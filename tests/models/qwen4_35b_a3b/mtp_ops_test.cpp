@@ -18,6 +18,7 @@
 #include "src/models/qwen4_35b_a3b/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4_35b_a3b/mtp_sampling.hpp"
 #include "src/runtime/sampling/sampling.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace q = gufo::models::qwen4_35b_a3b::rocm;
 namespace {
@@ -413,127 +414,6 @@ void CheckRemapDraftIds() {
 
 }  // namespace
 
-// ggml quantize_row_q4_K_ref on dequantized Q8_0 values, in plain IEEE
-// single precision (no contraction): the order QuantizeQ8_0ToQ4K keeps on
-// the device.
-int HostNearest(float value) {
-  return static_cast<int>(std::nearbyint(value));
-}
-
-float HostQkx2(const float* x, const float* w, float* the_min) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-  float min = x[0], max = x[0], sum_w = w[0], sum_x = sum_w * x[0];
-  for (int i = 1; i < 32; ++i) {
-    min = std::min(min, x[i]);
-    max = std::max(max, x[i]);
-    sum_w += w[i];
-    sum_x += w[i] * x[i];
-  }
-  if (min > 0)
-    min = 0;
-  if (max == min) {
-    *the_min = -min;
-    return 0;
-  }
-  float iscale = 15.0F / (max - min);
-  float scale = 1 / iscale;
-  float best = 0;
-  for (int i = 0; i < 32; ++i) {
-    const int l = std::clamp(HostNearest(iscale * (x[i] - min)), 0, 15);
-    const float diff = scale * static_cast<float>(l) + min - x[i];
-    best += w[i] * (diff * diff);
-  }
-  for (int step = 0; step <= 20; ++step) {
-    iscale = (-1.0F + 0.1F * static_cast<float>(step) + 15.0F) / (max - min);
-    float sum_l = 0, sum_l2 = 0, sum_xl = 0;
-    for (int i = 0; i < 32; ++i) {
-      const float l = static_cast<float>(
-          std::clamp(HostNearest(iscale * (x[i] - min)), 0, 15));
-      sum_l += w[i] * l;
-      sum_l2 += w[i] * l * l;
-      sum_xl += w[i] * l * x[i];
-    }
-    const float det = sum_w * sum_l2 - sum_l * sum_l;
-    if (det <= 0)
-      continue;
-    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
-    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
-    if (this_min > 0) {
-      this_min = 0;
-      this_scale = sum_xl / sum_l2;
-    }
-    float error = 0;
-    for (int i = 0; i < 32; ++i) {
-      const float l = static_cast<float>(
-          std::clamp(HostNearest(iscale * (x[i] - min)), 0, 15));
-      const float diff = this_scale * l + this_min - x[i];
-      error += w[i] * (diff * diff);
-    }
-    if (error < best) {
-      best = error;
-      scale = this_scale;
-      min = this_min;
-    }
-  }
-  *the_min = -min;
-  return scale;
-}
-
-void HostQ4K(const float* x, std::uint8_t* out) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-  float scales[8], mins[8], max_scale = 0, max_min = 0;
-  for (int j = 0; j < 8; ++j) {
-    const float* v = x + 32 * j;
-    float sum_x2 = 0;
-    for (int i = 0; i < 32; ++i)
-      sum_x2 += v[i] * v[i];
-    const float av_x = std::sqrt(sum_x2 / 32);
-    float w[32];
-    for (int i = 0; i < 32; ++i)
-      w[i] = av_x + std::fabs(v[i]);
-    scales[j] = HostQkx2(v, w, &mins[j]);
-    max_scale = std::max(max_scale, scales[j]);
-    max_min = std::max(max_min, mins[j]);
-  }
-  const float inv_scale = max_scale > 0 ? 63.0F / max_scale : 0.0F;
-  const float inv_min = max_min > 0 ? 63.0F / max_min : 0.0F;
-  std::uint8_t* packed = out + 4;
-  std::fill_n(packed, 12, 0);
-  std::uint8_t sc[8], m[8];
-  for (int j = 0; j < 8; ++j) {
-    sc[j] = std::min<std::uint8_t>(
-        63, static_cast<std::uint8_t>(HostNearest(inv_scale * scales[j])));
-    m[j] = std::min<std::uint8_t>(
-        63, static_cast<std::uint8_t>(HostNearest(inv_min * mins[j])));
-    if (j < 4) {
-      packed[j] = sc[j];
-      packed[j + 4] = m[j];
-    } else {
-      packed[j + 4] = (sc[j] & 0xF) | ((m[j] & 0xF) << 4);
-      packed[j - 4] |= (sc[j] >> 4) << 6;
-      packed[j] |= (m[j] >> 4) << 6;
-    }
-  }
-  const auto d = static_cast<_Float16>(max_scale / 63.0F);
-  const auto dmin = static_cast<_Float16>(max_min / 63.0F);
-  std::memcpy(out, &d, 2);
-  std::memcpy(out + 2, &dmin, 2);
-  std::uint8_t codes[256]{};
-  for (int j = 0; j < 8; ++j) {
-    const float scale = static_cast<float>(d) * static_cast<float>(sc[j]);
-    const float shift = static_cast<float>(dmin) * static_cast<float>(m[j]);
-    for (int i = 0; scale != 0 && i < 32; ++i)
-      codes[32 * j + i] = static_cast<std::uint8_t>(
-          std::clamp(HostNearest((x[32 * j + i] + shift) / scale), 0, 15));
-  }
-  for (int byte = 0; byte < 128; ++byte)
-    out[16 + byte] = codes[64 * (byte / 32) + byte % 32] |
-                     (codes[64 * (byte / 32) + 32 + byte % 32] << 4);
-}
 // The draft head's Q4_K copy: device bytes equal the host reference, rows
 // are close to their Q8_0 values, and a row's projection is the same at
 // every batch width.
@@ -582,7 +462,8 @@ void CheckQ4KDraftHead() {
       "Q4_K rows");
   std::vector<std::uint8_t> expected(bytes);
   for (std::size_t sb = 0; sb < bytes / 144; ++sb)
-    HostQ4K(values.data() + sb * 256, expected.data() + sb * 144);
+    gufo::quant::QuantizeQ4_K(values.data() + sb * 256,
+                              expected.data() + sb * 144, 256);
   for (std::size_t sb = 0; sb < bytes / 144; ++sb) {
     if (std::memcmp(&actual[sb * 144], &expected[sb * 144], 144) == 0)
       continue;

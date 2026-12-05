@@ -116,19 +116,23 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      bool keep_q8_head, std::string* error_msg = nullptr);
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const MtpWeights* mtp,
-      ext::qwen::qwen4::WeightSource& source, std::string* error_msg = nullptr);
+      ext::qwen::qwen4::WeightSource& source, bool keep_q8_head,
+      std::string* error_msg = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The output head as the GGUF stores it when that is Q6_K, which the
-  /// executor projects every head row through (output() then holds its Q8_0
-  /// re-encoding for the draft tables); empty otherwise.
+  /// executor projects every head row through. output() then holds a Q8_0
+  /// re-encoding, but only when a drafter asked for one (keep_q8_head:
+  /// draft tables address head rows in that layout); without a drafter
+  /// output() aliases this tensor and no Q8_0 copy is resident. Empty
+  /// otherwise.
   const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }
   /// The leading output() rows the MTP draft head scores (see
   /// draft_vocab.hpp): a Q4_K copy of a Q8_0 head, else those rows in
@@ -195,7 +199,8 @@ private:
   static std::unique_ptr<DeviceModel> UploadShards(
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
-      ext::qwen::qwen4::WeightSource* source, std::string* error_msg);
+      ext::qwen::qwen4::WeightSource* source, bool keep_q8_head,
+      std::string* error_msg);
 
   Config config_;
   DeviceTensor token_embd_;
@@ -212,6 +217,9 @@ private:
   DeviceLayer mtp_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;
+  /// The packed weight block, freed as a whole; its slices are not in
+  /// allocations_.
+  void* arena_{nullptr};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};

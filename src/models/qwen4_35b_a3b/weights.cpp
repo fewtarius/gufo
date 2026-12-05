@@ -31,6 +31,8 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
@@ -172,14 +174,15 @@ struct Binder {
     // (DeviceModel::Projection): it is under 2% of a UD-Q4_K_XL file, so the
     // copy is nearly free and no dense K-quant GEMM is needed.
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ5_K,
-                        GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
+                        GgmlType::kQ6_K, GgmlType::kIQ4_XS, GgmlType::kBF16,
+                        GgmlType::kF16, GgmlType::kF32};
     // The routed kernels decode Q4_K, Q5_K, Q5_1 and Q8_0. Routed experts in
-    // another format are re-encoded as Q8_0 at upload
-    // (DeviceModel::Projection), which keeps them loadable and costs half the
-    // bytes of a 16-bit expert.
+    // another format are re-encoded at upload (DeviceModel::Projection): IQ4_XS
+    // as Q4_K, which is within a tenth of its own bit rate, and Q6_K or 16-bit
+    // as Q8_0, which costs half the bytes of a 16-bit expert.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kIQ4_XS,
+                          GgmlType::kBF16};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -306,8 +309,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kIQ4_XS,
+                      GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.

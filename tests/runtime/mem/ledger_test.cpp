@@ -147,6 +147,49 @@ void Fit() {
   assert(FitSessions(9, 10, 8, 25).kind == Kind::kRefused);
 }
 
+void FitReserve() {
+  using gufo::mem::FitSessions;
+  using gufo::mem::SessionFit;
+  using gufo::mem::StateReserveBytes;
+  using gufo::mem::UsableStateCapacity;
+  using Kind = SessionFit::Kind;
+  // An eighth of the capacity stays free for the page pool.
+  assert(StateReserveBytes(800) == 100);
+  assert(UsableStateCapacity(800) == 700);
+  // Finite capacity is never fully usable, and a reserve larger than the
+  // capacity leaves nothing.
+  assert(UsableStateCapacity(800, 800) == 0);
+  assert(UsableStateCapacity(800, 900) == 0);
+  // A fit that only works arithmetically is refused. 8 sessions of 1000 in
+  // 8400 hold 8000 and leave 400: under the 1050 an eighth reserves, so the
+  // state could not grow once a conversation ran, and the load is refused
+  // instead of failing requests later.
+  const auto tight = FitSessions(8, 1000, 0, 8400);
+  assert(tight.kind == Kind::kRefused && tight.full_sessions == 7);
+  // 7 sessions of 1000 in 8400 leave 1400, above the reserve: they fit, and
+  // the headroom is reported against the capacity as given.
+  const auto roomy = FitSessions(7, 1000, 0, 8400);
+  assert(roomy.kind == Kind::kFits && roomy.headroom_bytes == 1400);
+  // The reserve alone separates a configuration that loads from one that
+  // dies mid-conversation: the same 8 sessions fit when nothing is kept
+  // back.
+  assert(FitSessions(8, 1000, 0, 8400, 0).kind == Kind::kFits);
+  // A shared configuration keeps the reserve too.
+  assert(FitSessions(4, 10, 8, 25).kind == Kind::kShared);
+  assert(FitSessions(4, 10, 8, 25, 20).kind == Kind::kRefused);
+
+  // The case this reserve exists for, in MiB as the load reported them on
+  // gfx1151: Qwen3.8 Flash-Next, q8_0 rows at the native 262144 context,
+  // 29752 of device memory for state, 9795 per session. Two sessions leave
+  // 10162, which the page pool can grow into. Three leave 367 and every
+  // check passed, so the server started and then failed requests with
+  // kMemoryPressure once the conversations ran, losing their turns.
+  const auto two = FitSessions(2, 9795, 3789, 29752);
+  assert(two.kind == Kind::kFits && two.headroom_bytes == 10162);
+  const auto three = FitSessions(3, 9795, 3789, 29752);
+  assert(three.kind == Kind::kRefused && three.full_sessions == 2);
+}
+
 void CapAndAccounts() {
   using gufo::mem::RegionPageBytes;
   using gufo::mem::RegionShape;
@@ -233,6 +276,7 @@ void CapAndAccounts() {
 
 int main() {
   Fit();
+  FitReserve();
   CapAndAccounts();
   Lending();
   Buddyinfo();

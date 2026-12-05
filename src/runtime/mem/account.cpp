@@ -29,15 +29,33 @@ std::size_t RegionPageBytes(const RegionShape& shape,
   return pages * kPageBytes;
 }
 
+std::size_t StateReserveBytes(std::size_t capacity) noexcept {
+  return capacity / 8;
+}
+
 SessionFit FitSessions(std::size_t sessions, std::size_t session_bytes,
-                       std::size_t demand_bytes,
-                       std::size_t capacity) noexcept {
+                       std::size_t demand_bytes, std::size_t capacity,
+                       std::size_t reserve) noexcept {
   SessionFit fit;
   if (session_bytes == 0 || sessions == 0)
     return fit;
-  fit.full_sessions = capacity / session_bytes;
-  if (sessions <= fit.full_sessions)
+  // Sessions are promised the capacity that is left once the reserve is
+  // held back, so a configuration that would leave the pool nothing to grow
+  // into is refused here instead of failing requests hours later.
+  if (reserve == kStateReserveAuto)
+    reserve = StateReserveBytes(capacity);
+  const std::size_t total = capacity;
+  capacity = UsableStateCapacity(total, reserve);
+  if (capacity == 0) {
+    fit.kind = SessionFit::Kind::kRefused;
     return fit;
+  }
+  fit.full_sessions = capacity / session_bytes;
+  if (sessions <= fit.full_sessions) {
+    fit.headroom_bytes = total - sessions * session_bytes;
+    return fit;
+  }
+  fit.headroom_bytes = 0;
   fit.kind = SessionFit::Kind::kRefused;
   demand_bytes = std::min(demand_bytes, session_bytes);
   const std::size_t fixed = session_bytes - demand_bytes;

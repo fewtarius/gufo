@@ -1424,7 +1424,8 @@ struct TextGenerationScheduler::Impl {
   }
 
   static void LogStateWait(const ScheduledRequest& request,
-                           std::string_view event) {
+                           std::string_view event,
+                           LogLevel level = LogLevel::kInfo) {
     std::ostringstream line;
     line << "event=" << event << " request=" << request.id << " prompt_tokens="
          << (request.runner_request ? request.runner_request.prompt_tokens()
@@ -1437,7 +1438,7 @@ struct TextGenerationScheduler::Impl {
            << std::chrono::duration<double, std::milli>(
                   Clock::now() - *request.memory_wait_start)
                   .count();
-    Logger::Info("memory", line.str());
+    Logger::Log(level, "memory", line.str());
   }
 
   /// Gives memory waiters their state in arrival order: a later one never
@@ -1527,7 +1528,10 @@ struct TextGenerationScheduler::Impl {
     paused.erase(youngest);
     state_preemptions.fetch_add(1, std::memory_order_relaxed);
     Metrics().request_preemptions.Add(1);
-    LogStateWait(*request, "state_preempted");
+    // A conversation losing its turn here is a configuration the state could
+    // not grow for, not routine waiting: the client sees a failed turn and
+    // its retry no longer matches what the server holds, so this is loud.
+    LogStateWait(*request, "state_preempted", LogLevel::kWarn);
     CompleteFailure(request,
                     std::make_exception_ptr(TextGenerationError(
                         TextGenerationErrorCode::kMemoryPressure,

@@ -252,6 +252,29 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
     const auto fit = mem::FitSessions(
         state_count, per_request,
         resources.demand_mapped_state_bytes.value_or(0), capacity);
+    // Report the fit whether or not it refuses. A configuration that fits
+    // by a few hundred MiB passes every check and then fails requests
+    // mid-conversation, when the state cannot grow; the headroom beside the
+    // reserve it is measured against is what makes that readable at load.
+    {
+      const char* kind = fit.kind == mem::SessionFit::Kind::kFits ? "fits"
+                         : fit.kind == mem::SessionFit::Kind::kShared
+                             ? "shared"
+                             : "refused";
+      server::Logger::Info(
+          "memory",
+          std::string("event=state_fit kind=") + kind +
+              " sessions=" + std::to_string(state_count) +
+              " full_context_sessions=" + std::to_string(fit.full_sessions) +
+              " per_session_bytes=" + std::to_string(per_request) +
+              " demand_mapped_bytes=" +
+              std::to_string(resources.demand_mapped_state_bytes.value_or(0)) +
+              " capacity_bytes=" + std::to_string(capacity) +
+              " reserve_bytes=" +
+              std::to_string(mem::StateReserveBytes(capacity)) +
+              " headroom_bytes=" + std::to_string(fit.headroom_bytes) +
+              " cap_bytes=" + std::to_string(fit.cap_bytes));
+    }
     if (fit.kind == mem::SessionFit::Kind::kShared) {
       shared_state = fit;
     } else if (fit.kind == mem::SessionFit::Kind::kRefused) {
@@ -268,7 +291,10 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
               << state_count << " sessions at " << descriptor.max_context
               << "-token context need " << describe(per_request)
               << " each, but only " << describe(capacity)
-              << " of device memory is available; ";
+              << " of device memory is available, and "
+              << describe(mem::StateReserveBytes(capacity))
+              << " of that has to stay free for the page pool to grow a "
+                 "session without compacting; ";
       if (fitting == 0) {
         message << "no session fits at this context";
       } else {

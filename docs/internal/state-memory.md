@@ -98,6 +98,28 @@ Logging the device's raw usage keeps `hipMemGetInfo`. The load log reports the
 ledger as `state_reserved_mib`, `state_mapped_mib`, `state_pooled_mib` and
 `state_outstanding_mib`.
 
+### The reserve
+
+A configuration that fits by arithmetic may still not fit. Sessions grow as a
+conversation runs, and the page pool backs that growth only from free 2 MiB
+blocks: it will not make a page by compaction while serving, because
+compaction evicts the process's GPU queues. A configuration whose sessions
+leave a few hundred MiB therefore loads, passes every check, and then cannot
+grow: `ExtendDecodeState` pauses the request and `PreemptForState` fails it
+with `kMemoryPressure`, mid-conversation.
+
+`mem::FitSessions` therefore promises sessions only the capacity that is left
+after an eighth is kept free (`StateReserveBytes`), and reports the remainder
+as `headroom_bytes`. Measured on gfx1151 with Qwen3.8 Flash-Next at the native
+context: 29752 MiB of state capacity, 9795 per session. Two sessions leave
+10162 MiB and fit; three leave 367 MiB and are refused at load with the number
+that would fit, instead of failing requests an hour later.
+
+Every load logs `event=state_fit` with the kind, the sessions that fit at full
+context, the per-session and demand-mapped bytes, the capacity, the reserve and
+the headroom, so a tight configuration is visible before a conversation tests
+it. A preemption is logged at `kWarn` under `[memory]` as `state_preempted`.
+
 ## RAM cache on state pages
 
 The RAM cache keeps its payloads in pool pages, not in pinned host memory

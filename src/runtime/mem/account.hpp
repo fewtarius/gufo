@@ -54,11 +54,37 @@ struct SessionFit {
   /// `full_sessions` sessions at full context take, so every other budget
   /// (the RAM cache, snapshots, scratch) sees what it would with only them.
   std::size_t cap_bytes{0};
+  /// Device memory left after every session's full-context claim. Zero
+  /// unless the kind is kFits.
+  std::size_t headroom_bytes{0};
 };
-[[nodiscard]] SessionFit FitSessions(std::size_t sessions,
-                                     std::size_t session_bytes,
-                                     std::size_t demand_bytes,
-                                     std::size_t capacity) noexcept;
+
+/// Capacity a configuration must leave free on top of the sessions' claims.
+///
+/// Fitting by arithmetic is not fitting. Session state grows as a
+/// conversation runs, and the page pool backs that growth only from free
+/// 2 MiB blocks: it refuses to make a page by compaction while serving,
+/// because compaction evicts the process's GPU queues
+/// (docs/internal/state-memory.md). A configuration whose sessions leave a
+/// few hundred MiB therefore loads, passes every check, and then fails
+/// requests mid-conversation when the state cannot grow. An eighth is what
+/// the pool needs to keep that growth out of compaction.
+[[nodiscard]] std::size_t StateReserveBytes(std::size_t capacity) noexcept;
+
+/// Tells FitSessions() to derive the reserve from the capacity it is given.
+inline constexpr std::size_t kStateReserveAuto = static_cast<std::size_t>(-1);
+
+/// `capacity` that may be promised to sessions, after `reserve` is kept free.
+[[nodiscard]] inline std::size_t UsableStateCapacity(
+    std::size_t capacity, std::size_t reserve = kStateReserveAuto) noexcept {
+  if (reserve == kStateReserveAuto)
+    reserve = StateReserveBytes(capacity);
+  return capacity > reserve ? capacity - reserve : 0;
+}
+
+[[nodiscard]] SessionFit FitSessions(
+    std::size_t sessions, std::size_t session_bytes, std::size_t demand_bytes,
+    std::size_t capacity, std::size_t reserve = kStateReserveAuto) noexcept;
 
 /// The state of one session: the regions it writes and the pages it may map.
 ///

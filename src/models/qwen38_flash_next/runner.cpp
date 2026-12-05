@@ -380,7 +380,8 @@ public:
       const auto deferred = model_->DeferredScratchBytes();
       capacity =
           memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
-      gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
+      gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred,
+                                  model_->ResidentBytes());
       // The report names the format, since it decides the row this claim is
       // priced with; a serve that does not fit is read against it.
       server::Logger::Info(

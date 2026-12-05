@@ -382,7 +382,8 @@ public:
       const auto deferred = model_->DeferredScratchBytes();
       capacity =
           memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
-      gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
+      gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred,
+                                  model_->ResidentBytes());
     }
     // Admission charges complete snapshot payloads. Flash-Next can retain
     // mutable state and protected K/V rows in private device storage.

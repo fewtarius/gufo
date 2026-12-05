@@ -25,6 +25,13 @@ struct AdmissionMemory {
   /// Free bytes of the device heap, as hipMemGetInfo reports them, less
   /// state promised to sessions but not mapped yet (mem::MemGetInfo).
   std::uint64_t hip_free_bytes{0};
+  /// Free bytes of the device heap without the outstanding-state deduction,
+  /// so a log can tell a heap that is full from a heap that is promised.
+  std::uint64_t hip_free_raw_bytes{0};
+  /// State reserved but not mapped when the reading was taken.
+  std::uint64_t outstanding_bytes{0};
+  /// Total bytes of the device heap, as hipMemGetInfo reports them.
+  std::uint64_t hip_total_bytes{0};
   /// True when the device's memory is system RAM. The OS budget below is
   /// readable only on that kind of device, but this flag is: it is an
   /// attribute, and a caller needs it whether or not the budget is readable.
@@ -89,6 +96,15 @@ QueryDeviceLocalBudget() {
     return std::nullopt;
   AdmissionMemory memory;
   memory.hip_free_bytes = free_bytes;
+  memory.hip_total_bytes = total_bytes;
+  {
+    std::size_t raw_free = 0;
+    std::size_t raw_total = 0;
+    if (detail::HipSucceeded(hipMemGetInfo(&raw_free, &raw_total)))
+      memory.hip_free_raw_bytes = raw_free;
+  }
+  memory.outstanding_bytes =
+      mem::StateLedger::Process().OutstandingBytes();
   {
     int device = 0;
     int integrated = 0;
@@ -110,25 +126,38 @@ QueryDeviceLocalBudget() {
 }
 
 /// Writes event=state_capacity for one state-capacity check, since a refusal
-/// names device memory even when host RAM set the limit. Silent unless DXGI
-/// answered, so Linux and discrete GPUs log nothing.
+/// names device memory even when host RAM set the limit. The DXGI budget is a
+/// Windows reading, so those fields log as 0 elsewhere.
 inline void LogStateCapacity(const AdmissionMemory& memory,
                              std::uint64_t capacity, std::uint64_t per_request,
-                             std::uint64_t deferred_scratch) {
-  if (!memory.local.has_value())
-    return;
+                             std::uint64_t deferred_scratch,
+                             std::uint64_t resident_weights = 0) {
   server::Logger::Info(
       "loader",
-      "event=state_capacity hip_free_bytes=" +
+      "event=state_capacity hip_total_bytes=" +
+          std::to_string(memory.hip_total_bytes) +
+          " hip_free_bytes=" +
           std::to_string(memory.hip_free_bytes) +
-          " dxgi_budget_bytes=" + std::to_string(memory.local->budget_bytes) +
-          " dxgi_usage_bytes=" + std::to_string(memory.local->usage_bytes) +
+          " hip_free_raw_bytes=" +
+          std::to_string(memory.hip_free_raw_bytes) +
+          " outstanding_bytes=" +
+          std::to_string(memory.outstanding_bytes) +
+          " integrated=" + (memory.integrated ? "1" : "0") +
+          " dxgi_budget_bytes=" +
+          (memory.local.has_value()
+               ? std::to_string(memory.local->budget_bytes)
+               : std::string("0")) +
+          " dxgi_usage_bytes=" +
+          (memory.local.has_value()
+               ? std::to_string(memory.local->usage_bytes)
+               : std::string("0")) +
           " host_available_bytes=" +
           (memory.host_available_bytes.has_value()
                ? std::to_string(*memory.host_available_bytes)
                : std::string("unknown")) +
           " host_margin_bytes=" + std::to_string(kAdmissionHostMarginBytes) +
           " admission_free_bytes=" + std::to_string(memory.free_bytes) +
+          " resident_weights_bytes=" + std::to_string(resident_weights) +
           " capacity_bytes=" + std::to_string(capacity) +
           " per_request_bytes=" + std::to_string(per_request) +
           " deferred_scratch_bytes=" + std::to_string(deferred_scratch));

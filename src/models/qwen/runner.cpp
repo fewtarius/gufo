@@ -58,9 +58,16 @@ constexpr std::size_t kQwenMaxResumeTokens = 9;
 static_assert(kQwenMaxResumeTokens ==
               hip::QwenDFlashGpuDraftBackend::kMaxPendingRows + 1);
 
-[[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks() {
-  return {[] { return ext::HostSnapshotCeilingBytes(); },
-          [](std::string_view) {}, [](std::string_view) {}};
+/// Hooks for the HIP cache backing. `host_ceiling` is the ceiling the runner's
+/// own claim resolved, not a fresh host reading: the claim already spent the
+/// host headroom on the model and the sessions, and it is the figure the cache
+/// admission grants against. A second, looser reading here lets the backing
+/// grow past the grant, and the growth then fails silently.
+[[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks(
+    std::size_t host_ceiling) {
+  return {[host_ceiling] { return host_ceiling; },
+          [](std::string_view message) { server::Logger::Warn("cache", message); },
+          [](std::string_view message) { server::Logger::Info("cache", message); }};
 }
 
 /// The K/V cache format the operator selected.
@@ -829,6 +836,12 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram) const override {
     (void)ram;
+    // The ceiling the claim resolved for retention, since the backing's growth
+    // is admitted against it.
+    const auto claim = ResourceClaim();
+    const std::size_t host_ceiling =
+        claim.retained_snapshot_ceiling_bytes.value_or(
+            ext::HostSnapshotCeilingBytes());
     auto resources = hip::CreateHipComponentCacheResources(
         std::make_unique<models::qwen::ContinuationAdapter>(
             model_, max_context_, component_identity_, execution_policy_,
@@ -839,7 +852,7 @@ public:
                 .policy = dflash_policy_,
                 .max_copy_rows = copy_rows_},
             &ledger),
-        ledger, HipComponentCacheHooks());
+        ledger, HipComponentCacheHooks(host_ceiling));
     // Qwen's 256-row chunks are small. Preserve a bounded group before
     // waiting, instead of synchronizing every half-MiB range individually.
     resources->reassignment_batch_size = 16;
@@ -978,10 +991,13 @@ public:
       // The device heap is already net of the weights and the scratch, so it
       // is the figure the cache can spend, less what the session has still to
       // write. The claim is made twice: once before the sessions allocate and
-      // once after. The second claim sees the pool net of the state the
-      // sessions already hold, so subtracting the state there counts nothing
-      // twice, and collapses the budget to zero only when the configuration
-      // genuinely does not fit.
+      // once after. The pool figure is net of the state the ledger promised
+      // and has not mapped (mem::LessOutstanding), so the second claim must
+      // subtract only the state still unmapped. Subtracting the whole
+      // per-request state counts the arena twice: measured on the 25.8 GiB
+      // host after the sessions took their 2040 MiB of K/V, 949 MiB free
+      // against a 2524 MiB claim read as no headroom, zero ceiling, and a
+      // cache that never kept a checkpoint.
       //
       // Subtract the whole mandatory claim, not just the reserve below. The
       // state is demand-mapped: it writes its pages as rows arrive, after the
@@ -1012,13 +1028,16 @@ public:
       // reads as "no headroom" rather than wrapping into a huge one.
       constexpr auto most = std::numeric_limits<std::size_t>::max();
       const std::size_t written = usage.request_state_bytes;
+      const std::size_t mapped =
+          std::min<std::size_t>(written, memory->outstanding_bytes);
+      const std::size_t pending = written - mapped;
       const std::size_t mandatory =
-          written > most - usage.temporary_scratch_bytes
+          pending > most - usage.temporary_scratch_bytes
               ? most
-              : (written + usage.temporary_scratch_bytes >
+              : (pending + usage.temporary_scratch_bytes >
                          most - kRequestReserveBytes
                      ? most
-                     : written + usage.temporary_scratch_bytes +
+                     : pending + usage.temporary_scratch_bytes +
                            kRequestReserveBytes);
       const std::size_t headroom =
           *capacity > mandatory ? *capacity - mandatory : 0;

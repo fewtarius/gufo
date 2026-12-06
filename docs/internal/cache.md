@@ -430,7 +430,7 @@ captured; RAM-retained snapshots and their captures in progress share the RAM bu
 
 | Limit | Default | Set by |
 | --- | --- | --- |
-| Retained snapshot bytes, RAM | smaller of 32 GiB and half the available host RAM; an explicit value up to the available host RAM minus 4 GiB; 27B also checks HIP free memory | `--cache-ram-bytes` |
+| Retained snapshot bytes, RAM | smaller of 32 GiB and half the available host RAM; an explicit value up to the available host RAM minus the host reserve; 27B also checks HIP free memory | `--cache-ram-bytes` |
 | RAM checkpoint records | 128, independent of `--sessions` | internal safety limit |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 
@@ -461,7 +461,14 @@ and don't wait. A capture that still finds no room logs
 (RAM checkpoints included when the RAM cache is on), how long it waited and
 the tokens of the disk ancestor it inherits chunks from.
 
-An explicit `--cache-ram-bytes` that leaves nothing above the 4 GiB host
+The host reserve is 4 GiB, and never more than half the memory the host has
+available: a host whose model owns most of RAM has less than 4 GiB free, and a
+flat reserve there saturates the ceiling to zero and refuses the cache on a
+host that does have memory free. Capping the reserve at half of what is
+available leaves the other half to the cache, and a host with more than 8 GiB
+available is unaffected because the cap does not bind.
+
+An explicit `--cache-ram-bytes` that leaves nothing above the host
 reserve refuses the load with that reason and the remedies: fewer
 `--sessions`, a smaller `--context`, or `--cache-ram-bytes off`. The refusal
 also logs `event=ram_cache_refused` with the host sample it judged:
@@ -472,7 +479,7 @@ with what the host allows and logs `event=ram_cache_trimmed` with the
 requested and the granted bytes; the same remedies restore the full budget.
 
 An automatic budget is half of what remains, which already leaves the other
-half as the reserve, so the 4 GiB floor is not applied to it again. When even
+half as the reserve, so the fixed reserve is not applied to it again. When even
 the automatic budget leaves nothing, the server serves without checkpoints and
 logs `event=ram_cache_refused`, because there is nothing the user can change
 about the host. `off` loads even when the host is already below its reserve
@@ -483,8 +490,8 @@ arrive, and a trim the host asks for logs `event=host_pressure`.
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
 A positive value replaces the automatic budget and may exceed it: it trades the
-free half of host RAM for retention, but always leaves 4 GiB to the OS and other
-processes. For an 8 GiB cap, use `--cache-ram-bytes 8589934592`. The startup
+free half of host RAM for retention, but always leaves the host reserve to the
+OS and other processes. For an 8 GiB cap, use `--cache-ram-bytes 8589934592`. The startup
 line reports the selected `capacity_bytes`, the `automatic_bytes` budget and
 the `max_bytes` an explicit value may claim. With a DFlash2 draft, each
 Qwen3.8-27B session also pins about 400 MiB of prompt capture at startup,
@@ -504,7 +511,30 @@ device memory. CPU and GPU allocations compete for the same physical RAM on
 Strix Halo, so HIP's free-memory estimate alone is not enough.
 For example, 44 GiB available at load gives a 22 GiB automatic RAM cache and
 allows an explicit limit of up to 40 GiB, even when HIP reports more free
-memory.
+memory. A host that keeps 3 GiB available reserves 1.5 GiB instead of 4 and
+lets an explicit limit claim the other 1.5 GiB: the reserve never exceeds what
+the host actually has.
+
+On a unified-memory host the runner's own claim sets the retention ceiling,
+not a fresh host reading: `retained_snapshot_ceiling_bytes` is what is left of
+the device pool after the weights, the arena scratch and the state the
+sessions have still to write, less the request reserve, and a third of the
+remainder, because the component cache sizes device resources from its
+allowance too. The pool figure the claim reads is already net of the state the
+ledger has promised and not mapped (`mem::LessOutstanding`), so the claim
+subtracts only the unmapped part. Counting the whole per-request state against
+it read as no headroom on a 25.8 GiB host that still had 949 MiB free after
+its sessions took 2040 MiB of K/V, and the cache kept nothing while reporting
+itself on.
+
+The backing's growth is admitted against that same ceiling rather than a fresh
+host reading, so a segment the grant already covers is not refused for host
+headroom, and the disk-only staging pool is clamped to the ceiling instead of
+promising a fixed 512 MiB that no segment of it may use. A capture refused
+anywhere in that path logs `event=capture_refused` with its reason, or the
+backing logs the refusal through the runner's hooks with `host_reserve` or
+`own_share`; a runner that refuses captures for host headroom must not do it
+silently.
 Memory that another process claims after startup is not subtracted. When
 other GPU servers share the machine, such as an image or speech server, set an
 explicit `--cache-ram-bytes` that leaves room for their peak use; starting
@@ -1018,7 +1048,7 @@ a top-level `cache_persist`; see [the server guide](../server.md).
 | `schema=component-cache-v1 event=ram_cache_refused` | Warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (MemAvailable), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
 | `event=host_headroom_capped` | Info: the load left the host less than the fixed 4 GiB headroom, so the reserve it keeps is what the load left (`ext::HostHeadroomBytes`; see [pressure from other processes](state-memory.md#pressure-from-other-processes)). Reports `headroom_bytes` and the host sample. A unified-memory host charges weights to MemAvailable, so this is the normal case for a model that fills the device |
 | `schema=component-cache-v1 event=host_pressure_release` | Warning: the idle scheduler found MemAvailable below the host reserve less the loss margin (another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample, whose `host_reserve_bytes` is the reserve it judged against. Logged on each release, and once when nothing more can go |
-| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B, Flash-Next and DeepSeek V4: an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
+| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B, Flash-Next and DeepSeek V4: an explicit `--cache-ram-bytes` exceeds what the host keeps above its reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `schema=component-cache-v1 event=backing_limited reason=host_reserve` | Flash-Next: the cache stopped growing below its budget because the host would keep less than 4 GiB available |
 | `schema=component-cache-v1 event=backing_limited reason=device_heap_reserve` | Flash-Next: the cache stopped growing because registering a segment's pages took the device heap below its 4 GiB dispatch reserve, which would push session and scratch allocations onto managed memory. Hosts that do not charge registered pages to the heap log it only when other allocations shrink the heap during the registration |
 | `schema=component-cache-v1 event=option_ignored option=--cache-disk-staging-bytes` | Flash-Next: the staging option is ignored; disk transfers use the internal buffer |

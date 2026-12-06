@@ -341,13 +341,13 @@ public:
 };
 
 std::string HostReserveMessage(std::size_t sessions, std::size_t requested,
-                               std::size_t available) {
+                               std::size_t available, std::size_t reserve) {
   constexpr std::size_t kMiB = std::size_t{1} << 20;
   return std::to_string(sessions) +
          (sessions == 1 ? " session leaves " : " sessions leave ") +
          std::to_string(available / kMiB) +
          " MiB for the RAM cache above the " +
-         std::to_string(kHostSnapshotHeadroomBytes / kMiB) +
+         std::to_string(reserve / kMiB) +
          " MiB host reserve" +
          (requested
               ? " (" + std::to_string(requested / kMiB) + " MiB requested)"
@@ -1186,13 +1186,15 @@ struct ComponentTextCache::Impl {
       // operator's setting, not the host's state.
       const bool host_bound = !automatic_ram && ram < requested;
       if (max_bytes < charged || !granted || (limit < charged && host_bound)) {
+        const auto live = ext::SampleHostMemory();
         Logger::Warn("cache",
                      "schema=component-cache-v1 event=ram_cache_refused "
                      "sessions=" +
                          std::to_string(count) + " " +
-                         ext::DescribeHostMemory(ext::SampleHostMemory()));
+                         ext::DescribeHostMemory(live));
         throw std::runtime_error(HostReserveMessage(
-            count, requested, max_bytes > pinned ? max_bytes - pinned : 0));
+            count, requested, max_bytes > pinned ? max_bytes - pinned : 0,
+            ext::HostReserveBytes(live)));
       }
       if (limit < charged)
         throw std::runtime_error(
@@ -1202,8 +1204,31 @@ struct ComponentTextCache::Impl {
     }
     if (!ram_enabled) {
       // Only disk captures copy through backing, so without a disk cache no
-      // pool exists.
-      ram = options ? kDiskOnlyBackingBytes : 0;
+      // pool exists. The staging pool is host memory on a unified host, so it
+      // is admitted against the same retention ceiling the RAM budget uses: a
+      // fixed 512 MiB promise is refused segment by segment where the host
+      // has a fraction of it, and the cache then keeps nothing while the log
+      // says it is on.
+      const auto claim = this->runner->ResourceClaim();
+      const auto claimed = claim.retained_snapshot_ceiling_bytes.value_or(
+          AutomaticRetainedBytes(claim, count));
+      // The plan's figure is a retention ceiling: what the host may hold on
+      // to after a checkpoint is written. A disk capture holds nothing, it
+      // copies through the backing and releases the pages, so the host that
+      // cannot retain one still has room to write one. Admitting the backing
+      // from the plan figure alone took the disk tier down with the RAM tier
+      // on the 25.2 GiB host at a 98K context, where the plan reads zero and
+      // the live host keeps 212 MiB above its reserve, and the cache then
+      // re-prefilled every turn with a disk cache configured and idle.
+      const auto ceiling = std::max(claimed, ext::HostSnapshotCeilingBytes());
+      // Half the ceiling, not all of it. The backing shares its pool with the
+      // prefill arena, which is the larger consumer and the one that cannot
+      // give memory back: measured on the 25.2 GiB host at a 98K context, a
+      // backing sized to the whole 275 MiB ceiling left the arena short and a
+      // 9159-token prefill died on a HIP page fault. A checkpoint is copied
+      // through the backing and released, so a smaller pool costs concurrent
+      // captures, not storage.
+      ram = options ? std::min(kDiskOnlyBackingBytes, ceiling / 2) : 0;
       disk_backing = ram;
       slot_pinned_bytes =
           resources->pinned_bytes ? resources->pinned_bytes() : 0;
@@ -1318,7 +1343,19 @@ struct ComponentTextCache::Impl {
               "cache",
               "schema=component-cache-v1 event=disk_over_budget" + fields);
       }
-      queue = std::make_unique<cache::PersistenceQueue>(
+      // A disk checkpoint is copied through the backing, so with no backing
+      // bytes there is nothing to write through: the queue refuses a zero
+      // byte limit, and constructing it there failed the whole load with
+      // "invalid persistence queue limits". That is the state the host
+      // reaches whenever the RAM grant is refused and the disk-only staging
+      // ceiling is zero too, so serve without disk checkpoints and say why.
+      if (ram == 0) {
+        Logger::Warn(
+            "cache",
+            "schema=component-cache-v1 event=disk_unavailable "
+            "reason=no_staging_backing disk_cache=enabled");
+      } else {
+        queue = std::make_unique<cache::PersistenceQueue>(
           ledger, *streaming, kPersistenceDepth, ram,
           // The writer does not yield to a slot that is busy only because
           // an acquire waits for its writes, but still yields to other busy
@@ -1505,6 +1542,7 @@ struct ComponentTextCache::Impl {
             const std::lock_guard lock(mutex);
             return LogDiskEviction(catalog->EvictOne(&manifest), "admission");
           });
+      }
     }
     if (queue && ram_enabled)
       retention.SetDemotion([this](auto checkpoint) {

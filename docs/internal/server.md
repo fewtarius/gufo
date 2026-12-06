@@ -221,8 +221,11 @@ container limits. Available RAM is `MemAvailable` minus `CmaFree`: free CMA
 pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
 movable pages, not GPU allocations. 27B also checks HIP free memory. A
 positive value sets a byte cap that may exceed the automatic budget, up to
-`MemAvailable` minus the larger of `CmaFree` and a 4 GiB host reserve (within
-a container, its limit minus 4 GiB). The OS keeps its reserve in the free CMA
+`MemAvailable` minus the larger of `CmaFree` and the host reserve, which is
+4 GiB and never more than half of `MemAvailable` (within a container, the
+same rule against its limit). A host with more than 8 GiB available reserves
+the full 4 GiB, so the cap does not bind there; below that it keeps half and
+leaves the other half to the cache. The OS keeps its reserve in the free CMA
 pages, which the cache cannot pin, so the two are not subtracted together. The
 startup line reports both as `automatic_bytes` and `max_bytes`.
 The pinned disk staging buffer comes out of that ceiling, and `max_bytes`

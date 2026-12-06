@@ -99,6 +99,70 @@ void CheckContinuationBases() {
                 "token id stays a 32-bit id");
 }
 
+// The reserve is a cap on the ceiling, not a demand: a unified-memory host
+// whose model owns most of RAM has less available than a flat reserve, and a
+// flat reserve there saturates the ceiling to zero and turns the checkpoint
+// cache off. The profiles below are the two hosts this rule must serve: a
+// small APU whose weights are most of RAM, and a large APU where the reserve
+// does apply in full. Both go through the same function, so a large host is
+// unchanged byte for byte and a small one degrades instead of refusing.
+void CheckHostReserveProfiles() {
+  using gufo::ext::HostMemorySample;
+  constexpr auto gib = std::uint64_t{1} << 30;
+  constexpr auto mib = std::uint64_t{1} << 20;
+
+  // A 25 GiB APU carrying a 20 GiB model: what is left after the load is far
+  // below the flat reserve.
+  const HostMemorySample small_apu{.available = 2543 * mib,
+                                   .outstanding = 1020 * mib};
+  const auto small_reserve = gufo::ext::HostReserveBytes(small_apu);
+  Expect(small_reserve == small_apu.available / 2,
+         "a small host reserves half its available memory");
+  Expect(small_reserve < gufo::ext::kHostSnapshotHeadroomBytes,
+         "the small host caps the flat reserve");
+  Expect(gufo::ext::SnapshotCeilingBytes(small_apu) ==
+             small_apu.available / 2 - small_apu.outstanding,
+         "a small host keeps a ceiling the flat reserve would zero");
+  Expect(gufo::ext::SnapshotCeilingBytes(small_apu) > 0,
+         "a host with memory free is never refused outright");
+
+  // A 128 GiB APU: available exceeds twice the reserve, so the cap does not
+  // bind and the ceiling is what the flat reserve always produced.
+  const HostMemorySample large_apu{.available = 90 * gib,
+                                   .outstanding = 1 * gib};
+  Expect(gufo::ext::HostReserveBytes(large_apu) ==
+             gufo::ext::kHostSnapshotHeadroomBytes,
+         "a large host reserves the full constant");
+  Expect(gufo::ext::SnapshotCeilingBytes(large_apu) ==
+             90 * gib - gufo::ext::kHostSnapshotHeadroomBytes - 1 * gib,
+         "a large host ceiling is unchanged by the cap");
+  Expect(gufo::ext::HostReserveBytes(large_apu) ==
+             gufo::ext::HostReserveBytes(
+                 HostMemorySample{.available = 512 * gib}),
+         "the cap saturates at the constant once available is twice it");
+
+  // Monotone in available memory: more free memory never yields less ceiling.
+  std::uint64_t previous = 0;
+  for (auto available = std::uint64_t{1} * gib; available <= 16 * gib;
+       available += 1 * gib) {
+    const auto ceiling = gufo::ext::SnapshotCeilingBytes(
+        HostMemorySample{.available = available});
+    Expect(ceiling >= previous, "the ceiling never falls as memory is freed");
+    previous = ceiling;
+  }
+  // Below the point where the cap binds, every doubling of available memory
+  // still raises the ceiling: the reserve cannot outgrow what exists.
+  Expect(gufo::ext::SnapshotCeilingBytes(
+             HostMemorySample{.available = 2 * gib}) > 0,
+         "2 GiB available still admits a cache");
+  Expect(gufo::ext::HostReserveBytes(HostMemorySample{.available = 0}) == 0,
+         "no available memory reserves nothing");
+  Expect(gufo::ext::SnapshotCeilingBytes(
+             HostMemorySample{.available = 1 * gib, .outstanding = 1 * gib}) ==
+             0,
+         "outstanding state still consumes the whole ceiling");
+}
+
 void CheckHostBudgets() {
   const auto meminfo = gufo::ext::MeminfoAvailableBytes(
       "MemTotal:       131072000 kB\n"
@@ -110,11 +174,11 @@ void CheckHostBudgets() {
          "missing MemAvailable stays nullopt");
   // The two budget functions each sample live RAM, so they are checked against
   // the relation their formulas imply -- budget = pinnable / 2 and ceiling =
-  // pinnable + CmaFree - max(CmaFree, headroom), between pinnable - headroom
-  // and pinnable -- rather than a ratio between independent samples. A host
-  // or cgroup at or below the headroom legitimately reports a zero ceiling,
-  // which no ratio assertion may treat as a failure; the allowance covers the
-  // drift between the two reads.
+  // pinnable + CmaFree - max(CmaFree, reserve), between pinnable - reserve and
+  // pinnable -- rather than a ratio between independent samples. A zero
+  // ceiling now means outstanding state took more than the reserve left, not
+  // that the host is small, so it is no longer a legitimate answer merely for
+  // one; the allowance covers the drift between the two reads.
   const auto budget =
       static_cast<std::uint64_t>(gufo::ext::HostSnapshotBudgetBytes());
   const auto ceiling =
@@ -123,8 +187,12 @@ void CheckHostBudgets() {
   Expect(ceiling <= budget * 2 + 2 * kDriftBytes,
          "the ceiling never exceeds pinnable memory");
   if (ceiling == 0) {
-    Expect(budget * 2 <= gufo::ext::kHostSnapshotHeadroomBytes + kDriftBytes,
-           "a zero ceiling only appears at or below the headroom");
+    const auto live = gufo::ext::SampleHostMemory();
+    const auto reserve = gufo::ext::HostReserveBytes(live);
+    Expect(live.cma_free >= live.available ||
+               live.outstanding >=
+                   live.available - std::max(live.cma_free, reserve),
+           "a zero ceiling means the reserve was already spent");
   } else {
     Expect(ceiling + gufo::ext::kHostSnapshotHeadroomBytes + 2 * kDriftBytes >=
                budget * 2,
@@ -136,6 +204,7 @@ void CheckHostBudgets() {
          "free CMA pages and the headroom overlap");
   Expect(gufo::ext::kHostSnapshotHeadroomBytes == (std::uint64_t{4} << 30),
          "headroom stays 4 GiB");
+  CheckHostReserveProfiles();
 }
 
 void CheckReasoningTags() {

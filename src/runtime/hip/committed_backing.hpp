@@ -23,9 +23,17 @@ namespace gufo::hip {
 /// from `free_before` to `free_after` still leaves kDispatchReserve, or took
 /// nothing from the heap. Whether registered pages are charged to the heap
 /// differs between hosts, so the caller measures it rather than assuming.
+///
+/// The reserve follows DispatchReserve(): a quarter of the heap once the flat
+/// kDispatchReserve no longer fits. A flat reserve refuses every registration
+/// while the heap is below it, which on a host whose model fills the heap is
+/// every registration: 949 MiB free against 4 GiB refused the 70 MiB segment
+/// and the cache kept no checkpoint at all. Keep this in step with the fit
+/// test that admits the segment, HeapFitsAboveReserve(), or a segment is
+/// admitted before it is registered and refused after.
 [[nodiscard]] inline bool RegistrationKeepsReserve(std::uint64_t free_before,
                                                    std::uint64_t free_after) {
-  return free_after >= std::min(free_before, kDispatchReserve);
+  return free_after >= DispatchReserve(free_before);
 }
 
 /// True when registering `bytes` took at least half of them from the device

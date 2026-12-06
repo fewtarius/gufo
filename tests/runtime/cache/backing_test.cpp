@@ -646,11 +646,20 @@ void HeapReserveSegments() {
   // #781: 2.9 GiB of heap free, where registered pages are not charged.
   constexpr std::uint64_t tight_heap = 2912776192ull;
   assert(hip::RegistrationKeepsReserve(tight_heap, tight_heap));
-  assert(!hip::RegistrationKeepsReserve(tight_heap, tight_heap - 4096));
+  // The reserve adapts to the heap the way the fit test's does, so a charge
+  // that stays above a quarter of what was free keeps the segment.
+  assert(hip::RegistrationKeepsReserve(tight_heap, tight_heap - 4096));
+  assert(hip::RegistrationKeepsReserve(tight_heap,
+                                       hip::DispatchReserve(tight_heap)));
+  assert(!hip::RegistrationKeepsReserve(tight_heap,
+                                        hip::DispatchReserve(tight_heap) - 1));
   assert(hip::RegistrationKeepsReserve(hip::kDispatchReserve + 100,
                                        hip::kDispatchReserve));
-  assert(!hip::RegistrationKeepsReserve(hip::kDispatchReserve + 100,
-                                        hip::kDispatchReserve - 1));
+  // A flat reserve is 4 GiB only while the heap holds 16 GiB; below that the
+  // reserve follows the heap down, so this is the refused case at both ends.
+  constexpr std::uint64_t roomy_heap = 4 * hip::kDispatchReserve;
+  assert(!hip::RegistrationKeepsReserve(roomy_heap,
+                                        hip::DispatchReserve(roomy_heap) - 1));
   // Heap freed concurrently does not refuse a registration.
   assert(hip::RegistrationKeepsReserve(tight_heap, tight_heap + 4096));
   // A charge of at least half the segment marks a charging host; smaller
@@ -684,14 +693,19 @@ void HeapReserveSegments() {
   assert(asked.size() == 1 &&
          asked.back() == (std::array{block_bytes, tight, tight}));
   heap_charges_registration = true;
+  // One block of heap free, and the segment's own registration takes it all:
+  // below the reserve the heap had, so the segment is released.
+  fake_heap_free = block_bytes;
   assert(!pool.TryAcquire(Category::kPrivateState));
   assert(pool.BlockCount() == 1 && allocations == physical + 2);
-  assert(asked.size() == 2 && asked.back()[2] == tight - block_bytes);
+  assert(asked.size() == 2 && asked.back()[2] == 0);
   assert(ledger.Snapshot().total_bytes == metadata + block_bytes);
   fake_heap_free = hip::kDispatchReserve + block_bytes;
   auto charged = pool.TryAcquire(Category::kPrivateState);
   assert(charged && pool.BlockCount() == 2 &&
          *fake_heap_free == hip::kDispatchReserve);
+  assert(asked.size() == 3 &&
+         asked.back()[2] == hip::kDispatchReserve);
   fail_heap_query = true;
   assert(!pool.TryAcquire(Category::kPrivateState));
   assert(pool.BlockCount() == 2 && allocations == physical + 3);

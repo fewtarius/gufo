@@ -65,7 +65,8 @@ turn still reuses everything up to it.
 ## RAM
 
 The cache lives in host RAM. By default it takes half of the RAM available
-when the model loads, up to 32 GiB, and always leaves 4 GiB for the system.
+when the model loads, up to 32 GiB, and always leaves the host reserve for the
+system: 4 GiB, or half of what is available when the model owns most of RAM.
 
 ```sh
 gufo serve llm --model "$MODEL" --cache-ram-bytes 17179869184   # 16 GiB
@@ -76,6 +77,13 @@ RAM cache off. When the cache is full, Gufo drops the checkpoints it ranks as
 least useful; the [cache reference](internal/cache.md#what-gets-retained)
 describes the order. More RAM keeps more conversations warm; the startup log
 reports the budget it settled on.
+
+The budget is also capped by what the host has left once the model and the
+sessions have taken theirs. On a unified-memory machine the weights, the K/V
+cache and the checkpoints are one pool, so a 25 GiB host holding a 21 GiB
+model serves with a small budget rather than the automatic one. The startup
+log reports the grant as `event=ram_admission`; a host that leaves nothing
+serves without checkpoints and says so with `event=ram_cache_refused`.
 
 A checkpoint that can't fit in the RAM budget is kept on disk only, or not at
 all without `--cache-disk`. Size an explicit `--cache-ram-bytes` to at least

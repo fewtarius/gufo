@@ -166,11 +166,16 @@ std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample) {
 }
 
 std::uint64_t SnapshotCeilingBytes(const HostMemorySample& sample) {
+  const auto reserve = HostReserveBytes(sample);
   const auto host = SaturatingSubtract(
-      sample.available, std::max(sample.cma_free, kHostSnapshotHeadroomBytes));
+      sample.available, std::max(sample.cma_free, reserve));
   const auto cgroup =
-      SaturatingSubtract(sample.cgroup_available, kHostSnapshotHeadroomBytes);
+      SaturatingSubtract(sample.cgroup_available, reserve);
   return SaturatingSubtract(std::min(host, cgroup), sample.outstanding);
+}
+
+std::uint64_t HostReserveBytes(const HostMemorySample& sample) {
+  return std::min(kHostSnapshotHeadroomBytes, sample.available / 2);
 }
 
 std::uint64_t HostAvailableBytes() {
@@ -197,7 +202,7 @@ std::string DescribeHostMemory(const HostMemorySample& sample,
   return text +
          " outstanding_state_bytes=" + std::to_string(sample.outstanding) +
          " host_reserve_bytes=" +
-         std::to_string(reserve.value_or(kHostSnapshotHeadroomBytes)) +
+         std::to_string(reserve.value_or(HostReserveBytes(sample))) +
          " host_ceiling_bytes=" + std::to_string(SnapshotCeilingBytes(sample));
 }
 

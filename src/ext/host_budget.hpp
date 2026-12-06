@@ -75,8 +75,23 @@ struct HostMemorySample {
 [[nodiscard]] std::uint64_t PinnableBytes(const HostMemorySample& sample);
 /// Automatic snapshot budget: half of PinnableBytes().
 [[nodiscard]] std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample);
+/// The RAM the ceiling leaves for the host's other users: the fixed
+/// kHostSnapshotHeadroomBytes, and never more than half the memory the sample
+/// has available.
+///
+/// A flat reserve is sized for a host whose model is a fraction of RAM. A
+/// unified-memory host that gives most of its memory to the model leaves less
+/// than the reserve available, and a reserve subtracted there saturates to a
+/// zero ceiling: the checkpoint cache is then refused outright on a host that
+/// does have memory free, and the refusal reads like a property of the model
+/// rather than of the formula. Half of what is available is memory the host is
+/// not using at the moment it is read, so the cache may hold the other half.
+///
+/// A host with more than twice the reserve available is unaffected: the cap
+/// does not apply and the reserve is the full constant.
+[[nodiscard]] std::uint64_t HostReserveBytes(const HostMemorySample& sample);
 /// Most an explicit cache limit may pin: available less the larger of free
-/// CMA pages and kHostSnapshotHeadroomBytes, within the cgroup limit less the
+/// CMA pages and HostReserveBytes(), within the cgroup limit less the
 /// headroom, less outstanding state. The reserve and free CMA pages overlap:
 /// the OS and other processes keep their headroom in pages pins cannot use,
 /// so it is not subtracted twice (#1198). Pins still never count CMA pages.
@@ -104,7 +119,7 @@ struct HostMemorySample {
 [[nodiscard]] std::uint64_t HostHeadroomBytes(const HostMemorySample& sample);
 /// The sample and the ceiling it implies, as space-separated key=value pairs
 /// for refusal logs. `reserve` names the reserve the caller measured against
-/// when it is not kHostSnapshotHeadroomBytes.
+/// when it is not HostReserveBytes().
 [[nodiscard]] std::string DescribeHostMemory(
     const HostMemorySample& sample,
     std::optional<std::uint64_t> reserve = std::nullopt);

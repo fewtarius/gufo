@@ -60,8 +60,10 @@ std::vector<std::int32_t> LagunaEngineTokens(
 constexpr std::string_view kLagunaStateAbi = "laguna-rocm-session-v1";
 
 [[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks() {
-  return {[] { return ext::HostSnapshotCeilingBytes(); },
-          [](std::string_view) {}, [](std::string_view) {}};
+  return {
+      [] { return ext::HostSnapshotCeilingBytes(); },
+      [](std::string_view message) { server::Logger::Warn("cache", message); },
+      [](std::string_view message) { server::Logger::Info("cache", message); }};
 }
 
 }  // namespace

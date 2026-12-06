@@ -33,6 +33,15 @@ namespace gufo::ext {
 /// Unified-memory device allocations draw from the same RAM, so HIP's device
 /// capacity is not used.
 [[nodiscard]] std::uint64_t HostAvailableBytes();
+/// Host RAM available right now, after cgroup limits, or nullopt when the
+/// host cannot say. Reads the same sources as the load-time budget through the
+/// pure parsers, so the two agree on what "available" means.
+///
+/// Nullopt matters: the load-time path falls back to a coarser figure when
+/// /proc/meminfo is unreadable, which is right once at startup and wrong as a
+/// pressure signal, because it would trim a cache on a read failure. A host
+/// with no /proc (Windows builds) reports nullopt and pressure stays inert.
+[[nodiscard]] std::optional<std::uint64_t> SampleAvailableRamBytes();
 /// RAM an explicit --cache-ram-bytes leaves to the host's other users: the
 /// kernel, the desktop and every other process's resident memory.
 ///

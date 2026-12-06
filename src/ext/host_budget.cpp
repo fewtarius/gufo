@@ -182,6 +182,20 @@ std::uint64_t HostAvailableBytes() {
   return PinnableBytes(SampleHostMemory());
 }
 
+std::optional<std::uint64_t> SampleAvailableRamBytes() {
+  std::ifstream meminfo("/proc/meminfo");
+  std::ostringstream meminfo_text;
+  meminfo_text << meminfo.rdbuf();
+  const auto parsed = MeminfoAvailableBytes(meminfo_text.str());
+  if (!parsed)
+    return std::nullopt;
+  std::ifstream membership("/proc/self/cgroup");
+  std::ostringstream membership_text;
+  membership_text << membership.rdbuf();
+  return CgroupAvailableBytes("/sys/fs/cgroup", membership_text.str(),
+                              *parsed);
+}
+
 std::uint64_t HostReserveShortfallBytes(const HostMemorySample& sample) {
   return SaturatingSubtract(
       std::max(sample.cma_free, kHostSnapshotHeadroomBytes), sample.available);

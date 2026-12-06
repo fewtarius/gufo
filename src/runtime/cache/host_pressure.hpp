@@ -29,9 +29,13 @@ struct HostPressureVerdict {
 // collapse the budget: the configured ceiling comes back and no trim is asked
 // for, because a failed read is evidence about the reader, not about pressure.
 //
-// A host at or below floor_bytes affords the cache nothing new. Callers that
-// must keep checkpoints alive at all costs clamp the ceiling themselves; this
-// function reports what the host says, not what the caller hopes to hear.
+// floor_bytes is the reserve the host's other users keep, and it is capped at
+// half of available_bytes so a reserve the host cannot pay never zeroes the
+// ceiling. That is the same rule ext::HostReserveBytes applies where the cache
+// is sized; the two must agree, or a grant sized there is refused here. A host
+// with nothing left still affords the cache nothing, and callers that must keep
+// checkpoints alive at all costs clamp the ceiling themselves: this function
+// reports what the host says, not what the caller hopes to hear.
 [[nodiscard]] HostPressureVerdict HostPressure(
     std::size_t configured_ram_bytes,
     std::optional<std::uint64_t> available_bytes, std::uint64_t floor_bytes,
@@ -49,6 +53,23 @@ struct HostPressureVerdict {
 // ceiling, which gates what new admissions may add.
 [[nodiscard]] bool ShouldTrimRecord(std::size_t records, std::size_t held_bytes,
                                     std::size_t ceiling_bytes) noexcept;
+
+// Staging backing a cache takes when its captures go to disk only.
+//
+// A disk capture is copied through the backing and releases the pages, so the
+// pool is sized from the room to write, not the room to retain. `plan_bytes`
+// is the retention ceiling the memory plan sized for this host; it reads zero
+// on a host whose model fills RAM, while the live host still keeps room above
+// its reserve, so the larger of the two is the room to borrow.
+//
+// Half of that, and never more than `cap_bytes`: the backing shares its pool
+// with the prefill arena, which is the larger consumer and the one that cannot
+// give memory back. Measured on a 25.2 GiB host at a 98K context, a backing
+// sized to the whole ceiling left the arena short and a 9159-token prefill died
+// on a HIP page fault. A smaller pool costs concurrent captures, not storage.
+[[nodiscard]] std::size_t DiskOnlyBackingBytes(std::size_t plan_bytes,
+                                               std::size_t host_bytes,
+                                               std::size_t cap_bytes) noexcept;
 
 }  // namespace gufo::cache
 

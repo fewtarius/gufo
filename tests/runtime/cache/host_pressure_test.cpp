@@ -40,15 +40,33 @@ void TightHostTightensTheCeiling() {
   assert(!verdict.should_trim);
 }
 
-void FloorExhaustedAffordsNothing() {
+void ShortHostHalvesItselfInsteadOfZeroing() {
+  // The floor is capped at half of what the host has, so a reserve the host
+  // cannot pay never takes the whole available figure. A flat 4 GiB floor read
+  // 3.19 GiB available as zero and the cache retained nothing on a host that
+  // still had 1.5 GiB to lend it.
   assert(HostPressure(8 * kGiB, std::uint64_t{4} * kGiB, 4 * kGiB, 0)
-             .ram_ceiling_bytes == 0);
+             .ram_ceiling_bytes == 2 * kGiB);
   assert(HostPressure(8 * kGiB, std::uint64_t{3} * kGiB, 4 * kGiB, 0)
-             .ram_ceiling_bytes == 0);
+             .ram_ceiling_bytes == std::uint64_t{3} * kGiB / 2);
+  assert(HostPressure(8 * kGiB, std::uint64_t{1} * kMiB, 4 * kGiB, 0)
+             .ram_ceiling_bytes == kMiB / 2);
   // Only the overshoot test asks for a trim, and a cache holding nothing is
   // not trimming however short the host is.
   assert(!HostPressure(8 * kGiB, std::uint64_t{1} * kMiB, 4 * kGiB, 0)
               .should_trim);
+}
+
+void PressureNeverZeroesAGrantTheHostCanAfford() {
+  // The regression: the constructor sized a 4 MiB cache with min(4 GiB,
+  // available/2) left to the host, then this reading reserved a flat 4 GiB
+  // from the same 3.19 GiB and reported zero, so every capture was refused.
+  // The two readings answer one question and must not disagree.
+  constexpr std::size_t configured = 4 * kMiB;
+  const auto verdict =
+      HostPressure(configured, std::uint64_t{3195} * kMiB, 4 * kGiB, 0);
+  assert(verdict.ram_ceiling_bytes == configured);
+  assert(!verdict.should_trim);
 }
 
 void CeilingNeverRisesAboveTheConfiguredBudget() {
@@ -79,7 +97,8 @@ void OvershootTestDoesNotWrap() {
   // value near SIZE_MAX from flipping the margin test.
   const auto verdict = HostPressure(8 * kGiB, std::uint64_t{4} * kGiB, 4 * kGiB,
                                     std::numeric_limits<std::size_t>::max());
-  assert(verdict.ram_ceiling_bytes == 0);
+  // Half of the 4 GiB the host has, which is the reserve it can pay.
+  assert(verdict.ram_ceiling_bytes == 2 * kGiB);
   assert(verdict.should_trim);
 }
 
@@ -157,13 +176,30 @@ void CeilingGatesReclaim() {
   assert(!fixture.policy.Reclaim(request));
 }
 
+void DiskOnlyBackingFollowsTheLiveHost() {
+  // The plan reads zero on a host whose model fills RAM, and the live host
+  // still has room to write a checkpoint through, so the backing takes the
+  // larger of the two rather than the plan's zero.
+  assert(DiskOnlyBackingBytes(0, 275 * kMiB, 512 * kMiB) == 275 * kMiB / 2);
+  // Half the room, not all of it: the backing shares its pool with the
+  // prefill arena.
+  assert(DiskOnlyBackingBytes(512 * kMiB, 0, 512 * kMiB) == 256 * kMiB);
+  // The cap holds on a host with room to spare.
+  assert(DiskOnlyBackingBytes(4 * kGiB, 0, 512 * kMiB) == 512 * kMiB);
+  assert(DiskOnlyBackingBytes(8 * kGiB, 8 * kGiB, 512 * kMiB) == 512 * kMiB);
+  // A host with nothing to lend sizes nothing, and the caller serves without
+  // a disk cache instead of building a zero-byte queue.
+  assert(DiskOnlyBackingBytes(0, 0, 512 * kMiB) == 0);
+}
+
 }  // namespace
 
 int main() {
   UnreadableHostLeavesTheBudgetAlone();
   ComfortableHostKeepsTheConfiguredCeiling();
   TightHostTightensTheCeiling();
-  FloorExhaustedAffordsNothing();
+  ShortHostHalvesItselfInsteadOfZeroing();
+  PressureNeverZeroesAGrantTheHostCanAfford();
   CeilingNeverRisesAboveTheConfiguredBudget();
   TrimNeedsAWholeMarginOfOvershoot();
   OvershootTestDoesNotWrap();
@@ -172,5 +208,6 @@ int main() {
   RamBudgetTakesTheMinimum();
   CeilingGatesAdmission();
   CeilingGatesReclaim();
+  DiskOnlyBackingFollowsTheLiveHost();
   return 0;
 }

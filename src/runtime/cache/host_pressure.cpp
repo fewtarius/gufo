@@ -10,12 +10,21 @@ HostPressureVerdict HostPressure(std::size_t configured_ram_bytes,
                                  std::size_t held_bytes) noexcept {
   if (!available_bytes)
     return {configured_ram_bytes, false};
-  // Subtraction rather than comparison against available: an availability at
-  // or below the floor affords the cache nothing, and the difference can never
-  // overflow because it is only taken when positive.
+  // The floor is a reserve for the host's other users, so it is capped at half
+  // of what the host still has. A flat reserve larger than the host saturates
+  // the affordable figure to zero and refuses a cache the host can pay for:
+  // ext::HostReserveBytes answers the same question for the constructor, and
+  // the two must agree, or a grant sized there is zeroed here on the first
+  // turn. Measured on a 25.2 GiB host whose model fills most of RAM, 3.19 GiB
+  // available against a flat 4 GiB floor read zero and the cache retained
+  // nothing while its own log said it was on.
+  const std::uint64_t reserve =
+      std::min<std::uint64_t>(floor_bytes, *available_bytes / 2);
+  // Subtraction rather than comparison against available: the difference can
+  // never overflow because it is only taken when positive.
   const std::size_t affordable =
-      *available_bytes > floor_bytes
-          ? static_cast<std::size_t>(*available_bytes - floor_bytes)
+      *available_bytes > reserve
+          ? static_cast<std::size_t>(*available_bytes - reserve)
           : 0;
   const std::size_t ceiling = std::min(configured_ram_bytes, affordable);
   // Compare down from held instead of up from ceiling so a ceiling near
@@ -28,6 +37,12 @@ HostPressureVerdict HostPressure(std::size_t configured_ram_bytes,
 bool ShouldTrimRecord(std::size_t records, std::size_t held_bytes,
                       std::size_t ceiling_bytes) noexcept {
   return records > 1 && held_bytes > ceiling_bytes;
+}
+
+std::size_t DiskOnlyBackingBytes(std::size_t plan_bytes,
+                                 std::size_t host_bytes,
+                                 std::size_t cap_bytes) noexcept {
+  return std::min(cap_bytes, std::max(plan_bytes, host_bytes) / 2);
 }
 
 }  // namespace gufo::cache

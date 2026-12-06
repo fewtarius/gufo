@@ -643,7 +643,7 @@
   },
   "limitations": [
     "Antirez is an independent, unofficial implementation; these differential bounds do not identify which model is more accurate.",
-    "Only the HC precision hypothesis was ablated; it does not explain every difference. No production numerical fix is justified by this audit.",
+    "Only the HC precision hypothesis was tested in isolation; it does not explain every difference. No production numerical fix is justified by this audit.",
     "Same top token does not establish equal probability distributions or task accuracy.",
     "No new speed matrix, 105-case continuation scoring, or 75-question capability evaluation was run."
   ],

@@ -16,6 +16,15 @@ FIXTURES = ROOT / "tests/extensions/fixture"
 BASE = [json.loads((FIXTURES / f"{name}.json").read_text()) for name in ("alpha", "beta", "base")]
 MODULE = ROOT / "cmake/GufoExtension.cmake"
 DIAGNOSTICS = []
+
+# The independent schema oracle. The nix dev shell and CI provide it; a host
+# without it reports the schema contracts as skipped rather than failed, so a
+# missing optional library is not mistaken for a broken manifest.
+try:
+    import jsonschema as _jsonschema
+except ModuleNotFoundError:  # pragma: no cover - depends on the host
+    _jsonschema = None
+
 spec = importlib.util.spec_from_file_location("extension_api", ROOT / "tools/ci/check-extension-api.py")
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
@@ -335,26 +344,25 @@ class ConfigureTests(unittest.TestCase):
             self.assertLess(excluded.index("::alpha_register(registry)"), excluded.index("::beta_register(registry)"))
 
 
+@unittest.skipUnless(_jsonschema is not None,
+                     "jsonschema is not installed; see tests/functional/requirements.txt")
 class SchemaTests(unittest.TestCase):
     def test_decision_capability(self):
-        import jsonschema
         decision = copy.deepcopy(BASE[0])
         decision["providers"][0]["capability"] = "decision"
         schema = json.loads((ROOT / "schemas/extension.schema.json").read_text())
-        jsonschema.Draft202012Validator(schema).validate(decision)
+        _jsonschema.Draft202012Validator(schema).validate(decision)
 
     def test_rerank_capability(self):
-        import jsonschema
         rerank = copy.deepcopy(BASE[0])
         rerank["providers"][0]["capability"] = "rerank"
         schema = json.loads((ROOT / "schemas/extension.schema.json").read_text())
-        jsonschema.Draft202012Validator(schema).validate(rerank)
+        _jsonschema.Draft202012Validator(schema).validate(rerank)
 
     def test_full_schema(self):
-        import jsonschema
         schema = json.loads((ROOT / "schemas/extension.schema.json").read_text())
-        jsonschema.Draft202012Validator.check_schema(schema)
-        validator = jsonschema.Draft202012Validator(schema)
+        _jsonschema.Draft202012Validator.check_schema(schema)
+        validator = _jsonschema.Draft202012Validator(schema)
         for manifest in BASE:
             validator.validate(manifest)
         for path in sorted((ROOT / "src").glob("**/extension.json")):
@@ -366,13 +374,13 @@ class SchemaTests(unittest.TestCase):
             for key in path[:-1]:
                 parent = parent[key]
             parent[path[-1]] = "x\0y"
-            with self.subTest(nul=path), self.assertRaises(jsonschema.ValidationError):
+            with self.subTest(nul=path), self.assertRaises(_jsonschema.ValidationError):
                 validator.validate(invalid)
         for field, value in (("docs", {"title": "x\0y", "inputs": "GGUF", "guide": "README.md"}),
                              ("compile_definitions", {"BAD\0KEY": "value"})):
             invalid = copy.deepcopy(BASE[0])
             invalid[field] = value
-            with self.subTest(nul_optional=field), self.assertRaises(jsonschema.ValidationError):
+            with self.subTest(nul_optional=field), self.assertRaises(_jsonschema.ValidationError):
                 validator.validate(invalid)
         literal = copy.deepcopy(BASE[0])
         literal["options"][0]["help"] = r"x\u0000y"
@@ -380,7 +388,7 @@ class SchemaTests(unittest.TestCase):
         for field in ("entry", "provider_entry"):
             invalid = copy.deepcopy(BASE[0])
             (invalid if field == "entry" else invalid["providers"][0])["entry"] = "delete"
-            with self.subTest(keyword=field), self.assertRaises(jsonschema.ValidationError):
+            with self.subTest(keyword=field), self.assertRaises(_jsonschema.ValidationError):
                 validator.validate(invalid)
         # Every RFC packaging/CI optional field is accepted and type-checked.
         broad = copy.deepcopy(BASE[0])
@@ -399,14 +407,14 @@ class SchemaTests(unittest.TestCase):
                              ("compile_definitions", {"INVALID": False}), ("production_paths", {"include": []})):
             invalid = copy.deepcopy(broad)
             invalid[field] = value
-            with self.subTest(field=field), self.assertRaises(jsonschema.ValidationError):
+            with self.subTest(field=field), self.assertRaises(_jsonschema.ValidationError):
                 validator.validate(invalid)
         # Every artifact key carries the key kind configure requires
         # (gguf|safetensors|manifest|diffusers in cmake/GufoExtension.cmake).
         for key in ("arbitrary:key", "gguf", "GGUF:x"):
             invalid = copy.deepcopy(broad)
             invalid["providers"][0]["keys"] = [key]
-            with self.subTest(artifact_key=key), self.assertRaises(jsonschema.ValidationError):
+            with self.subTest(artifact_key=key), self.assertRaises(_jsonschema.ValidationError):
                 validator.validate(invalid)
 
 

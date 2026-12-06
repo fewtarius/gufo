@@ -129,7 +129,10 @@ void TestBoundedDiagnostic() {
   Expect(json.find("\"pageSizeBytes\":") != std::string::npos,
          "page size serialized");
   const auto validation = gufo::diagnostics::ValidateArtifactContent(json);
-  Expect(validation.is_valid, "allocation artifact validates");
+  std::string errors;
+  for (const auto& error : validation.errors)
+    errors += "\n  " + error;
+  Expect(validation.is_valid, "allocation artifact validates" + errors);
 }
 
 void TestSchemaFixture() {

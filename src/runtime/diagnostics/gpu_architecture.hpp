@@ -49,6 +49,12 @@ inline constexpr std::array<std::string_view, 11> kSupportedGpuArchitectures{
 // A PCI id cannot always identify an architecture: AMD reuses ids across
 // silicon. The HIP query is authoritative; this table only provides a
 // fallback for the case where the HIP runtime is unavailable.
+//
+// The comparison ignores case. The kernel writes the device id in uppercase
+// hex in a device's uevent (PCI_ID=1002:15BF) while the table is lowercase,
+// and ids without a hex letter in them hid the difference: every Strix Halo
+// id is digits only, so the lookup worked there and returned nothing on a
+// Phoenix host whose id is 15bf.
 [[nodiscard]] inline std::string_view GpuArchitectureFromPciId(
     std::string_view pci_id) {
   struct Entry {
@@ -82,8 +88,16 @@ inline constexpr std::array<std::string_view, 11> kSupportedGpuArchitectures{
       {"1002:1650", "gfx1102"},
       {"1002:1651", "gfx1102"},
   }};
+  const auto lower = [](std::string_view text) {
+    std::string result(text);
+    for (auto& c : result)
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c - 'A' + 'a');
+    return result;
+  };
+  const auto wanted = lower(pci_id);
   for (const auto& entry : kEntries) {
-    if (entry.pci_id == pci_id)
+    if (entry.pci_id == wanted)
       return entry.architecture;
   }
   return {};

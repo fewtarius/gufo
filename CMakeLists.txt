@@ -1709,6 +1709,13 @@ endfunction()
   add_test(NAME linux_sysfs_test COMMAND linux_sysfs_test)
   set_tests_properties(linux_sysfs_test PROPERTIES LABELS "cpu;diagnostics")
 
+  add_executable(gpu_architecture_test
+    tests/runtime/diagnostics/gpu_architecture_test.cpp)
+  target_link_libraries(gpu_architecture_test PRIVATE gufo_diagnostics)
+  add_test(NAME gpu_architecture_test COMMAND gpu_architecture_test)
+  set_tests_properties(gpu_architecture_test PROPERTIES
+    LABELS "cpu;diagnostics")
+
   add_executable(bandwidth_test tests/runtime/diagnostics/bandwidth_test.cpp)
   target_compile_definitions(bandwidth_test PRIVATE TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/diagnostics")
   target_link_libraries(bandwidth_test PRIVATE gufo_diagnostics)

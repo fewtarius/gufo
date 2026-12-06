@@ -123,8 +123,14 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
       inv.gpu.architecture = std::string(pci_arch);
       inv.gpu.availability = "available";
     } else {
-      inv.gpu.architecture = primary_gpu.pci_id;
-      inv.gpu.availability = "detected (" + primary_gpu.pci_id + ")";
+      // An unknown PCI id is not an architecture. Writing it here put
+      // "gpuArchitecture": "1002:15BF" into every artifact this host
+      // produced, which the validator rejects and no consumer can use. The
+      // id is already reported as pci_id; the architecture stays unknown and
+      // availability says so.
+      inv.gpu.architecture.clear();
+      inv.gpu.availability =
+          "detected (" + primary_gpu.pci_id + "), architecture unknown";
     }
   }
 

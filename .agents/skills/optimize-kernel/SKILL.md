@@ -66,7 +66,7 @@ changing dispatch. Follow the user's machine, time, and Git instructions.
   experts, but single-request experts need a compact path.
   Qualify draft controllers on both ordinary and perfect-acceptance prompts.
   Context-dependent attention cost favored shorter blocks here, but treating
-  a capped accepted-run estimate as uncensored slowed perfect acceptance.
+  a capped accepted-run estimate as unclamped slowed perfect acceptance.
   Compare completed-token rates; raw acceptance fractions depend on draft width.
   Group independent small projections in the launch grid and quantize batch
   activations once in idle prefill scratch. Preserve each row's original

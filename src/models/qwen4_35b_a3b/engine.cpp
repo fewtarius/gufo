@@ -199,8 +199,7 @@ std::shared_ptr<Model> Model::Load(
   const bool keep_q8_head =
       m->mtp_weights_ != nullptr || !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, keep_q8_head,
-                                         error_msg);
+                                         *m->source_, keep_q8_head, error_msg);
   if (!m->device_) {
     return nullptr;
   }

@@ -492,7 +492,7 @@ void TestQ4_KReencode() {
     iq4xs[i] = static_cast<std::uint8_t>((i * 37) + 11);
   }
   for (std::size_t b = 0; b < kBlocks; ++b) {
-    iq4xs[b * kIq4XsBytes] = 0x66;      // F16 0x2E66, about 0.1
+    iq4xs[b * kIq4XsBytes] = 0x66;  // F16 0x2E66, about 0.1
     iq4xs[b * kIq4XsBytes + 1] = 0x2E;
   }
   std::vector<float> decoded(kElements);

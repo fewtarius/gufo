@@ -103,8 +103,7 @@ QueryDeviceLocalBudget() {
     if (detail::HipSucceeded(hipMemGetInfo(&raw_free, &raw_total)))
       memory.hip_free_raw_bytes = raw_free;
   }
-  memory.outstanding_bytes =
-      mem::StateLedger::Process().OutstandingBytes();
+  memory.outstanding_bytes = mem::StateLedger::Process().OutstandingBytes();
   {
     int device = 0;
     int integrated = 0;
@@ -136,21 +135,16 @@ inline void LogStateCapacity(const AdmissionMemory& memory,
       "loader",
       "event=state_capacity hip_total_bytes=" +
           std::to_string(memory.hip_total_bytes) +
-          " hip_free_bytes=" +
-          std::to_string(memory.hip_free_bytes) +
-          " hip_free_raw_bytes=" +
-          std::to_string(memory.hip_free_raw_bytes) +
-          " outstanding_bytes=" +
-          std::to_string(memory.outstanding_bytes) +
+          " hip_free_bytes=" + std::to_string(memory.hip_free_bytes) +
+          " hip_free_raw_bytes=" + std::to_string(memory.hip_free_raw_bytes) +
+          " outstanding_bytes=" + std::to_string(memory.outstanding_bytes) +
           " integrated=" + (memory.integrated ? "1" : "0") +
           " dxgi_budget_bytes=" +
-          (memory.local.has_value()
-               ? std::to_string(memory.local->budget_bytes)
-               : std::string("0")) +
+          (memory.local.has_value() ? std::to_string(memory.local->budget_bytes)
+                                    : std::string("0")) +
           " dxgi_usage_bytes=" +
-          (memory.local.has_value()
-               ? std::to_string(memory.local->usage_bytes)
-               : std::string("0")) +
+          (memory.local.has_value() ? std::to_string(memory.local->usage_bytes)
+                                    : std::string("0")) +
           " host_available_bytes=" +
           (memory.host_available_bytes.has_value()
                ? std::to_string(*memory.host_available_bytes)

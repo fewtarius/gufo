@@ -65,9 +65,10 @@ static_assert(kQwenMaxResumeTokens ==
 /// grow past the grant, and the growth then fails silently.
 [[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks(
     std::size_t host_ceiling) {
-  return {[host_ceiling] { return host_ceiling; },
-          [](std::string_view message) { server::Logger::Warn("cache", message); },
-          [](std::string_view message) { server::Logger::Info("cache", message); }};
+  return {
+      [host_ceiling] { return host_ceiling; },
+      [](std::string_view message) { server::Logger::Warn("cache", message); },
+      [](std::string_view message) { server::Logger::Info("cache", message); }};
 }
 
 /// The K/V cache format the operator selected.

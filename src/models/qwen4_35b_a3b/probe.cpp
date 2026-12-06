@@ -34,7 +34,7 @@ bool ProbeQwen4Gguf(const core::GgufReader& reader) {
   // on the first expert layers of a 4-bit file, so refusing it refuses the
   // whole file.
   static constexpr std::array<core::GgmlType, 6> kExpertFormats = {
-      core::GgmlType::kQ4_K,  core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
+      core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
       core::GgmlType::kQ5_1, core::GgmlType::kQ8_0, core::GgmlType::kIQ4_XS};
   for (const auto& tensor : reader.GetTensors()) {
     auto name = tensor.name;

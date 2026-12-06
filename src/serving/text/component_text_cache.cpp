@@ -322,8 +322,7 @@ std::string HostReserveMessage(std::size_t sessions, std::size_t requested,
   return std::to_string(sessions) +
          (sessions == 1 ? " session leaves " : " sessions leave ") +
          std::to_string(available / kMiB) +
-         " MiB for the RAM cache above the " +
-         std::to_string(reserve / kMiB) +
+         " MiB for the RAM cache above the " + std::to_string(reserve / kMiB) +
          " MiB host reserve" +
          (requested
               ? " (" + std::to_string(requested / kMiB) + " MiB requested)"
@@ -1307,198 +1306,200 @@ struct ComponentTextCache::Impl {
       // staging ceiling are both zero reaches it, so serve without disk
       // checkpoints rather than fail the load.
       if (ram == 0) {
-        Logger::Warn(
-            "cache",
-            "schema=component-cache-v1 event=disk_unavailable "
-            "reason=no_staging_backing disk_cache=enabled");
+        Logger::Warn("cache",
+                     "schema=component-cache-v1 event=disk_unavailable "
+                     "reason=no_staging_backing disk_cache=enabled");
       } else {
         queue = std::make_unique<cache::PersistenceQueue>(
-          ledger, *streaming, kPersistenceDepth, ram,
-          // The writer does not yield to a slot that is busy only because
-          // an acquire waits for its writes, but still yields to other busy
-          // sessions, as long as it would without the wait (yield_limit):
-          // decoders running beside the wait keep their ITL. The yield
-          // window starts when the writer takes a job, so the awaited write,
-          // and each one queued ahead of it, may still yield up to
-          // yield_limit to other busy sessions: under concurrent decode, a
-          // wait with a shorter limit may time out, inline ones included,
-          // though those sessions cannot step then. Idle preservation of
-          // other slots (IdleSpillConfig) still pauses while the waiting
-          // slot is busy: at most kWriteWaitCap, and resuming it would
-          // compete with the write.
-          [this] {
-            const std::lock_guard lock(mutex);
-            return std::ranges::none_of(entries, [](const auto& entry) {
-              return entry->busy && !entry->write_waiting;
-            });
-          },
-          [this](cache::CheckpointId id, bool success) {
-            // The job releases its staged backing as it completes; waiting
-            // captures also poll, so this only shortens their wait.
-            staging_released.notify_all();
-            // Wake acquires waiting for this write after it left
-            // pending_durable and, on success, was tracked and indexed.
-            struct Settled {
-              std::condition_variable& settled;
-              ~Settled() { settled.notify_all(); }
-            } const settled{write_settled};
-            if (success)
-              WaitForDiskReclamation();
-            const std::lock_guard lock(mutex);
-            const bool was_demoted = id == demotion_id;
-            if (was_demoted)
-              demotion_id = {};
-            std::size_t tokens = 0;
-            for (auto& checkpoint : pending)
-              if (checkpoint && checkpoint->Id() == id) {
-                tokens = checkpoint->Tokens().size();
-                checkpoint.reset();
-              }
-            std::shared_ptr<DurableCapture> completed;
-            for (auto& capture : pending_durable)
-              if (capture && capture->manifest.checkpoint == id) {
-                completed = capture;
-                tokens = capture->manifest.tokens.size();
-                capture.reset();
-              }
-            // Its descendants hold what they need of its coverage.
-            struct LetGo {
-              DurableCapture* capture;
-              ~LetGo() {
-                if (capture) {
-                  capture->inherits.reset();
-                  capture->coverage.reset();
+            ledger, *streaming, kPersistenceDepth, ram,
+            // The writer does not yield to a slot that is busy only because
+            // an acquire waits for its writes, but still yields to other busy
+            // sessions, as long as it would without the wait (yield_limit):
+            // decoders running beside the wait keep their ITL. The yield
+            // window starts when the writer takes a job, so the awaited write,
+            // and each one queued ahead of it, may still yield up to
+            // yield_limit to other busy sessions: under concurrent decode, a
+            // wait with a shorter limit may time out, inline ones included,
+            // though those sessions cannot step then. Idle preservation of
+            // other slots (IdleSpillConfig) still pauses while the waiting
+            // slot is busy: at most kWriteWaitCap, and resuming it would
+            // compete with the write.
+            [this] {
+              const std::lock_guard lock(mutex);
+              return std::ranges::none_of(entries, [](const auto& entry) {
+                return entry->busy && !entry->write_waiting;
+              });
+            },
+            [this](cache::CheckpointId id, bool success) {
+              // The job releases its staged backing as it completes; waiting
+              // captures also poll, so this only shortens their wait.
+              staging_released.notify_all();
+              // Wake acquires waiting for this write after it left
+              // pending_durable and, on success, was tracked and indexed.
+              struct Settled {
+                std::condition_variable& settled;
+                ~Settled() { settled.notify_all(); }
+              } const settled{write_settled};
+              if (success)
+                WaitForDiskReclamation();
+              const std::lock_guard lock(mutex);
+              const bool was_demoted = id == demotion_id;
+              if (was_demoted)
+                demotion_id = {};
+              std::size_t tokens = 0;
+              for (auto& checkpoint : pending)
+                if (checkpoint && checkpoint->Id() == id) {
+                  tokens = checkpoint->Tokens().size();
+                  checkpoint.reset();
                 }
-              }
-            } const let_go{completed.get()};
-            // Once tracked and indexed, the publication's tokens live only
-            // in the catalog's and the index's tries; release the store's
-            // copy on every exit, including a failed Track.
-            struct ReleaseTokens {
-              cache::DiskStore& store;
-              cache::CheckpointId id;
-              ~ReleaseTokens() { store.ReleaseTokens(id); }
-            } const release{*disk, id};
-            if (!success) {
-              if (completed && completed->coverage &&
-                  completed->coverage.use_count() > 1 &&
-                  !std::ranges::all_of(completed->coverage->provides,
-                                       &cache::PersistenceDependency::Lost)) {
-                try {
-                  std::erase_if(handed_over,
-                                [](const auto& c) { return c.expired(); });
-                  handed_over.push_back(completed->coverage);
-                } catch (const std::bad_alloc&) {
-                  // Optional: an unpinned descendant write may fail.
+              std::shared_ptr<DurableCapture> completed;
+              for (auto& capture : pending_durable)
+                if (capture && capture->manifest.checkpoint == id) {
+                  completed = capture;
+                  tokens = capture->manifest.tokens.size();
+                  capture.reset();
                 }
-              }
-              Logger::Info(
-                  "cache",
-                  "schema=component-cache-v1 event=persistence_incomplete "
-                  "checkpoint_id=" +
-                      std::to_string(id.value) +
-                      " tokens=" + std::to_string(tokens) +
-                      (id.value == discarding_checkpoint ? " reason=retired"
-                                                         : ""));
-              return;
-            }
-            // Over the metadata allowance, older checkpoints retire first.
-            catalog->Track(id, [](const auto& eviction) {
-              (void)LogDiskEviction(eviction, "metadata");
-            });
-            if (catalog->MetadataBytes() > catalog->MetadataAllowance())
-              Logger::Warn(
-                  "cache",
-                  "schema=component-cache-v1 "
-                  "event=disk_metadata_retirement_skipped metadata_bytes=" +
-                      std::to_string(catalog->MetadataBytes()) +
-                      " allowance_bytes=" +
-                      std::to_string(catalog->MetadataAllowance()));
-            if (const auto description = catalog->Find(id)) {
-              const auto count = description->TokenCount();
-              // Captures that inherit this write's chunks, written or not,
-              // now keep it alone from eviction until they finish. A capture
-              // whose chunks it wrote for a superseded ancestor pins it too.
-              // Optional: without the pin, such a write fails, never
-              // publishes a missing chunk.
-              try {
-                if (auto pin = description->Pin()) {
-                  if (completed && completed->coverage &&
-                      completed->coverage.use_count() > 1) {
-                    std::vector<cache::DiskReadPin> pins{pin};
-                    completed->coverage->pins.swap(pins);
-                    completed->coverage->pending.reset();
+              // Its descendants hold what they need of its coverage.
+              struct LetGo {
+                DurableCapture* capture;
+                ~LetGo() {
+                  if (capture) {
+                    capture->inherits.reset();
+                    capture->coverage.reset();
                   }
-                  const auto wrote = [&](const auto& dependencies) {
-                    return std::ranges::any_of(
-                        dependencies, [&](const auto& dependency) {
-                          return dependency.Writer() == id;
-                        });
-                  };
-                  for (auto& capture : pending_durable)
-                    if (capture && capture->inherits &&
-                        wrote(capture->dependencies))
-                      capture->inherits->pins.push_back(pin);
-                  for (const auto& weak : handed_over)
-                    if (const auto coverage = weak.lock();
-                        coverage && wrote(coverage->provides))
-                      coverage->pins.push_back(pin);
-                  std::erase_if(handed_over,
-                                [](const auto& c) { return c.expired(); });
                 }
-              } catch (const std::bad_alloc&) {
-              }
-              if (completed)
-                for (auto& entry : entries)
-                  if (entry->branch == completed->branch &&
-                      (!entry->durable || entry->durable->TokenCount() < count))
-                    entry->durable = description;
-              auto found = index.Lookup(
-                  {identity, description->Tokens(),
-                   cache::InputIdentity(count, description->Manifest().input)});
-              bool attached = false;
-              for (const auto& candidate : found.candidates) {
-                if (candidate.checkpoint && candidate.checkpoint->Id() == id) {
-                  index.AttachDurable(candidate.entry, description);
-                  attached = true;
+              } const let_go{completed.get()};
+              // Once tracked and indexed, the publication's tokens live only
+              // in the catalog's and the index's tries; release the store's
+              // copy on every exit, including a failed Track.
+              struct ReleaseTokens {
+                cache::DiskStore& store;
+                cache::CheckpointId id;
+                ~ReleaseTokens() { store.ReleaseTokens(id); }
+              } const release{*disk, id};
+              if (!success) {
+                if (completed && completed->coverage &&
+                    completed->coverage.use_count() > 1 &&
+                    !std::ranges::all_of(completed->coverage->provides,
+                                         &cache::PersistenceDependency::Lost)) {
+                  try {
+                    std::erase_if(handed_over,
+                                  [](const auto& c) { return c.expired(); });
+                    handed_over.push_back(completed->coverage);
+                  } catch (const std::bad_alloc&) {
+                    // Optional: an unpinned descendant write may fail.
+                  }
                 }
+                Logger::Info(
+                    "cache",
+                    "schema=component-cache-v1 event=persistence_incomplete "
+                    "checkpoint_id=" +
+                        std::to_string(id.value) +
+                        " tokens=" + std::to_string(tokens) +
+                        (id.value == discarding_checkpoint ? " reason=retired"
+                                                           : ""));
+                return;
               }
-              if (!attached)
-                (void)index.Insert(identity, description);
-              std::size_t prior = 0;
-              for (const auto& candidate : found.candidates)
-                if (candidate.boundary < count && Published(candidate) &&
-                    SpacedCheckpoint(candidate))
-                  prior = std::max(
-                      prior, static_cast<std::size_t>(candidate.boundary));
-              const bool spacing_exempt =
-                  description->Manifest().purpose ==
-                      cache::CheckpointPurpose::kGenerated ||
-                  description->Manifest().purpose ==
-                      cache::CheckpointPurpose::kLearned ||
-                  (was_demoted && prior && count - prior < disk_step);
-              Logger::Info(
-                  "cache",
-                  "schema=component-cache-v1 event=published tokens=" +
-                      std::to_string(count) + " checkpoint_id=" +
-                      std::to_string(id.value) + " purpose=" +
-                      std::to_string(static_cast<unsigned>(
-                          description->Manifest().purpose)) +
-                      " spacing_exempt=" + std::to_string(spacing_exempt) +
-                      " payload_bytes=" +
-                      std::to_string(PayloadBytes(description->Manifest())));
-            }
-          },
-          [this](const cache::DiskManifest& manifest) {
-            // A checkpoint larger than the entire disk budget cannot be
-            // admitted by deleting other conversations.
-            const auto bytes = PayloadBytes(manifest);
-            if (bytes > disk_capacity)
-              return false;
-            WaitForDiskReclamation();
-            const std::lock_guard lock(mutex);
-            return LogDiskEviction(catalog->EvictOne(&manifest), "admission");
-          });
+              // Over the metadata allowance, older checkpoints retire first.
+              catalog->Track(id, [](const auto& eviction) {
+                (void)LogDiskEviction(eviction, "metadata");
+              });
+              if (catalog->MetadataBytes() > catalog->MetadataAllowance())
+                Logger::Warn(
+                    "cache",
+                    "schema=component-cache-v1 "
+                    "event=disk_metadata_retirement_skipped metadata_bytes=" +
+                        std::to_string(catalog->MetadataBytes()) +
+                        " allowance_bytes=" +
+                        std::to_string(catalog->MetadataAllowance()));
+              if (const auto description = catalog->Find(id)) {
+                const auto count = description->TokenCount();
+                // Captures that inherit this write's chunks, written or not,
+                // now keep it alone from eviction until they finish. A capture
+                // whose chunks it wrote for a superseded ancestor pins it too.
+                // Optional: without the pin, such a write fails, never
+                // publishes a missing chunk.
+                try {
+                  if (auto pin = description->Pin()) {
+                    if (completed && completed->coverage &&
+                        completed->coverage.use_count() > 1) {
+                      std::vector<cache::DiskReadPin> pins{pin};
+                      completed->coverage->pins.swap(pins);
+                      completed->coverage->pending.reset();
+                    }
+                    const auto wrote = [&](const auto& dependencies) {
+                      return std::ranges::any_of(
+                          dependencies, [&](const auto& dependency) {
+                            return dependency.Writer() == id;
+                          });
+                    };
+                    for (auto& capture : pending_durable)
+                      if (capture && capture->inherits &&
+                          wrote(capture->dependencies))
+                        capture->inherits->pins.push_back(pin);
+                    for (const auto& weak : handed_over)
+                      if (const auto coverage = weak.lock();
+                          coverage && wrote(coverage->provides))
+                        coverage->pins.push_back(pin);
+                    std::erase_if(handed_over,
+                                  [](const auto& c) { return c.expired(); });
+                  }
+                } catch (const std::bad_alloc&) {
+                }
+                if (completed)
+                  for (auto& entry : entries)
+                    if (entry->branch == completed->branch &&
+                        (!entry->durable ||
+                         entry->durable->TokenCount() < count))
+                      entry->durable = description;
+                auto found =
+                    index.Lookup({identity, description->Tokens(),
+                                  cache::InputIdentity(
+                                      count, description->Manifest().input)});
+                bool attached = false;
+                for (const auto& candidate : found.candidates) {
+                  if (candidate.checkpoint &&
+                      candidate.checkpoint->Id() == id) {
+                    index.AttachDurable(candidate.entry, description);
+                    attached = true;
+                  }
+                }
+                if (!attached)
+                  (void)index.Insert(identity, description);
+                std::size_t prior = 0;
+                for (const auto& candidate : found.candidates)
+                  if (candidate.boundary < count && Published(candidate) &&
+                      SpacedCheckpoint(candidate))
+                    prior = std::max(
+                        prior, static_cast<std::size_t>(candidate.boundary));
+                const bool spacing_exempt =
+                    description->Manifest().purpose ==
+                        cache::CheckpointPurpose::kGenerated ||
+                    description->Manifest().purpose ==
+                        cache::CheckpointPurpose::kLearned ||
+                    (was_demoted && prior && count - prior < disk_step);
+                Logger::Info(
+                    "cache",
+                    "schema=component-cache-v1 event=published tokens=" +
+                        std::to_string(count) + " checkpoint_id=" +
+                        std::to_string(id.value) + " purpose=" +
+                        std::to_string(static_cast<unsigned>(
+                            description->Manifest().purpose)) +
+                        " spacing_exempt=" + std::to_string(spacing_exempt) +
+                        " payload_bytes=" +
+                        std::to_string(PayloadBytes(description->Manifest())));
+              }
+            },
+            [this](const cache::DiskManifest& manifest) {
+              // A checkpoint larger than the entire disk budget cannot be
+              // admitted by deleting other conversations.
+              const auto bytes = PayloadBytes(manifest);
+              if (bytes > disk_capacity)
+                return false;
+              WaitForDiskReclamation();
+              const std::lock_guard lock(mutex);
+              return LogDiskEviction(catalog->EvictOne(&manifest), "admission");
+            });
       }
     }
     if (queue && ram_enabled)

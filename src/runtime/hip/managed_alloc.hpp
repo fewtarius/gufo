@@ -87,13 +87,12 @@ public:
     // Each request already carries its own kTailMargin, so a slice is the
     // request rounded to the alignment the kernels load at. The slack covers
     // that rounding; a slice that still will not fit is allocated on its own.
-    const auto want = static_cast<std::size_t>(total_weight_bytes) +
-                      kArenaSlack;
+    const auto want =
+        static_cast<std::size_t>(total_weight_bytes) + kArenaSlack;
     void* base = nullptr;
-    const hipError_t status =
-        placement_ == Placement::kMalloc
-            ? AllocateDeviceOrManaged(&base, want)
-            : AllocateManaged(&base, want);
+    const hipError_t status = placement_ == Placement::kMalloc
+                                  ? AllocateDeviceOrManaged(&base, want)
+                                  : AllocateManaged(&base, want);
     if (status != hipSuccess) {
       // Sticky: clear it so the per-tensor path below sees a clean heap.
       (void)hipGetLastError();

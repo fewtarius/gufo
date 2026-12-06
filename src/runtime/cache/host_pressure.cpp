@@ -39,8 +39,7 @@ bool ShouldTrimRecord(std::size_t records, std::size_t held_bytes,
   return records > 1 && held_bytes > ceiling_bytes;
 }
 
-std::size_t DiskOnlyBackingBytes(std::size_t plan_bytes,
-                                 std::size_t host_bytes,
+std::size_t DiskOnlyBackingBytes(std::size_t plan_bytes, std::size_t host_bytes,
                                  std::size_t cap_bytes) noexcept {
   return std::min(cap_bytes, std::max(plan_bytes, host_bytes) / 2);
 }

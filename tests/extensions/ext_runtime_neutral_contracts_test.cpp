@@ -136,10 +136,10 @@ void CheckHostReserveProfiles() {
   Expect(gufo::ext::SnapshotCeilingBytes(large_apu) ==
              90 * gib - gufo::ext::kHostSnapshotHeadroomBytes - 1 * gib,
          "a large host ceiling is unchanged by the cap");
-  Expect(gufo::ext::HostReserveBytes(large_apu) ==
-             gufo::ext::HostReserveBytes(
-                 HostMemorySample{.available = 512 * gib}),
-         "the cap saturates at the constant once available is twice it");
+  Expect(
+      gufo::ext::HostReserveBytes(large_apu) ==
+          gufo::ext::HostReserveBytes(HostMemorySample{.available = 512 * gib}),
+      "the cap saturates at the constant once available is twice it");
 
   // Monotone in available memory: more free memory never yields less ceiling.
   std::uint64_t previous = 0;
@@ -157,9 +157,8 @@ void CheckHostReserveProfiles() {
          "2 GiB available still admits a cache");
   Expect(gufo::ext::HostReserveBytes(HostMemorySample{.available = 0}) == 0,
          "no available memory reserves nothing");
-  Expect(gufo::ext::SnapshotCeilingBytes(
-             HostMemorySample{.available = 1 * gib, .outstanding = 1 * gib}) ==
-             0,
+  Expect(gufo::ext::SnapshotCeilingBytes(HostMemorySample{
+             .available = 1 * gib, .outstanding = 1 * gib}) == 0,
          "outstanding state still consumes the whole ceiling");
 }
 

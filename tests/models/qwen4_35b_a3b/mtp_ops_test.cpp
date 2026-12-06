@@ -17,8 +17,8 @@
 #include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4_35b_a3b/mtp_sampling.hpp"
-#include "src/runtime/sampling/sampling.hpp"
 #include "src/runtime/quant/ggml_dequant.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 
 namespace q = gufo::models::qwen4_35b_a3b::rocm;
 namespace {

@@ -167,10 +167,9 @@ std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample) {
 
 std::uint64_t SnapshotCeilingBytes(const HostMemorySample& sample) {
   const auto reserve = HostReserveBytes(sample);
-  const auto host = SaturatingSubtract(
-      sample.available, std::max(sample.cma_free, reserve));
-  const auto cgroup =
-      SaturatingSubtract(sample.cgroup_available, reserve);
+  const auto host =
+      SaturatingSubtract(sample.available, std::max(sample.cma_free, reserve));
+  const auto cgroup = SaturatingSubtract(sample.cgroup_available, reserve);
   return SaturatingSubtract(std::min(host, cgroup), sample.outstanding);
 }
 
@@ -192,8 +191,7 @@ std::optional<std::uint64_t> SampleAvailableRamBytes() {
   std::ifstream membership("/proc/self/cgroup");
   std::ostringstream membership_text;
   membership_text << membership.rdbuf();
-  return CgroupAvailableBytes("/sys/fs/cgroup", membership_text.str(),
-                              *parsed);
+  return CgroupAvailableBytes("/sys/fs/cgroup", membership_text.str(), *parsed);
 }
 
 std::uint64_t HostReserveShortfallBytes(const HostMemorySample& sample) {

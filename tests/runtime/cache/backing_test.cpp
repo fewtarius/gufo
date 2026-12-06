@@ -704,8 +704,7 @@ void HeapReserveSegments() {
   auto charged = pool.TryAcquire(Category::kPrivateState);
   assert(charged && pool.BlockCount() == 2 &&
          *fake_heap_free == hip::kDispatchReserve);
-  assert(asked.size() == 3 &&
-         asked.back()[2] == hip::kDispatchReserve);
+  assert(asked.size() == 3 && asked.back()[2] == hip::kDispatchReserve);
   fail_heap_query = true;
   assert(!pool.TryAcquire(Category::kPrivateState));
   assert(pool.BlockCount() == 2 && allocations == physical + 3);

@@ -426,6 +426,18 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
   return *fake;
 }
 
+// The capacity whose usable share, after the pool reserve the claim is
+// checked against, still covers `full` sessions of `session` bytes. Asking
+// through the same helper the runner uses keeps this fixture from encoding
+// how the reserve is sized.
+std::size_t CapacityForFullSessions(std::size_t full, std::size_t session) {
+  const std::size_t need = full * session;
+  std::size_t capacity = need;
+  while (gufo::mem::UsableStateCapacity(capacity) < need)
+    capacity += session;
+  return capacity;
+}
+
 class FakeRunner final : public TextModelRunner {
 public:
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
@@ -463,7 +475,8 @@ public:
       const std::size_t session = demand + control_->shared_fixed_bytes;
       return {
           .resident_weights_bytes = 0,
-          .state_capacity_bytes = *control_->shared_full_sessions * session,
+          .state_capacity_bytes =
+              CapacityForFullSessions(*control_->shared_full_sessions, session),
           .per_request_state_bytes = session,
           .temporary_scratch_bytes = 0,
           .retained_snapshot_capacity_bytes = 1U << 25,
@@ -471,9 +484,11 @@ public:
           .demand_mapped_state_bytes = demand,
       };
     }
+    // Capacity is not what these cases ask about; it holds the eight sessions
+    // plus the reserve the claim is checked against.
     return {
         .resident_weights_bytes = 0,
-        .state_capacity_bytes = 8 * 64,
+        .state_capacity_bytes = CapacityForFullSessions(8, 64),
         .per_request_state_bytes = 64,
         .temporary_scratch_bytes = 0,
         .retained_snapshot_capacity_bytes = 1U << 25,

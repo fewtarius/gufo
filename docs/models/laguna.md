@@ -22,12 +22,18 @@ MODEL=models/laguna/Laguna-S-2.1-UD-Q4_K_XL-00001-of-00003.gguf
 DRAFT=models/laguna/Laguna-S-2.1-DFlash-BF16-gufo.gguf
 gufo serve llm --model "$MODEL" --context 131072
 gufo serve llm --model "$MODEL" --context 131072 \
-  --speculative dflash2 --dflash-model "$DRAFT" --draft-tokens 3
+  --speculative dflash2 --dflash-model "$DRAFT"
 ```
 
 The model path is one shard of the set; keep all three beside it. Laguna is
 text-only, so an image input is refused. `dflash2` is the only speculative
-backend it accepts, and it takes 1 to 15 draft tokens.
+backend it accepts, and it takes 1 to 15 draft tokens. The block length is the
+provider's own default, three tokens; `--draft-tokens` is deprecated and
+ignored, because each model declares its own. Three is the measured setting:
+the sweep that chose it is in
+[the port state](../../src/models/laguna/laguna-port-state.md), where the
+shared default of seven decoded 13.7 tok/s against 21.3 at three on the same
+sixty-token output.
 
 ## Speed
 

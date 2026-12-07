@@ -38,9 +38,11 @@ decode between them, and the checkpoint grid still has boundaries to snap to.
 The drafter is a DFlash2 v1 model in its own BF16 GGUF. It predicts a block of
 tokens from the target's tapped hidden states and each is verified against the
 target's own logits, so an accepted draft is the target's token. The block size
-is `--draft-tokens`. Sampled requests draft too, using the target's temperature
-and a residual resample on a miss; [experiments](EXPERIMENTS.md) records the
-rule.
+is the provider's declared default of three tokens; `--draft-tokens` is
+deprecated and ignored, so this declaration is what sets it. Laguna's runner
+reads the length directly and ignores the draft policy. Sampled requests draft
+too, using the target's temperature and a residual resample on a miss;
+[experiments](EXPERIMENTS.md) records the rule.
 
 ## Attention
 

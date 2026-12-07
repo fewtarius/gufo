@@ -33,6 +33,16 @@ if(TARGET gufo_laguna)
     PRIVATE ${PROJECT_SOURCE_DIR})
   add_test(NAME laguna.pooled_layout COMMAND laguna_pooled_layout_test)
   set_tests_properties(laguna.pooled_layout PROPERTIES LABELS "cpu;laguna")
+
+  # The DFlash2 acceptance gate is arithmetic too. Its window has to be wide
+  # enough that a drafter running at the documented acceptance is not suspended
+  # by sampling noise, and a suspension has to be probeable: a suspended
+  # drafter makes no proposals, so a latch can never observe a recovery.
+  add_executable(laguna_dflash_gate_test dflash_gate_test.cpp)
+  target_include_directories(laguna_dflash_gate_test
+    PRIVATE ${PROJECT_SOURCE_DIR})
+  add_test(NAME laguna.dflash_gate COMMAND laguna_dflash_gate_test)
+  set_tests_properties(laguna.dflash_gate PROPERTIES LABELS "cpu;laguna")
 endif()
 
 if(ENGINE_ENABLE_HIP AND TARGET gufo_laguna_hip)

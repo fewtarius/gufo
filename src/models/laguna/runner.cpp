@@ -30,6 +30,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/laguna/chat_template.hpp"
 #include "src/models/laguna/continuation_adapter.hpp"
+#include "src/models/laguna/dflash_gate.hpp"
 #include "src/models/laguna/gpu/engine.hpp"
 #include "src/models/laguna/settle.hpp"
 #include "src/models/laguna/tool_calls.hpp"
@@ -111,11 +112,8 @@ public:
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
-  struct DrafterStats {
-    std::uint32_t proposed = 0;
-    std::uint32_t accepted = 0;
-    bool suspended = false;
-  };
+  // The gate's decision state; the policy is in dflash_gate.hpp.
+  using DrafterStats = GateState;
   [[nodiscard]] const DrafterStats& drafter_stats() const noexcept {
     return drafter_stats_;
   }
@@ -593,11 +591,14 @@ public:
     // Measured on gfx1151 (docs/models/laguna/KV-Q8.md, BENCHMARKS.md),
     // break-even sits near 45-50% acceptance at depth: 57% acceptance
     // decodes 24.5 tok/s against 18-21 plain, 40% decodes 16.1 against
-    // 18.1. Agent traffic at temperature 0.7+ sits at 17-36% (30% steady
-    // in serving logs), so once a session's acceptance drops below the
-    // threshold over a minimum sample, the drafter is suspended for the
-    // rest of the request and plain decode runs instead. GUFO_DFLASH_GATE
-    // =0 restores the ungated behaviour.
+    // 18.1. GUFO_DFLASH_GATE=0 drafts unconditionally,
+    // GUFO_DFLASH_GATE_THRESHOLD tunes the percentage and
+    // GUFO_DFLASH_GATE_WINDOW the sample it is judged on.
+    //
+    // The window is wide enough that the judgement is not noise, and a
+    // suspension is probed rather than latched: a suspended drafter makes no
+    // proposals, so a latch reads a ratio frozen below the threshold and can
+    // never recover within the request. Both live in dflash_gate.hpp.
     static const bool kDraftGateEnabled = [] {
       const char* v = std::getenv("GUFO_DFLASH_GATE");
       return v == nullptr || std::strcmp(v, "0") != 0;
@@ -609,19 +610,28 @@ public:
         if (pct > 0 && pct <= 100)
           return pct;
       }
-      return 45U;
+      return kGatePercent;
     }();
-    constexpr std::uint32_t kDraftGateMinProposals = 24;
-    const auto& stats = laguna.drafter_stats();
-    const bool acceptance_ok =
-        !kDraftGateEnabled || !stats.suspended ||
-        stats.proposed < kDraftGateMinProposals ||
-        stats.accepted * 100U >= kDraftGatePercent * stats.proposed;
+    static const std::uint32_t kDraftGateWindow = [] {
+      if (const char* v = std::getenv("GUFO_DFLASH_GATE_WINDOW")) {
+        const auto n = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+        if (n >= 8)
+          return n;
+      }
+      return kGateWindowProposals;
+    }();
+    auto& stats = laguna.drafter_stats();
+    const bool acceptance_ok = GateAllowsDrafting(stats, kDraftGateEnabled);
     const bool drafter_ready =
         acceptance_ok && max_tokens > 1 && max_draft_tokens_ > 0 &&
         drafter != nullptr && model_->HasDflash() &&
         drafter->GetInjectedContextLength() == laguna.session().Position();
     if (!drafter_ready) {
+      // Count the round toward the probe delay only when the gate is what
+      // stopped it; a missing drafter or a one-token budget does not advance
+      // the schedule.
+      if (kDraftGateEnabled && stats.suspended)
+        GateObserveSkip(stats);
       if (std::getenv("LAGUNA_DFLASH_DEBUG") != nullptr) {
         std::fprintf(
             stderr,
@@ -809,21 +819,27 @@ public:
     step.stop = stopped;
     {
       auto& draft_stats = laguna.drafter_stats();
-      draft_stats.proposed += drafts.size();
-      draft_stats.accepted += kept;
-      if (kDraftGateEnabled && !draft_stats.suspended &&
-          draft_stats.proposed >= kDraftGateMinProposals &&
-          draft_stats.accepted * 100U <
-              kDraftGatePercent * draft_stats.proposed) {
-        draft_stats.suspended = true;
-        Logger::Info("laguna",
-                     "event=dflash_suspended accepted=" +
-                         std::to_string(draft_stats.accepted) +
-                         " proposed=" + std::to_string(draft_stats.proposed) +
-                         " acceptance_pct=" +
-                         std::to_string(100.0 * draft_stats.accepted /
-                                        draft_stats.proposed) +
-                         " gate_pct=" + std::to_string(kDraftGatePercent));
+      const auto gate = GateRecord(draft_stats, kDraftGateEnabled,
+                                   static_cast<std::uint32_t>(drafts.size()),
+                                   static_cast<std::uint32_t>(kept),
+                                   kDraftGateWindow, kDraftGatePercent);
+      if (gate.transition != GateTransition::kNone) {
+        const char* event = gate.transition == GateTransition::kSuspended
+                                ? "event=dflash_suspended"
+                            : gate.transition == GateTransition::kResumed
+                                ? "event=dflash_resumed"
+                                : "event=dflash_probe_failed";
+        Logger::Info(
+            "laguna",
+            std::string(event) +
+                " accepted=" + std::to_string(gate.window_accepted) +
+                " proposed=" + std::to_string(gate.window_proposed) +
+                " acceptance_pct=" +
+                std::to_string(100.0 * gate.window_accepted /
+                               gate.window_proposed) +
+                " gate_pct=" + std::to_string(kDraftGatePercent) +
+                " window=" + std::to_string(kDraftGateWindow) +
+                " probe_in=" + std::to_string(draft_stats.skip_rounds));
       }
     }
     return step;

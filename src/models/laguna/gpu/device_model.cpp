@@ -13,8 +13,8 @@
 #include <thread>
 #include <unordered_map>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/models/laguna/gpu/kernels/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::laguna::gpu {
 namespace {

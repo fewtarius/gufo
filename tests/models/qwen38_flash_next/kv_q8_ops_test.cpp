@@ -24,14 +24,14 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kv_format.hpp"
-#include "src/models/qwen38_flash_next/rope_scaling.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_model/kv_format.hpp"
+#include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/runtime/quant/kv_codec/codec.hpp"
 
-namespace q = gufo::models::qwen38_flash_next::rocm;
+namespace q = gufo::models::qwen4exp::rocm;
 namespace codec = gufo::core::kv_codec;
-namespace qfn = gufo::models::qwen38_flash_next;
+namespace qfn = gufo::models::qwen4exp;
 using qfn::KvFormat;
 
 namespace {

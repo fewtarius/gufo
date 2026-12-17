@@ -54,7 +54,7 @@ function(gufo_link_graph_entry TARGET OUT)
       # `::@(<id>)` and closed by `::@`. The markers carry no dependency, while
       # the target names inside them stay ordinary list items, so skipping the
       # markers hides no edge. Verified on this tree: the groups on
-      # gufo_qwen3_tts, gufo_qwen38_flash_next, gufo_deepseek_v4_flash and
+      # gufo_qwen3_tts, gufo_qwen38_flash_next and
       # gufo_qwen_image_21 still list gufo_core, gufo_logging,
       # gufo_qwen_kernels, gufo_qwen_control_tokens and gufo_qwen_text
       # individually, and the generated report keeps each of them.
@@ -115,26 +115,31 @@ function(gufo_write_link_graph OUTPUT)
   # the protected set, wherever its manifest lives under src/.
   file(GLOB_RECURSE manifests CONFIGURE_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/*/library.json")
+  # An extension that GUFO_EXTENSIONS excludes defines none of its libraries.
+  get_property(excluded GLOBAL PROPERTY GUFO_EXCLUDED_EXTENSIONS)
+  set(unselectable "")
   foreach(manifest ${manifests})
     file(READ "${manifest}" text)
     if(text MATCHES "[\n]  \"target\": \"([A-Za-z0-9_]+)\"")
-      set(target "${CMAKE_MATCH_1}")
-      list(APPEND protected "${target}")
-      # The extension that owns the library, from src/models/<name> or
-      # src/families/<name>, so a platform exclusion is attributable.
-      if(manifest MATCHES "/src/(models|families)/([^/]+)/library.json$")
-        set("gufo_link_graph_owner_${target}" "${CMAKE_MATCH_2}")
+      set(library "${CMAKE_MATCH_1}")
+      list(APPEND protected "${library}")
+      get_filename_component(directory "${manifest}" DIRECTORY)
+      if(EXISTS "${directory}/extension.json")
+        file(READ "${directory}/extension.json" extension)
+        string(JSON extension_name GET "${extension}" name)
+        if(extension_name IN_LIST excluded)
+          list(APPEND unselectable "${library}")
+        endif()
       endif()
     endif()
   endforeach()
   list(SORT protected)
 
   # A library can be legitimately undefined in this configuration (the HIP
-  # tiers in a HIP-off build, an extension whose manifest leaves this platform
-  # out), so it is reported as absent or excluded instead of silently dropped.
-  # Anything neither built nor recorded fails the gate.
+  # tiers in a HIP-off build), so it is reported as absent instead of silently
+  # dropped. Anything neither built nor recorded fails the gate.
   set(absent "")
-  set(excluded "")
+  set(unselected "")
   if(ENGINE_ENABLE_HIP)
     set(hip_json true)
   else()
@@ -146,10 +151,8 @@ function(gufo_write_link_graph OUTPUT)
   set(first TRUE)
   foreach(target ${protected})
     if(NOT TARGET ${target})
-      get_property(reason GLOBAL PROPERTY
-        "GUFO_EXT_${gufo_link_graph_owner_${target}}_EXCLUDED_REASON")
-      if(reason MATCHES "^unsupported platform")
-        list(APPEND excluded "${target}")
+      if(target IN_LIST unselectable)
+        list(APPEND unselected "${target}")
       else()
         list(APPEND absent "${target}")
       endif()
@@ -169,18 +172,16 @@ function(gufo_write_link_graph OUTPUT)
     endif()
     string(APPEND json "\n    \"${target}\": [${entry}]")
   endforeach()
-  string(APPEND json "},\n  \"absent\": [")
-  if(absent)
-    list(SORT absent)
-    list(JOIN absent "\", \"" joined_absent)
-    string(APPEND json "\"${joined_absent}\"")
-  endif()
-  string(APPEND json "],\n  \"excluded\": [")
-  if(excluded)
-    list(SORT excluded)
-    list(JOIN excluded "\", \"" joined_excluded)
-    string(APPEND json "\"${joined_excluded}\"")
-  endif()
-  string(APPEND json "]\n}\n")
+  string(APPEND json "}")
+  foreach(kind absent unselected)
+    list(SORT ${kind})
+    list(JOIN ${kind} "\", \"" joined)
+    if(joined STREQUAL "")
+      string(APPEND json ",\n  \"${kind}\": []")
+    else()
+      string(APPEND json ",\n  \"${kind}\": [\"${joined}\"]")
+    endif()
+  endforeach()
+  string(APPEND json "\n}\n")
   file(WRITE "${OUTPUT}" "${json}")
 endfunction()

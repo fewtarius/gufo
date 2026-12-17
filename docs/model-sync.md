@@ -21,7 +21,8 @@ Import `gufo.nixosModules.model-sync` from your Gufo flake input:
 Only the calendar timer starts sync; activation and boot do not start it or
 catch up missed runs. It installs missing models and calls `gufo model update`
 for installed ones, following the files pinned by their local extensions.
-It never installs extensions, deletes undeclared models or starts Gufo.
+It never installs extensions or starts Gufo; `clean = true;` also deletes what
+`models` does not need.
 llama-swap can launch Gufo independently using `--model <ID>`.
 
 The default account is `gufo` and the model directory is `/var/lib/gufo/models`.

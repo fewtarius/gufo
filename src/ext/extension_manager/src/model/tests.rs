@@ -94,6 +94,23 @@ fn parse_one(text: &str) -> crate::error::Result<Vec<catalog::Model>> {
 fn catalog_validation_messages() {
     let good = builtin("e", "m", &[("a.bin", 1, 3)]);
     assert_eq!(parse_one(&good).unwrap()[0].components[0].files[0].size, 3);
+    for (token, expected) in [
+        ("9007199254740993", Some(9007199254740993)),
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+        ("9007199254740993.1", None),
+        ("3.0000000000000001", None),
+        ("184467440737095516150e-1", Some(u64::MAX)),
+        ("0.3e1", Some(3)),
+        ("-0.00", Some(0)),
+    ] {
+        let input = good.replace(r#""size":3"#, &format!(r#""size":{token}"#));
+        assert_eq!(
+            parse_one(&input).ok().map(|m| m[0].components[0].files[0].size),
+            expected,
+            "{token}"
+        );
+    }
     for (from, to, expected) in [
         (r#""id":"m""#, r#""id":"M""#, "invalid model id 'M'"),
         (r#""id":"m""#, r#""id":"a..b""#, "invalid model id 'a..b'"),
@@ -345,7 +362,10 @@ fn store_round_trip_and_checks() {
     let text = std::fs::read_to_string(store.join("installed.json")).unwrap();
     assert!(text.starts_with(r#"{"schema":1,"models":[{"id":"m","extension":"","extension_version":"","source":"o/m","components":[{"role":"weights","option":"--model","repo":"","revision":"","entry":"a/b","files":[{"path":"a/b","size":1,"#));
     assert!(text.ends_with("}\n"));
-    assert_eq!(store::read(&store).unwrap(), [model, installed_model("n", &[])]);
+    assert_eq!(store::read(&store).unwrap(), [model.clone(), installed_model("n", &[])]);
+    model.components[0].files[0].size = u64::MAX - 2;
+    store::write(&store, &[model.clone()]).unwrap();
+    assert_eq!(store::read(&store).unwrap(), [model]);
     let path = store.join("installed.json");
     for (text, expected) in [
         (r#"{"schema":2}"#, ": unsupported schema"),
@@ -463,6 +483,141 @@ fn install_update_remove_verify() {
     let mut host = Script::default();
     assert_eq!(run_with(&mut host, &with, &["remove", "m"]), 1);
     assert_eq!(host.err_text(), "Error: model m is not installed\n");
+}
+
+#[test]
+fn clean_lists_then_deletes() {
+    let fixture = Fixture::new("model-clean");
+    let store = fixture.store();
+    let builtins = format!(
+        "[{},{}]",
+        builtin("e", "m", &[("a.bin", 1, 3)]),
+        builtin("f", "n", &[("b.bin", 2, 3)])
+    );
+    let with = config(&builtins);
+    for id in ["m", "n"] {
+        assert_eq!(run_with(&mut Script::default(), &with, &["install", id]), 0);
+    }
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean"]), 0);
+    assert_eq!(host.out_text(), "Nothing to clean\n");
+    std::fs::write(store.join("m/stale.bin"), b"xy").unwrap();
+    std::fs::create_dir_all(store.join("old/sub")).unwrap();
+    std::fs::write(store.join("my.gguf"), b"mine").unwrap();
+    std::fs::create_dir_all(store.join("m.staging")).unwrap();
+    std::fs::write(store.join(".sync.lock"), b"").unwrap();
+    std::fs::write(store::blob_path(&store, &sha(7)), b"seven").unwrap();
+    std::fs::create_dir_all(store.join("downloads")).unwrap();
+    for n in [8, 9] {
+        std::fs::write(store.join("downloads").join(sha(n) + ".part"), b"p").unwrap();
+    }
+    let report = |model: &str| {
+        format!(
+            "blobs/{}  0 MB  no kept model lists it\n\
+             downloads/{}.part  0 MB  no kept model pins it\n\
+             m.staging  directory  left by an interrupted install\n\
+             {model}\
+             my.gguf  0 MB  not in installed.json; delete it yourself\n\
+             old  directory  not in installed.json; delete it yourself\n",
+            sha(7),
+            sha(8)
+        )
+    };
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean"]), 0);
+    let out = host.out_text();
+    assert!(out.starts_with(&report("m/stale.bin  0 MB  not part of a kept model\n")), "{out}");
+    assert!(out.contains("\n4 entries, 0 MB can be deleted from "), "{out}");
+    assert!(out.ends_with("Run it again with --delete to delete them.\n"), "{out}");
+    // The stray file goes with the model that holds it.
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean", "--keep", "n"]), 0);
+    let out = host.out_text();
+    assert!(out.starts_with(&report("m/  0 MB  installed, not kept\n")), "{out}");
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean", "--keep", "z", "--delete"]), 1);
+    assert_eq!(
+        host.err_text(),
+        "Error: model z is neither installed nor offered by an extension\n"
+    );
+    assert!(store.join("m.staging").exists(), "a bad name deletes nothing");
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean", "--keep", "n", "--delete"]), 0);
+    let out = host.out_text();
+    assert!(
+        out.ends_with(
+            "Deleted 4 entries, 0 MB. Running gufo processes keep open files until they exit.\n\
+             Left 2 other entries; delete them yourself.\n"
+        ),
+        "{out}"
+    );
+    let ids: Vec<String> = store::read(&store).unwrap().into_iter().map(|m| m.id).collect();
+    assert_eq!(ids, ["n"]);
+    assert!(!store.join("m").exists() && !store::blob_path(&store, &sha(1)).exists());
+    assert!(store::blob_path(&store, &sha(2)).exists() && store.join("n/b.bin").exists());
+    assert!(store.join(".sync.lock").exists(), "hidden entries stay");
+    assert!(store.join("my.gguf").exists() && store.join("old/sub").exists(), "unknown ones too");
+    assert!(store.join("downloads").join(sha(9) + ".part").exists(), "n pins it");
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean", "--keep", "n", "--delete"]), 0);
+    assert_eq!(host.out_text(), "Nothing to delete\nLeft 2 other entries; delete them yourself.\n");
+    std::fs::remove_file(store.join("my.gguf")).unwrap();
+    std::fs::remove_dir_all(store.join("old")).unwrap();
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["clean", "--keep", "n"]), 0);
+    assert_eq!(host.out_text(), "Nothing to clean\n");
+}
+
+#[test]
+fn clean_keeps_repository_downloads_and_linked_models() {
+    let fixture = Fixture::new("model-clean-source");
+    let store = fixture.store();
+    let mut model = installed_model("s", &[("w", 3)]);
+    model.source = "o/s".into();
+    model.components[0].entry = ".".into();
+    store::write(&store, &[model]).unwrap();
+    // The model directory moved to another disk, linked back.
+    let disk = fixture.root.join("disk");
+    std::fs::create_dir_all(&disk).unwrap();
+    std::fs::write(disk.join("w"), b"abc").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&disk, store.join("s")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(store.join("s")).unwrap();
+    std::fs::create_dir_all(store.join("downloads")).unwrap();
+    // An update of o/s downloads files its record does not list yet.
+    std::fs::write(store.join("downloads").join(sha(8) + ".part"), b"p").unwrap();
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &config("[]"), &["clean", "--keep", "o/s", "--delete"]), 0);
+    assert_eq!(host.out_text(), "Nothing to clean\n");
+    assert_eq!(std::fs::read(store.join("s/w")).unwrap(), b"abc");
+    assert!(store.join("downloads").join(sha(8) + ".part").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_reports_what_it_cannot_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("model-clean-fail");
+    let store = fixture.store();
+    let locked = store.join("x.staging/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("f"), b"f").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores the mode; there is nothing to test then.
+    let root = std::fs::write(locked.join("probe"), b"").is_ok();
+    let mut host = Script::default();
+    let status = run_with(&mut host, &config("[]"), &["clean", "--delete"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+    assert_eq!(status, 1);
+    assert!(host.err_text().starts_with("Error: cannot remove "), "{}", host.err_text());
+    assert_eq!(
+        host.out_text(),
+        "Deleted 0 entries, 0 MB. Running gufo processes keep open files until they exit.\n"
+    );
 }
 
 #[test]

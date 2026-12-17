@@ -85,7 +85,7 @@ __global__ void BatchedAttentionKernel(
 
   const std::size_t tid = threadIdx.x;
   const std::uint32_t kv_h = h / (num_heads / num_kv_heads);
-  const float scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+  const float scale = detail::AttentionScale(head_dim);
   const bool use_compact_cache = k_cache == nullptr;
   const std::size_t kv_width =
       static_cast<std::size_t>(num_kv_heads) * head_dim;
@@ -253,6 +253,10 @@ void LaunchBatchedAttention(const float* q, const float* k, const float* v,
                             bool skip_kv_write, void* out_context_bf16) {
   const std::size_t max_seq_len =
       static_cast<std::size_t>(start_pos) + batch_size;
+  // Both routes accumulate the context in FP32, so the FP32 output is required;
+  // BF16 is an optional extra representation of the same rows.
+  if (out_context == nullptr)
+    throw std::invalid_argument("batched attention requires an FP32 context");
   const bool online = !detail::BatchedAttentionScoresFitLds(max_seq_len);
   if (online && (head_dim != 256 || num_heads == 0 || num_kv_heads == 0 ||
                  num_heads % num_kv_heads != 0))
@@ -400,7 +404,7 @@ void LaunchBatchedAttentionGemm(
       static_cast<__half*>(compact.v), layer_idx, start_pos, batch_size,
       max_context, num_kv_heads, head_dim);
 
-  const float attention_scale = 1.0F / sqrtf(static_cast<float>(head_dim));
+  const float attention_scale = detail::AttentionScale(head_dim);
   constexpr float one = 1.0F;
   constexpr float zero = 0.0F;
   const std::size_t head_stride =

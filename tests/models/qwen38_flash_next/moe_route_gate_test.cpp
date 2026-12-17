@@ -16,9 +16,9 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_mmq/mmvq_limits.hpp"
 #include "src/models/qwen/hip/moe_ffn.hpp"
 #include "src/models/qwen/hip/moe_route.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq_limits.hpp"
 
 namespace {
 

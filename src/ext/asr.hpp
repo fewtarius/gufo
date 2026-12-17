@@ -19,7 +19,13 @@ struct TranscriptionTimings {
   double feature_extraction_ms{0.0};
   double audio_encoder_ms{0.0};
   double text_decoder_ms{0.0};
+  /// Wall time of the call, including `queue_ms`.
   double total_ms{0.0};
+  /// Total time the request spent blocked behind other requests, summed over
+  /// every wait in the runner, including waits between its own chunks.
+  /// Negative when the runner does not report it. Set on failure and
+  /// cancellation too where the runner measured it.
+  double queue_ms{-1.0};
 };
 
 struct TranscriptionRequest {
@@ -66,6 +72,21 @@ public:
   /// Flushes the audio and ends the transcript.
   virtual bool Finish(const Text& on_text, std::string* error) = 0;
   virtual const std::string& text() const = 0;
+};
+
+/// How a live transcription stream is opened.
+struct LiveTranscriptionOptions {
+  /// Sample rate of the pushed audio, in Hz.
+  std::uint32_t rate{16000};
+  /// As TranscriptionRequest::language; empty lets the model detect it.
+  std::optional<std::string> language{};
+  /// As TranscriptionRequest::context.
+  std::string context{};
+  /// Maximum generated tokens per live audio piece; zero uses the runner's
+  /// default budget.
+  std::size_t max_new_tokens{0};
+  /// Optional cancellation predicate polled while a live pass waits or decodes.
+  CancellationCheck is_cancelled{};
 };
 
 /// One spoken conversation with a model that hears and speaks. User audio
@@ -169,6 +190,14 @@ public:
     if (error != nullptr)
       *error = "live transcription is not supported by this model";
     return nullptr;
+  }
+  /// Live transcription with a language and context. The default ignores
+  /// both and opens CreateLiveTranscription(options.rate); override it to
+  /// honour them.
+  [[nodiscard]] virtual std::unique_ptr<LiveTranscription>
+  CreateLiveTranscription(const LiveTranscriptionOptions& options,
+                          std::string* error) {
+    return CreateLiveTranscription(options.rate, error);
   }
   [[nodiscard]] virtual bool SupportsLiveTranscription() const { return false; }
   /// A spoken conversation whose user audio arrives at rate Hz.

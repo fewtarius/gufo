@@ -18,6 +18,12 @@ happens on `unstable`; `stable` is the default branch and what ships. Upstream
 [FORK.md](FORK.md) for the fork's scope, what it adds, and how to keep up with
 upstream.
 
+<p align="center">
+  <a href="https://gufo.blog/blog"><img alt="Blog" src="https://img.shields.io/badge/blog-gufo.blog-2f5d3a?logo=rss&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
+  <a href="https://huggingface.co/gufo-org"><img alt="Hugging Face" src="https://img.shields.io/badge/hugging%20face-gufo--org-2f5d3a?logo=huggingface&amp;style=flat&amp;labelColor=141714"></a>
+  <a href="https://x.com/gufoengine"><img alt="Follow on X" src="https://img.shields.io/badge/follow-%40gufoengine-2f5d3a?logo=x&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
+</p>
+
 Gufo is an open-source inference engine for one machine: AMD Strix Halo, the
 Ryzen AI MAX+ 395 with its Radeon 8060S (`gfx1151`) and up to 128 GiB of
 unified memory. It serves text, embedding, speech, image and video models over
@@ -36,7 +42,7 @@ that resend long conversations, and extensions let you bring your own model.
 | [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
 | [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
 | [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Text and images | Apache 2.0 |
-| [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | Text | MIT |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Text and images, experts streamed from SSD | MIT |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Text and images | Apache 2.0 |
 | [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
 | [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking search results | Apache 2.0 |
@@ -107,7 +113,8 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
 WebUI, the OpenAI SDKs, Codex and other agents. If the GPU isn't found, see
 [troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
-package, Nix, a source build or Windows, see [install](docs/install.md).
+or Arch Linux package, Nix, a source build or Windows, see
+[install](docs/install.md).
 
 ## Documentation
 

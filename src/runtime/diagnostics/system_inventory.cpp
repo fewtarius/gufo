@@ -1,6 +1,8 @@
 #include "src/runtime/diagnostics/system_inventory.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <iomanip>
 #include <sstream>
 
@@ -34,6 +36,35 @@ std::string EscapeJsonStr(std::string_view str) {
 }
 
 }  // namespace
+
+// gufo_diagnostics' build passes both; a compile outside it reports unknown
+// rather than a made-up value.
+std::string BuildCompiler() {
+#if defined(GUFO_CXX_COMPILER)
+  return GUFO_CXX_COMPILER;
+#else
+  return "unknown";
+#endif
+}
+
+std::string BuildRevision() {
+#if defined(GUFO_REVISION)
+  return GUFO_REVISION;
+#else
+  return "unknown";
+#endif
+}
+
+const SysfsGpuDevice* SelectRdna35Device(
+    const std::vector<SysfsGpuDevice>& gpus) noexcept {
+  for (const auto& gpu : gpus) {
+    const auto arch = GpuArchitectureFromPciId(gpu.pci_id);
+    if (!arch.empty() && IsSupportedGpuArchitecture(arch)) {
+      return &gpu;
+    }
+  }
+  return nullptr;
+}
 
 SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   SystemInventory inv;
@@ -96,6 +127,11 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   // 4. GPU (Sysfs + HIP query). Without DRM sysfs (Windows) only HIP
   // describes the device.
   const auto gpus = sysfs.QueryDrmGpuDevices();
+  // Prefer the card that is the RDNA 3.5 iGPU. A discrete AMD GPU in the same
+  // machine is a different device and must not supply the PCI id, the
+  // compute-unit count or the GTT counters of the part Gufo runs on; nor may
+  // HIP's device 0 be assumed to be it.
+  [[maybe_unused]] const SysfsGpuDevice* selected = SelectRdna35Device(gpus);
   if (gpus.empty() && !linux_host) {
     inv.gpu.driver_name = "AMD display driver";
     inv.gpu.pci_id = "unavailable";
@@ -103,7 +139,7 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
     inv.gpu.source = "HIP";
   }
   if (!gpus.empty()) {
-    const auto& primary_gpu = gpus[0];
+    const SysfsGpuDevice& primary_gpu = selected ? *selected : gpus[0];
     inv.gpu.driver_name =
         primary_gpu.driver.empty() ? "amdgpu" : primary_gpu.driver;
     inv.gpu.pci_id = primary_gpu.pci_id;
@@ -122,6 +158,7 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
     if (!pci_arch.empty() && IsSupportedGpuArchitecture(pci_arch)) {
       inv.gpu.architecture = std::string(pci_arch);
       inv.gpu.availability = "available";
+      inv.memory.memory_type = std::string(GpuMemoryType(pci_arch));
     } else {
       // An unknown PCI id is not an architecture. Writing it here put
       // "gpuArchitecture": "1002:15BF" into every artifact this host
@@ -135,31 +172,72 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   }
 
 #if defined(ENGINE_ENABLE_HIP)
+  // HIP numbers its devices independently of `/sys/class/drm`: the order
+  // follows the ROCr topology, not the card index, so on a machine with a
+  // discrete AMD GPU the iGPU can be any index or hidden altogether. Match the
+  // selected card against the HIP devices by PCI slot, so that the name,
+  // architecture and compute-unit count describe one part. When sysfs knows an
+  // RDNA 3.5 card that HIP does not expose, the sysfs inventory already
+  // identifies it; the HIP numbers would come from another device, so they are
+  // not merged in, and the availability line says how to point the runtime at
+  // the right one.
   int dev_count = 0;
   const hipError_t err = hipGetDeviceCount(&dev_count);
-  if (err == hipSuccess && dev_count > 0) {
+  const int chosen = [&] {
+    if (selected == nullptr || selected->pci_slot.empty()) {
+      return 0;
+    }
+    std::string want = selected->pci_slot;
+    std::transform(want.begin(), want.end(), want.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    for (int device = 0; device < dev_count; ++device) {
+      char bus_id[32] = {0};
+      if (hipDeviceGetPCIBusId(bus_id, sizeof(bus_id), device) != hipSuccess) {
+        continue;
+      }
+      std::string have(bus_id);
+      std::transform(
+          have.begin(), have.end(), have.begin(),
+          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (have == want) {
+        return device;
+      }
+    }
+    return -1;
+  }();
+  if (err == hipSuccess && dev_count > 0 && chosen >= 0) {
+    inv.gpu.hip_device_index = chosen;
     hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+    if (hipGetDeviceProperties(&prop, chosen) == hipSuccess) {
       inv.gpu.name = prop.name;
       inv.gpu.raw_arch_name = prop.gcnArchName;
       inv.gpu.total_memory_bytes = prop.totalGlobalMem;
       // multiProcessorCount counts WGPs (two CUs each) when HIP runs in WGP
       // mode, the RDNA default; prefer the KFD CU count rocminfo reports.
-      if (gpus.empty() || gpus[0].compute_units == 0) {
+      if (selected == nullptr || selected->compute_units == 0) {
         inv.gpu.compute_units =
             static_cast<std::uint32_t>(prop.multiProcessorCount);
       }
 
-      // The architecture the HIP runtime reports is authoritative.
+      // Keep the driver's architecture string: gfx1150 and gfx1151 are
+      // distinct machines and must not share a fingerprint or a disk-cache
+      // identity. The HIP runtime reports the authoritative architecture.
       const std::string_view raw_view(prop.gcnArchName);
       if (IsSupportedGpuArchitecture(raw_view)) {
         inv.gpu.architecture = std::string(NormalizeGpuArchitecture(raw_view));
         inv.gpu.availability = "available";
+        inv.memory.memory_type =
+            std::string(GpuMemoryType(inv.gpu.architecture));
       } else {
         inv.gpu.architecture = prop.gcnArchName;
         inv.gpu.availability = "unsupported architecture";
       }
     }
+  } else if (err == hipSuccess && dev_count > 0) {
+    inv.gpu.availability =
+        "available (no HIP device matches the supported card " +
+        selected->pci_slot + "; run with ROCR_VISIBLE_DEVICES=<index>)";
   } else {
     inv.gpu.availability =
         "unavailable (" + std::string(hipGetErrorName(err)) + ")";

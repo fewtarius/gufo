@@ -85,6 +85,17 @@ model serves with a small budget rather than the automatic one. The startup
 log reports the grant as `event=ram_admission`; a host that leaves nothing
 serves without checkpoints and says so with `event=ram_cache_refused`.
 
+To let the cache use all free RAM except what you keep for the system, set
+`--cache-ram-reserve-bytes`:
+
+```sh
+gufo serve llm --model "$MODEL" --cache-ram-reserve-bytes 8589934592   # leave 8 GiB
+```
+
+With a reserve set, the automatic budget is the RAM available at load minus
+the reserve, without the 32 GiB cap. When other processes later push available
+RAM below the reserve, the cache gives memory back until it recovers.
+
 A checkpoint that can't fit in the RAM budget is kept on disk only, or not at
 all without `--cache-disk`. Size an explicit `--cache-ram-bytes` to at least
 the model's state per token times your longest conversation, plus about 10%:
@@ -124,8 +135,9 @@ took 1.8 s, against about 50 s from scratch.
 | --- | --- |
 | `cache_prompt: false` | Don't reuse a checkpoint for this request. Its result can still be kept. |
 | `cache_persist: false` | Keep this request's checkpoints in RAM only, never on disk. |
+| `cache_capture: false` | Reuse matching checkpoints, but keep nothing new from this request in RAM or on disk. When memory is short, it can use up another conversation's in-memory state. |
 
-Both work on `/v1/chat/completions`, `/v1/responses`, `/v1/completions` and
+All three work on `/v1/chat/completions`, `/v1/responses`, `/v1/completions` and
 `/completion`.
 
 ## Checking reuse

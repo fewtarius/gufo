@@ -5,6 +5,8 @@ use super::{
     signed, string, texts, unsigned,
 };
 use crate::abi::GufoCliBytes;
+use crate::draft::MTP_MODEL_HELP;
+use crate::lora::{GufoCliLora, Lora, LoraOptions};
 use crate::parser::{self, Kind, Parsed, Parser};
 use crate::provider::Declared;
 use crate::sampling::{GufoCliSampling, Sampling, SamplingOptions};
@@ -15,6 +17,7 @@ use crate::sampling::{GufoCliSampling, Sampling, SamplingOptions};
 #[repr(C)]
 pub struct GufoCliServeLlm {
     pub model: GufoCliBytes,
+    pub lora: GufoCliLora,
     /// `--mmproj`.
     pub vision_model_path: GufoCliBytes,
     pub served_model_names: *const GufoCliBytes,
@@ -49,6 +52,8 @@ pub struct GufoCliServeLlm {
     /// `--cache-ram-bytes`, already checked: `off` or a byte count.
     pub cache_ram: GufoCliString,
     pub cache_disk_directory: GufoCliBytes,
+    /// `--cache-ram-reserve-bytes`: RAM left to the OS and other processes.
+    pub cache_ram_reserve_bytes: GufoCliUnsigned,
     pub cache_disk_bytes: GufoCliUnsigned,
     pub cache_disk_staging_bytes: GufoCliUnsigned,
     pub log_progress: bool,
@@ -59,6 +64,7 @@ pub struct GufoCliServeLlm {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Config {
     pub model: Vec<u8>,
+    pub lora: Lora,
     pub vision_model_path: Vec<u8>,
     pub served_model_names: Vec<Vec<u8>>,
     pub max_context: Option<u64>,
@@ -86,6 +92,7 @@ pub(crate) struct Config {
     pub max_buffered_output_bytes_total: Option<u64>,
     pub cache_ram: Option<Vec<u8>>,
     pub cache_disk_directory: Vec<u8>,
+    pub cache_ram_reserve_bytes: Option<u64>,
     pub cache_disk_bytes: Option<u64>,
     pub cache_disk_staging_bytes: Option<u64>,
     pub log_progress: bool,
@@ -95,6 +102,7 @@ pub(crate) struct Config {
 /// The arrays a `GufoCliServeLlm` points into.
 pub(crate) struct Ffi {
     _names: Vec<GufoCliBytes>,
+    _files: Vec<crate::lora::GufoCliLoraFile>,
 }
 
 impl Config {
@@ -102,7 +110,9 @@ impl Config {
     pub(crate) fn ffi(&self) -> (GufoCliServeLlm, Ffi) {
         let names = texts(&self.served_model_names);
         let bytes = |value: &Vec<u8>| GufoCliBytes::new(value);
+        let (lora, files) = self.lora.ffi();
         let config = GufoCliServeLlm {
+            lora,
             model: bytes(&self.model),
             vision_model_path: bytes(&self.vision_model_path),
             served_model_names: names.as_ptr(),
@@ -132,12 +142,13 @@ impl Config {
             max_buffered_output_bytes_total: unsigned(self.max_buffered_output_bytes_total),
             cache_ram: string(&self.cache_ram),
             cache_disk_directory: bytes(&self.cache_disk_directory),
+            cache_ram_reserve_bytes: unsigned(self.cache_ram_reserve_bytes),
             cache_disk_bytes: unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
         };
-        (config, Ffi { _names: names })
+        (config, Ffi { _names: names, _files: files })
     }
 }
 
@@ -149,6 +160,7 @@ replies to PATH as JSON Lines; the file holds client content";
 pub(crate) struct Options {
     parser: Parser,
     model: usize,
+    lora: LoraOptions,
     mmproj: usize,
     names: usize,
     context: usize,
@@ -176,6 +188,7 @@ pub(crate) struct Options {
     max_buffered_output_total: usize,
     cache_ram: usize,
     cache_disk: usize,
+    cache_ram_reserve_bytes: usize,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
     log_progress: usize,
@@ -289,7 +302,7 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dflash-model",
             b"PATH",
-            b"Path to Qwen DFlash2 GGUF file",
+            b"Path to the DFlash2 drafter",
             SPECULATIVE,
             Kind::Bytes,
         );
@@ -299,19 +312,11 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dspark-model",
             b"PATH",
-            b"Path to DeepSeek V4 Flash DSpark support GGUF file",
+            b"Path to DeepSeek V4.1 Flash DSpark draft GGUF file",
             SPECULATIVE,
             Kind::Bytes,
         );
-        let mtp_model = add(
-            b"",
-            b"--mtp-model",
-            b"PATH",
-            b"Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf \
-sidecar)",
-            SPECULATIVE,
-            Kind::Bytes,
-        );
+        let mtp_model = add(b"", b"--mtp-model", b"PATH", MTP_MODEL_HELP, SPECULATIVE, Kind::Bytes);
         let draft_tokens =
             add(b"-d", b"--draft-tokens", b"N", DEPRECATED_DRAFT, SPECULATIVE, Kind::Unsigned);
         let min_draft_tokens =
@@ -393,6 +398,16 @@ Flash-Next then use up to 512 MiB of backing for disk captures)",
             b"Cache",
             Kind::Custom,
         );
+        let cache_ram_reserve_bytes = add(
+            b"",
+            b"--cache-ram-reserve-bytes",
+            b"N",
+            b"RAM the cache leaves to the OS and other processes (default: 4294967296). When set, \
+the automatic RAM-cache budget uses all free RAM above it instead of half, without the 32 GiB \
+cap; the cache gives memory back when other processes push free RAM below it",
+            b"Cache",
+            Kind::Unsigned,
+        );
         let cache_disk = add(
             b"",
             b"--cache-disk",
@@ -429,9 +444,11 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             Kind::Flag,
         );
         let trace = add(b"", b"--trace", b"PATH", TRACE_HELP, b"Logging", Kind::Bytes);
+        let lora = LoraOptions::register(&mut add);
         Self {
             parser,
             model,
+            lora,
             mmproj,
             names,
             context,
@@ -458,6 +475,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             max_buffered_output_bytes,
             max_buffered_output_total,
             cache_ram,
+            cache_ram_reserve_bytes,
             cache_disk,
             cache_disk_bytes,
             cache_disk_staging_bytes,
@@ -480,10 +498,11 @@ fn check_cache_ram(value: &[u8]) -> Result<(), Vec<u8>> {
 }
 
 impl Options {
-    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>) -> Config {
+    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>, lora: Lora) -> Config {
         let bytes = |index| parsed.bytes(index).unwrap_or_default();
         Config {
             model: bytes(self.model),
+            lora: self.lora.finish(parsed, lora),
             vision_model_path: bytes(self.mmproj),
             served_model_names: names,
             max_context: parsed.unsigned(self.context),
@@ -511,6 +530,7 @@ impl Options {
             max_buffered_output_bytes_total: parsed.unsigned(self.max_buffered_output_total),
             cache_ram: parsed.bytes(self.cache_ram),
             cache_disk_directory: bytes(self.cache_disk),
+            cache_ram_reserve_bytes: parsed.unsigned(self.cache_ram_reserve_bytes),
             cache_disk_bytes: parsed.unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: parsed.unsigned(self.cache_disk_staging_bytes),
             log_progress: parsed.flag(self.log_progress),
@@ -525,6 +545,7 @@ pub(crate) fn parse(
     float: &dyn Fn(&[u8]) -> Option<f32>,
 ) -> Outcome<Config> {
     let mut options = Options::new(b"llm");
+    let mut lora = Lora::default();
     let mut names = ServedNames::default();
     let (names_index, cache_ram_index) = (options.names, options.cache_ram);
     let parsed = parse_modality(
@@ -533,7 +554,8 @@ pub(crate) fn parse(
         declared,
         args,
         float,
-        &mut |index, _, value| {
+        &mut |index, name, value| {
+            options.lora.read(&mut lora, index, name, value)?;
             if index == names_index {
                 names.add(value)
             } else if index == cache_ram_index {
@@ -544,7 +566,7 @@ pub(crate) fn parse(
         },
     )?;
     Ok(parsed.map(|(server, tokens, parsed)| {
-        let config = options.config(&parsed, names.0);
+        let config = options.config(&parsed, names.0, lora);
         (server, tokens, config)
     }))
 }

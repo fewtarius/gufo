@@ -20,6 +20,7 @@ namespace gufo::server {
 /// `gufo serve llm`.
 struct TextServeConfig {
   std::string model;
+  ext::TextLoraOptions lora;
   std::vector<std::string> served_model_names;
   std::uint32_t max_context = 0;
   std::int64_t max_tokens = -1;
@@ -46,6 +47,9 @@ struct TextServeConfig {
   std::size_t max_buffered_output_bytes_total =
       kDefaultMaxBufferedOutputBytesTotal;
   TextRunnerRamCacheOptions cache_ram;
+  /// --cache-ram-reserve-bytes: host RAM the cache leaves to the OS and
+  /// other processes. Missing keeps the default reserve and automatic budget.
+  std::optional<std::uint64_t> cache_ram_reserve_bytes;
   std::filesystem::path cache_disk_directory;
   std::size_t cache_disk_bytes =
       TextRunnerDiskCacheOptions::kDefaultCapacityBytes;

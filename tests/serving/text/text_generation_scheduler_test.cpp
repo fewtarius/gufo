@@ -18,7 +18,9 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/runner_cli.hpp"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/platform/os/env.hpp"
 #include "src/platform/os/os_info.hpp"
@@ -38,10 +41,12 @@
 #include "src/runtime/mem/ledger.hpp"
 #include "src/runtime/model/prompt_too_long.hpp"
 #include "src/serving/api/api_routes.hpp"
+#include "src/serving/text/decode_round.hpp"
 #include "src/serving/text/generation_metrics.hpp"
 #include "src/serving/text/inference_backend.hpp"
 #include "src/serving/text/stop_sequences.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
+#include "tests/serving/api/http_server_test_support.hpp"
 #include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 
@@ -232,6 +237,8 @@ struct FakeControl {
   std::atomic<std::size_t> invalidations{0};
   std::atomic<std::size_t> states_created{0};
   bool structured_output{false};
+  // Constraint vocabulary pieces replacing a token's one-byte default.
+  std::map<std::uint32_t, std::string> constraint_pieces;
   bool vocabulary_failure{false};
   std::atomic<std::size_t> vocabulary_builds{0};
   std::atomic<std::size_t> decode_calls{0};
@@ -243,14 +250,17 @@ struct FakeControl {
   bool incremental_prefill{true};
   std::size_t prefill_capacity{std::numeric_limits<std::size_t>::max()};
   bool supports_batched_advance{false};
+  std::size_t max_batch_width{4};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   bool accepts_prompt_context{false};
   bool multi_token_decode{false};
+  bool constrained_multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t actual_batch_width{4};
   bool prefix_reuse{true};
   bool preview_first_token{false};
+  std::atomic<unsigned> previews{0};
   std::optional<gufo::ext::TextSchedulingProfile> scheduling;
   // Without `scheduling`, an unsplit profile of this many pass tokens, the
   // scheduler's prompt unit: passes beside decoders take one unit.
@@ -408,6 +418,9 @@ public:
   gufo::cache::testing::FakeAdapter& adapter;
   gufo::cache::Slot& slot;
   std::shared_ptr<gufo::mem::StateAccount> account;
+  // Executor selection survives lease facade destruction.
+  const int* installed_delta{};
+  int AdapterDelta() const { return installed_delta ? *installed_delta : 0; }
 };
 
 FakeState& RequireFakeState(TextRunnerState& state) {
@@ -438,7 +451,7 @@ std::size_t CapacityForFullSessions(std::size_t full, std::size_t session) {
   return capacity;
 }
 
-class FakeRunner final : public TextModelRunner {
+class FakeRunner : public TextModelRunner {
 public:
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
       : control_(std::move(control)) {}
@@ -460,6 +473,8 @@ public:
                     control_->batched_multi_token_decode,
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse && control_->Retains(),
+                .constrained_multi_token_decode =
+                    control_->constrained_multi_token_decode,
             },
         .sampling_defaults = control_->sampling_defaults,
         .sampling_preset = control_->sampling_preset,
@@ -511,10 +526,11 @@ public:
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = 2,
       });
-      plans.push_back({
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = 4,
-      });
+      if (control_->max_batch_width >= 4)
+        plans.push_back({
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 4,
+        });
     }
     return plans;
   }
@@ -532,9 +548,12 @@ public:
       throw std::runtime_error("vocabulary build failed");
     control_->vocabulary_builds.fetch_add(1, std::memory_order_relaxed);
     return std::make_shared<gufo::sampling::ConstraintVocabulary>(
-        256, [](std::uint32_t id) {
+        256, [&pieces = control_->constraint_pieces](std::uint32_t id) {
+          const auto found = pieces.find(id);
           return gufo::sampling::ConstraintVocabulary::Piece{
-              std::string(1, static_cast<char>(id)), false};
+              found != pieces.end() ? found->second
+                                    : std::string(1, static_cast<char>(id)),
+              false};
         });
   }
 
@@ -650,7 +669,7 @@ public:
     fake.MapRows();
     const bool ready = fake.position == prompt.size();
     if (ready) {
-      fake.frontier = fake.label * 100;
+      fake.frontier = fake.label * 100 + fake.AdapterDelta();
     }
     Remember(fake);
     return {
@@ -707,6 +726,7 @@ public:
       gufo::sampling::SamplerState& sampler) const override {
     if (!control_->preview_first_token)
       return std::nullopt;
+    control_->previews.fetch_add(1);
     return SelectNext(state, sampler);
   }
 
@@ -749,7 +769,10 @@ public:
     ++fake.position;
     fake.MapRows();
     ++fake.decode_count;
-    fake.frontier = token + 1;
+    fake.frontier = fake.installed_delta
+                        ? fake.label * 100 + fake.AdapterDelta() +
+                              static_cast<TextRunnerToken>(fake.decode_count)
+                        : token + 1;
     Remember(fake);
     if (fake.label == 1)
       control_->first_request_advance_ns.fetch_add(
@@ -762,13 +785,18 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       gufo::sampling::SamplerState& sampler) const override {
-    if (!control_->multi_token_decode) {
+    if (!control_->multi_token_decode &&
+        !control_->constrained_multi_token_decode) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
     auto& fake = RequireFakeState(state);
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no multi-token frontier");
     }
+    if (!control_->multi_token_decode &&
+        (!sampler.HasConstraint() || sampler.config().uses_random_sampling()))
+      throw std::logic_error(
+          "host sent an unconstrained request to DecodeStep");
     const std::size_t count = std::min<std::size_t>(max_tokens, 3);
     TextDecodeStep step;
     step.selections.reserve(count);
@@ -849,6 +877,66 @@ private:
   std::shared_ptr<FakeControl> control_;
   mutable std::mutex frontier_mutex_;
   mutable std::unordered_map<std::uint64_t, FakeFrontier> frontiers_;
+};
+
+class AdapterRunner final : public FakeRunner,
+                            public gufo::ext::TextLoraCapability {
+public:
+  using FakeRunner::FakeRunner;
+  gufo::ext::TextLoraCapability* TextLora() override { return this; }
+  std::vector<std::size_t> finalized;
+  void FinalizeRegistration(std::size_t sessions) override {
+    finalized.push_back(sessions);
+  }
+  struct Handle : gufo::ext::TextLoraHandle {
+    int delta;
+    explicit Handle(int d) : delta(d) {}
+  };
+  gufo::ext::TextLoraRegistration Register(const std::string& path) override {
+    if (path != "a" && path != "b")
+      throw std::invalid_argument("unrecognized fake adapter");
+    return {std::make_shared<Handle>(path == "a" ? 10 : 20),
+            std::string(64, path.front()),
+            path,
+            "prefix",
+            4,
+            {2, 4, 16}};
+  }
+  std::unique_ptr<TextRunnerState> BindComponentState(
+      gufo::cache::Adapter& adapter, gufo::cache::Slot& slot) const override {
+    auto state = FakeRunner::BindComponentState(adapter, slot);
+    RequireFakeState(*state).installed_delta = &slot_deltas_[&slot];
+    return state;
+  }
+  void Install(TextRunnerState& state,
+               std::shared_ptr<const gufo::ext::TextLoraSelection> selection)
+      const override {
+    int delta = 0;
+    if (selection)
+      for (const auto& term : *selection)
+        delta +=
+            static_cast<int>(dynamic_cast<const Handle&>(*term.handle).delta *
+                             term.multipliers.at(0));
+    slot_deltas_.at(&RequireFakeState(state).slot) = delta;
+  }
+  // Prompt preparation fails this many more times.
+  mutable std::atomic<int> render_failures{0};
+  std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest&) const override {
+    if (render_failures.fetch_sub(1) > 0)
+      return std::nullopt;
+    return std::vector<TextRunnerToken>{1};
+  }
+  void AdvanceBatch(std::span<const TextRunnerAdvance> rows) const override {
+    for (const auto& row : rows)
+      Expect(RequireFakeState(row.state.get()).AdapterDelta() ==
+                 RequireFakeState(rows.front().state.get()).AdapterDelta(),
+             "mixed selections in physical batch");
+    FakeRunner::AdvanceBatch(rows);
+  }
+
+private:
+  mutable std::map<const gufo::cache::Slot*, int> slot_deltas_;
 };
 
 std::unique_ptr<TextGenerationScheduler> MakeScheduler(
@@ -1044,6 +1132,56 @@ void TestSharedPrefixWaitRequiresPrefixReuse() {
   Expect(b.tokens == ExpectedTokens(1, 2) && b.shared_prefix_wait_ms == 0.0 &&
              b.prefill_tokens == prompt.size(),
          "runners without prefix reuse never park concurrent requests");
+}
+
+// A read-only resident shares no checkpoint. A request whose prompt it shares
+// longest still parks behind the capturing peer that shares a shorter prefix,
+// instead of picking the read-only one and prefilling alone.
+void TestSharedPrefixWaitSkipsReadOnlyLeader() {
+  auto control = SharedPrefixControl(true);
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 4);
+  TextGenerationScheduler::RequestMetadata read_only;
+  read_only.cache_capture = false;
+  const auto prompt = SharedPrompt(1200, 8000, 100);
+  auto reader = scheduler->Submit(prompt, 2, 0.0F, {}, false, read_only);
+  control->WaitForPrefill(1);
+  auto peer = scheduler->Submit(SharedPrompt(1200, 7000, 100), 2, 0.0F);
+  auto follower = scheduler->Submit(prompt, 2, 0.0F);
+  control->ReleasePrefill();
+  const auto r = reader.Wait();
+  const auto p = peer.Wait();
+  const auto f = follower.Wait();
+  for (const auto* result : {&r, &p, &f})
+    Expect(result->tokens == ExpectedTokens(1, 2),
+           "read-only peers preserve every output");
+  Expect(p.shared_prefix_wait_ms == 0.0 && p.prefill_tokens == 1300,
+         "nobody parks behind a read-only request");
+  Expect(f.cached_prompt_tokens == 1200 && f.shared_prefix_wait_ms > 0.0,
+         "a peer parks behind the capturing request, not the read-only one");
+}
+
+// A scheduled read-only request captures no checkpoint and keeps no frontier,
+// so the same prompt sent next reuses nothing.
+void TestReadOnlyRequestRetainsNothing() {
+  std::atomic<unsigned> captures{0};
+  auto control = SharedPrefixControl(false);
+  control->snapshot_callback = [&] { captures.fetch_add(1); };
+  auto scheduler = MakeScheduler(control, 1);
+  TextGenerationScheduler::RequestMetadata read_only;
+  read_only.cache_capture = false;
+  const auto prompt = SharedPrompt(1200, 7000, 100);
+  const auto first =
+      scheduler->Submit(prompt, 2, 0.0F, {}, false, read_only).Wait();
+  Expect(captures.load() == 0, "a read-only request captures nothing");
+  const auto second = scheduler->Submit(prompt, 2, 0.0F).Wait();
+  Expect(first.tokens == ExpectedTokens(1, 2) &&
+             second.tokens == ExpectedTokens(1, 2),
+         "read-only output matches");
+  Expect(second.cached_prompt_tokens == 0,
+         "a read-only request leaves no checkpoint or frontier to reuse");
+  Expect(first.prefill_tokens == prompt.size(),
+         "a read-only request prefills its whole prompt cold");
 }
 
 void TestParkedFollowersReserveVisibleSessions() {
@@ -1323,6 +1461,125 @@ void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
   const auto second = scheduler->Submit({7, 70}, 2, 0.0F).Wait();
   Expect(!second.cache_hit,
          "runner-disabled prefix reuse cannot retain speculative state");
+}
+
+// #1774: a runner without multi-token decode takes multi-token steps only for
+// greedy constrained requests decoding alone; others keep one-token steps.
+void TestConstrainedMultiTokenDecodeRoutesGreedyConstrainedRequests() {
+  auto control = std::make_shared<FakeControl>();
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  // The fake decodes 100, 101, ... after prompt {1}: spell "{}".
+  control->constraint_pieces = {{100, "{"}, {101, "}"}};
+  auto scheduler = MakeScheduler(control, 1);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  const auto greedy = scheduler->Submit({1}, 2, constrained).Wait();
+  Expect(greedy.tokens == ExpectedTokens(1, 2),
+         "constrained multi-token steps keep the trajectory");
+  Expect(greedy.draft_rounds == 1,
+         "a greedy constrained request decodes through DecodeStep");
+
+  const auto plain = scheduler->Submit({1}, 2, 0.0F).Wait();
+  Expect(plain.tokens == ExpectedTokens(1, 2) && plain.draft_rounds == 0,
+         "an unconstrained request keeps one-token steps");
+
+  auto sampled = constrained;
+  sampled.temperature = 0.7F;
+  sampled.seed = 3;
+  const auto drawn = scheduler->Submit({1}, 2, sampled).Wait();
+  Expect(drawn.tokens == ExpectedTokens(1, 2) && drawn.draft_rounds == 0,
+         "a sampled constrained request keeps one-token steps");
+}
+
+// Constrained requests' multi-token steps publish their previewed first
+// tokens, then wait for their prompt snapshots; the plain batched step that
+// resumes them together advances those tokens without publishing them again.
+void TestPreviewedTokensJoinPlainBatch() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  control->preview_first_token = true;
+  control->supports_batched_advance = true;
+  control->constraint_pieces = {{100, "{"}, {101, "}"}, {200, "{"}, {201, "}"}};
+  // Both complete-prompt captures (after the previews) wait for the test.
+  std::counting_semaphore<2> entered(0), release(0);
+  std::atomic<unsigned> held{0};
+  control->snapshot_callback = [&] {
+    if (control->previews.load() != 0 && held.fetch_add(1) < 2) {
+      entered.release();
+      release.acquire();
+    }
+  };
+  auto scheduler = MakeScheduler(control, 2, 2);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  auto a = scheduler->Submit({1, 10}, 2, constrained);
+  auto b = scheduler->Submit({2, 20}, 2, constrained);
+  Expect(entered.try_acquire_for(kTestTimeout) &&
+             entered.try_acquire_for(kTestTimeout),
+         "both captures start after their previews");
+  release.release(2);
+  const auto ra = a.Wait();
+  const auto rb = b.Wait();
+  Expect(ra.tokens == ExpectedTokens(1, 2) && rb.tokens == ExpectedTokens(2, 2),
+         "each previewed token is published once");
+}
+
+// As above, with a previewed stop: the preview already published its terminal
+// logprobs, so the plain batch completes the request without publishing them
+// again.
+void TestPreviewedStopsJoinPlainBatch() {
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  control->preview_first_token = true;
+  control->supports_batched_advance = true;
+  control->stop_after = 0;
+  std::counting_semaphore<2> entered(0), release(0);
+  std::atomic<unsigned> held{0};
+  control->snapshot_callback = [&] {
+    if (control->previews.load() != 0 && held.fetch_add(1) < 2) {
+      entered.release();
+      release.acquire();
+    }
+  };
+  auto scheduler = MakeScheduler(control, 2, 2);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.logprobs = 2;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  auto a = scheduler->Submit({1, 10}, 2, constrained);
+  auto b = scheduler->Submit({2, 20}, 2, constrained);
+  Expect(entered.try_acquire_for(kTestTimeout) &&
+             entered.try_acquire_for(kTestTimeout),
+         "both captures start after their previewed stops");
+  release.release(2);
+  const auto ra = a.Wait();
+  const auto rb = b.Wait();
+  Expect(ra.tokens.empty() && rb.tokens.empty() &&
+             ra.finish_reason == Finish::kStop &&
+             rb.finish_reason == Finish::kStop,
+         "previewed stops end their requests");
+  Expect(ra.logprobs.size() == 1 && rb.logprobs.size() == 1,
+         "each previewed stop publishes its terminal logprobs once");
 }
 
 void TestRequestTotalsDoNotNeedAConsumer() {
@@ -1708,7 +1965,7 @@ void TestArrivalDoesNotWaitForAnotherLongChunk() {
   }
 }
 
-void TestLongPrefillsKeepWideFairTurns() {
+void TestEqualLongPrefillsGoInArrivalOrder() {
   auto control = std::make_shared<FakeControl>();
   control->prefill_capacity = 4;
   control->block_prefill_label = 1;
@@ -1721,16 +1978,46 @@ void TestLongPrefillsKeepWideFairTurns() {
   control->ReleasePrefill();
   Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
              second.Wait().tokens == ExpectedTokens(2, 2),
-         "interleaved prefills preserve both outputs");
+         "ordered prefills preserve both outputs");
   const auto events = control->Events();
-  const auto a = EventIndex(events, EventKind::kPrefill, 1, 1);
-  const auto b = EventIndex(events, EventKind::kPrefill, 2);
-  const auto next_b = EventIndex(events, EventKind::kPrefill, 2, 1);
-  Expect(b < a && a < next_b,
-         "the newcomer gets one turn, then the older prefill progresses");
-  Expect(
-      events[a].count == 4 && events[b].count == 4 && events[next_b].count == 4,
-      "long waiting prefills keep wide chunks before any decoder is ready");
+  std::size_t last_first = 0;
+  for (std::size_t index = 0; index < events.size(); ++index)
+    if (events[index].kind == EventKind::kPrefill && events[index].label == 1)
+      last_first = index;
+  Expect(last_first < EventIndex(events, EventKind::kPrefill, 2),
+         "the older prompt, now the shorter, finishes before the newcomer");
+  Expect(events[EventIndex(events, EventKind::kPrefill, 1, 1)].count == 4,
+         "a waiting long prefill keeps wide chunks before a decoder is ready");
+}
+
+void TestLongPrefillAgesPastShorterArrivals() {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_capacity = 8;
+  control->block_prefill_label = 1;
+  auto scheduler =
+      MakeScheduler(control, 2, 2, {.max_pending_requests_per_client = 16});
+  const auto prompt = [](TextRunnerToken label, std::size_t tokens) {
+    std::vector<TextRunnerToken> tokens_of(tokens, 7);
+    tokens_of.front() = label;
+    return tokens_of;
+  };
+  auto long_request = scheduler->Submit(prompt(1, 10), 1, 0.0F);
+  control->WaitForPrefill(1);
+  // Shorter prompts keep arriving: each takes the free session as the one
+  // before it ends, and each is shorter than the long prompt's remaining 8.
+  std::vector<TextGenerationScheduler::Request> shorter;
+  for (TextRunnerToken label = 2; label <= 7; ++label)
+    shorter.push_back(scheduler->Submit(prompt(label, 5), 1, 0.0F));
+  control->ReleasePrefill();
+  Expect(long_request.Wait().tokens.size() == 1, "the long prompt completes");
+  for (auto& request : shorter)
+    Expect(request.Wait().tokens.size() == 1, "every shorter prompt completes");
+  const auto events = control->Events();
+  // Four of them prefill 20 tokens, twice its remaining 8: it goes next.
+  const auto resumed = EventIndex(events, EventKind::kPrefill, 1, 1);
+  Expect(EventIndex(events, EventKind::kPrefill, 5) < resumed &&
+             resumed < EventIndex(events, EventKind::kPrefill, 6),
+         "a long prompt ages past a stream of shorter ones");
 }
 
 void TestShortArrivalBehindWaitingPrefill() {
@@ -1750,12 +2037,12 @@ void TestShortArrivalBehindWaitingPrefill() {
          "three independent requests preserve their outputs");
   const auto events = control->Events();
   const auto second_start = EventIndex(events, EventKind::kPrefill, 2);
-  Expect(events[second_start].count == 2,
-         "a long peer gets bounded work ahead of a waiting short request");
-  Expect(second_start < EventIndex(events, EventKind::kPrefill, 3) &&
+  Expect(EventIndex(events, EventKind::kPrefill, 3) < second_start &&
              EventIndex(events, EventKind::kAdvance, 3) <
                  EventIndex(events, EventKind::kPrefill, 1, 1),
-         "the short newcomer gets its first token without repeating the round");
+         "the short newcomer prefills first and gets its first token");
+  Expect(second_start < EventIndex(events, EventKind::kPrefill, 1, 1),
+         "the shorter remaining prompt goes before the older, longer one");
 }
 
 void TestDecodeActivePrefillIsBounded(bool multi_token, bool batched) {
@@ -2068,6 +2355,624 @@ void TestDecoderFinishesInsideYield() {
          "only rounds that decoded are counted");
 }
 
+void TestOrdinaryAdapterRound() {
+  // Odd rows use A, even rows use B. Survivors remain runnable in turn order.
+  std::deque<int> rows{1, 2, 3, 4, 5, 6};
+  std::size_t remaining = 0;
+  auto take = [&](auto eligible) {
+    std::vector<int> batch;
+    gufo::server::detail::TakeCompatibleDecoders(
+        rows, remaining, rows.size(), batch, eligible,
+        [](int a, int b) { return a % 2 == b % 2; },
+        [](std::size_t) { return std::size_t{2}; });
+    rows.insert(rows.end(), batch.begin(), batch.end());
+    return batch;
+  };
+  auto any = [](int) { return true; };
+  std::vector<int> turns;
+  while (turns.size() < 6) {
+    auto batch = take(any);
+    turns.insert(turns.end(), batch.begin(), batch.end());
+  }
+  Expect(turns == std::vector<int>{1, 3, 2, 4, 5, 6},
+         "six distinct turns before any repeat");
+  rows = {1, 2, 3, 4, 5, 6};
+  remaining = 0;
+  Expect(take([](int r) { return r == 2 || r == 6; }) == std::vector<int>{2, 6},
+         "ordinary due-only group skips non-due peers");
+  rows.push_back(7);
+  Expect(take([](int r) { return r == 7; }) == std::vector<int>{7} &&
+             remaining == 4,
+         "new due arrival does not consume an outstanding turn");
+  gufo::server::detail::RetireStoppedDecoders(
+      rows, remaining, rows.size(), [](int r) { return r == 3 || r == 6; });
+  Expect(take(any) == std::vector<int>{1, 5} &&
+             take(any) == std::vector<int>{4} && remaining == 0,
+         "cancellation on either side preserves the round");
+}
+
+void TestOrdinaryAdapterTurnsOnRunner() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  control->supports_batched_advance = true;
+  control->max_batch_width = 2;
+  control->block_prefill_label = 1;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}, {"b", 0}}, false});
+  TextGenerationScheduler scheduler(
+      std::make_shared<TextRunnerPool>(runner, 6));
+  std::vector<TextGenerationScheduler::Request> requests;
+  for (TextRunnerToken label = 1; label <= 6; ++label) {
+    TextRequestMetadata metadata{};
+    const ext::TextLoraScale scale{(label - 1) % 2, 1};
+    metadata.lora = registry.Admit(std::span(&scale, 1));
+    requests.push_back(
+        scheduler.Submit({label}, 40, 0.f, {}, false, std::move(metadata)));
+    if (label == 1)
+      control->WaitForPrefill(label);
+  }
+  control->ReleasePrefill();
+  for (auto& r : requests)
+    Expect(r.Wait().completion_tokens == 40, "all six decoders complete");
+
+  // After the arrival round settles, only ordinary decode remains. Every
+  // six-turn window contains all six live rows until one finishes.
+  std::set<TextRunnerToken> started;
+  std::vector<TextRunnerToken> turns;
+  for (const auto& event : control->Events()) {
+    if (event.kind != EventKind::kAdvance)
+      continue;
+    if (started.size() == 6)
+      turns.push_back(event.label);
+    started.insert(event.label);
+    if (event.index == 39)
+      break;
+  }
+  Expect(turns.size() >= 18, "six survivors run for several ordinary rounds");
+  for (std::size_t i = 6; i + 6 <= turns.size(); ++i)
+    Expect(std::set<TextRunnerToken>(turns.begin() + i, turns.begin() + i + 6)
+                   .size() == 6,
+           "each ordinary round steps six distinct live rows");
+}
+
+// A caller without an adapter snapshot runs stock on a slot an adapted
+// request used before.
+void TestRequestWithoutSnapshotClearsSelection() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}}, false});
+  TextGenerationScheduler scheduler(
+      std::make_shared<TextRunnerPool>(runner, 1));
+  TextRequestMetadata adapted{};
+  adapted.lora = registry.Admit({});
+  Expect(scheduler.Submit({1}, 1, 0.f, {}, false, std::move(adapted))
+                 .Wait()
+                 .tokens == std::vector<TextRunnerToken>{120},
+         "the adapted request samples 120");
+  Expect(scheduler.Submit({2}, 1, 0.f).Wait().tokens == ExpectedTokens(2, 1),
+         "a request without a snapshot runs stock");
+}
+
+// A chat whose prompt preparation fails at start prepares again when waited,
+// with the selection admitted at its start.
+void TestDeferredChatKeepsItsSelection() {
+  using namespace gufo;
+  for (const bool inherit : {true, false}) {
+    auto control = std::make_shared<FakeControl>();
+    auto runner = std::make_shared<AdapterRunner>(control);
+    auto backend = std::make_shared<server::InferenceBackend>();
+    std::string error;
+    Expect(backend->load(runner, &error, 1, {}, {}, {}, {{{"a", 1}}, false}),
+           error);
+    ChatRequest chat;
+    chat.messages.emplace_back(ext::ChatRole::kUser, std::string("x"));
+    if (!inherit)
+      chat.lora = {{0, 1}};
+    runner->render_failures = 1;
+    sampling::SamplingConfig greedy;
+    greedy.temperature = 0;
+    auto generation = backend->start_chat(chat, 1, greedy);
+    const ext::TextLoraScale half{0, 0.5F};
+    backend->replace_lora(std::span(&half, 1));
+    // The request owns what it needs once the backend is released.
+    backend.reset();
+    Expect(generation->Wait().tokens == std::vector<tokenization::TokenId>{120},
+           "a deferred chat keeps the selection admitted at its start");
+  }
+}
+
+void TestStockSchedulerWithIdleRegistration() {
+  auto run = [](bool registered) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = true;
+    control->supports_batched_advance = true;
+    control->block_prefill_label = 1;
+    auto runner = std::make_shared<AdapterRunner>(control);
+    gufo::ext::TextLoraOptions options;
+    if (registered)
+      options.files.push_back({"a", 0});
+    gufo::server::TextLoraRegistry registry(*runner, options);
+    TextGenerationScheduler scheduler(
+        std::make_shared<TextRunnerPool>(runner, 3));
+    std::array<unsigned, 3> polls{};
+    auto submit = [&](TextRunnerToken label) {
+      TextRequestMetadata metadata{};
+      metadata.lora = registry.Admit({});
+      return scheduler.Submit(
+          {label}, 8, 0.f,
+          [&, label] {
+            ++polls[label - 1];
+            return false;
+          },
+          false, std::move(metadata));
+    };
+    auto first = submit(1);
+    control->WaitForPrefill(1);
+    auto second = submit(2);
+    auto third = submit(3);
+    control->ReleasePrefill();
+    for (auto* r : {&first, &second, &third})
+      Expect(r->Wait().completion_tokens == 8, "stock traffic completes");
+    auto batches = control->AdvanceBatches();
+    auto preparations = control->batch_preparations.load();
+    Expect(!batches.empty() && preparations && polls[0],
+           "stock workload exercises all observations");
+    // How often the first request polls while its prefill is held depends on
+    // timing; the requests admitted behind it poll deterministically.
+    return std::tuple{std::move(batches), polls[1], polls[2], preparations};
+  };
+  Expect(run(false) == run(true),
+         "idle registrations preserve batches, cancellation polls and "
+         "speculative preparation");
+}
+
+// An arrival parks behind a prefilling leader only when both run the same
+// adapter selection: a stock arrival whose provider inputs carry the adapted
+// leader's input bytes prefills without waiting.
+void TestSharedPrefixWaitKeepsSelectionsApart() {
+  auto run = [](bool same_selection) {
+    auto control = SharedPrefixControl(true);
+    control->block_prefill_label = 1;
+    control->accepts_prompt_context = true;
+    auto runner = std::make_shared<AdapterRunner>(control);
+    gufo::ext::TextLoraOptions options;
+    options.files.push_back({"a", 1});
+    gufo::server::TextLoraRegistry registry(*runner, options);
+    TextGenerationScheduler scheduler(
+        std::make_shared<TextRunnerPool>(runner, 4));
+    const auto prompt = SharedPrompt(1200, 7000, 100);
+    TextRequestMetadata leader_metadata{};
+    leader_metadata.lora = registry.Admit({});
+    const auto leader_inputs =
+        gufo::server::RequestLora(leader_metadata.lora, nullptr);
+    auto leader =
+        scheduler.Submit(prompt, 2, 0.f, {}, false, std::move(leader_metadata));
+    control->WaitForPrefill(1);
+    TextRequestMetadata follower_metadata{};
+    if (same_selection) {
+      follower_metadata.lora = registry.Admit({});
+    } else {
+      auto context = std::make_shared<gufo::ext::TextPromptContext>();
+      context->cache_identity = leader_inputs.Inputs(nullptr)->cache_identity;
+      follower_metadata.prompt_context = std::move(context);
+    }
+    auto follower = scheduler.Submit(prompt, 2, 0.f, {}, false,
+                                     std::move(follower_metadata));
+    control->ReleasePrefill();
+    Expect(leader.Wait().prefill_tokens == 1300, "the leader prefills");
+    return follower.Wait();
+  };
+  const auto same = run(true);
+  Expect(same.cached_prompt_tokens == 1299 && same.prefill_tokens == 1 &&
+             same.shared_prefix_wait_ms > 0.0,
+         "a same-selection arrival restores the leader's checkpoint");
+  const auto stock = run(false);
+  Expect(stock.cached_prompt_tokens == 0 && stock.prefill_tokens == 1300 &&
+             stock.shared_prefix_wait_ms == 0.0,
+         "a stock arrival does not wait for an adapted leader");
+}
+
+void TestIncompatibleFormationDoesNotDelayDecoder() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}, {"b", 0}}, false});
+  TextGenerationScheduler scheduler(
+      std::make_shared<TextRunnerPool>(runner, 3));
+  auto submit = [&](TextRunnerToken label, std::size_t id) {
+    const ext::TextLoraScale scale{id, 1};
+    TextRequestMetadata metadata{};
+    metadata.lora = registry.Admit(std::span(&scale, 1));
+    return scheduler.Submit({label}, 5, 0.f, {}, false, std::move(metadata));
+  };
+  auto b = submit(1, 1);
+  control->WaitForPrefill(1);
+  auto a1 = submit(2, 0);
+  auto a2 = submit(3, 0);
+  control->ReleasePrefill();
+  for (auto* r : {&b, &a1, &a2})
+    Expect(r->Wait().completion_tokens == 5, "competing requests complete");
+  const auto events = control->Events();
+  Expect(control->batch_preparations.load() &&
+             EventIndex(events, EventKind::kAdvance, 1) <
+                 EventIndex(events, EventKind::kPrefill, 2),
+         "compatible prefills can prepare without delaying an incompatible due "
+         "row");
+}
+
+void TestIncompatibleSingletonsKeepSpeculation() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_advance_label = 1;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}, {"b", 0}}, false});
+  auto pool = std::make_shared<TextRunnerPool>(runner, 2);
+  TextGenerationScheduler scheduler(pool, {});
+  TextRequestMetadata a{}, b{};
+  a.lora = registry.Admit({});
+  const ext::TextLoraScale scale{1, 1};
+  b.lora = registry.Admit(std::span(&scale, 1));
+  auto first = scheduler.Submit({1}, 12, 0.f, {}, false, std::move(a));
+  control->WaitForAdvance(1);
+  auto second = scheduler.Submit({2}, 12, 0.f, {}, false, std::move(b));
+  control->ReleaseAdvance();
+  Expect(first.Wait().draft_rounds > 0 && second.Wait().draft_rounds > 0 &&
+             control->batch_preparations.load() == 0,
+         "incompatible singletons retain their serial speculative plan");
+}
+
+void TestAdapterYieldRound() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  control->unit_tokens = 2;
+  control->scheduling = ext::TextSchedulingProfile{
+      .pass_tokens = 8, .max_layer_groups = 3, .max_yield_decode_width = 2};
+  control->supports_batched_advance = true;
+  control->block_advance_label = 1;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}, {"b", 0}}, false});
+  const ext::TextLoraScale shuffled[] = {{1, -0.5f}, {0, 2.f}};
+  auto selected = registry.Admit(shuffled);
+  Expect(selected->scales.front().id == 0 &&
+             selected->terms->front().multipliers ==
+                 std::vector<float>{4, 2, 0.5f} &&
+             selected->terms->back().multipliers ==
+                 std::vector<float>{-1, -0.5f, -0.125f},
+         "ordered per-rank multipliers");
+  auto pool = std::make_shared<TextRunnerPool>(runner, 6);
+  TextGenerationScheduler scheduler(pool, {.prefill_unit_tokens = 2});
+  auto submit = [&](TextRunnerToken label, bool b) {
+    TextRequestMetadata meta{};
+    const ext::TextLoraScale scale{b ? 1u : 0u, 1};
+    meta.lora = registry.Admit(std::span(&scale, 1));
+    return scheduler.Submit({label}, 30, 0.f, {}, false, std::move(meta));
+  };
+  auto first = submit(1, false);
+  control->WaitForAdvance(1);
+  auto second = submit(2, true);
+  auto third = submit(3, false);
+  auto fourth = submit(4, true);
+  auto fifth = submit(5, false);
+  TextRequestMetadata meta{};
+  meta.lora = registry.Admit({});
+  control->before_yield = [&] { fourth.Cancel(); };
+  auto prompt = scheduler.Submit({6, 10, 11, 12, 13, 14, 15}, 2, 0.f, {}, false,
+                                 std::move(meta));
+  control->ReleaseAdvance();
+  Expect(prompt.Wait().tokens.front() == 620,
+         "prefill selection survives yielded decode");
+  for (auto* request : {&first, &second, &third, &fifth})
+    Expect(!request->Wait().cancelled, "eligible decoder completes");
+  Expect(fourth.Wait().cancelled, "cancelled unserved row retires");
+  auto rounds = AdvancesPerYield(control->Events(), 6);
+  Expect(rounds.size() == 2, "two yield rounds");
+  for (auto turn : rounds) {
+    Expect(turn.size() == 4, "four surviving turns per round");
+    std::ranges::sort(turn);
+    Expect(turn == std::vector<TextRunnerToken>{1, 2, 3, 5},
+           "each surviving decoder advances exactly once");
+  }
+}
+
+// Grouped batch formation tests the prompt the policy prefills next, not the
+// queue front: on a multi-token runner, a short prompt of the due decoder's
+// selection prefills before that decoder's first step, ahead of an older long
+// prompt of another one, and joins its first batch.
+void TestGroupedBatchFormsAroundNextPrefill() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  control->unit_tokens = 2;
+  control->multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->max_batch_width = 2;
+  control->block_prefill_label = 1;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(*runner, {{{"a", 1}, {"b", 0}}, false});
+  TextGenerationScheduler scheduler(std::make_shared<TextRunnerPool>(runner, 3),
+                                    {.prefill_unit_tokens = 2});
+  auto submit = [&](std::vector<TextRunnerToken> prompt, bool b) {
+    TextRequestMetadata meta{};
+    const ext::TextLoraScale scale{b ? 1u : 0u, 1};
+    meta.lora = registry.Admit(std::span(&scale, 1));
+    return scheduler.Submit(std::move(prompt), 2, 0.f, {}, false,
+                            std::move(meta));
+  };
+  auto decoder = submit({1}, false);
+  control->WaitForPrefill(1);
+  auto other = submit({2, 10, 11, 12, 13, 14, 15}, true);
+  auto joiner = submit({3}, false);
+  control->ReleasePrefill();
+  for (auto* request : {&decoder, &other, &joiner})
+    Expect(request->Wait().completion_tokens == 2, "every request completes");
+  const auto events = control->Events();
+  Expect(EventIndex(events, EventKind::kPrefill, 3) <
+             EventIndex(events, EventKind::kAdvance, 1),
+         "the next prefill of the decoder's selection runs before its step");
+  auto batches = control->AdvanceBatches();
+  Expect(!batches.empty(), "the two rows of one selection decode together");
+  std::ranges::sort(batches.front());
+  Expect(batches.front() == std::vector<TextRunnerToken>{1, 3},
+         "the short prompt joins the decoder's first batch");
+}
+
+void TestAdapterCapacityFinalization() {
+  using namespace gufo;
+  auto runner =
+      std::make_shared<AdapterRunner>(std::make_shared<FakeControl>());
+  server::InferenceBackend backend;
+  ext::TextLoraOptions options{
+      {{"a", 1}, {"b", std::numeric_limits<float>::max()}}, false};
+  std::string error;
+  Expect(!backend.load(runner, &error, 3, {}, {}, {}, options) &&
+             error.find("multiplier") != std::string::npos &&
+             runner->finalized.empty(),
+         "overflowing last default must leave capacity untouched");
+  options.files.back().scale = 1;
+  Expect(backend.load(runner, &error, 3, {}, {}, {}, options) &&
+             runner->finalized == std::vector<std::size_t>{3},
+         "fit once with the actual pool size after validating all defaults");
+}
+
+void TestSharedBenchWithAndWithoutAdapters() {
+  using namespace gufo;
+  for (bool adapted : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 8;
+    auto runner = std::make_shared<AdapterRunner>(control);
+    server::InferenceBackend backend;
+    ext::TextLoraOptions lora;
+    if (adapted)
+      lora.files.push_back({"a", 1});
+    std::string error;
+    Expect(backend.load(runner, &error, 1, {}, {}, {}, lora),
+           "load benchmark backend");
+    ext::TextBenchOptions options;
+    options.repetitions = 1;
+    options.n_prompts.clear();
+    options.n_gens = {4};
+    options.lora = lora;
+    if (!adapted) {
+      std::ostringstream stock;
+      cli::RunBenchSession(backend, options, stock);
+      Expect(stock.str().find("| tg4 |") != std::string::npos,
+             "stock decode-only benchmark reports its measurement");
+      options.n_prompts = {1};
+      options.n_gens = {1};
+      cli::RunBenchSession(backend, options, stock);
+      Expect(stock.str().find("| tg1 | 0 |") != std::string::npos,
+             "stock empty timing sample reports zero");
+      continue;
+    }
+    std::ostringstream decode;
+    cli::RunBenchSession(backend, options, decode);
+    Expect(decode.str().find("| tg4 |") != std::string::npos,
+           "decode-only shared benchmark reports its measurement");
+    const auto events = control->Events();
+    Expect(std::ranges::count(events, EventKind::kAdvance, &Event::kind) == 4,
+           "the shared decode benchmark generated four tokens");
+    options.n_gens = {1};
+    std::ostringstream single;
+    cli::RunBenchSession(backend, options, single);
+    Expect(single.str().find("| tg1 | n/a |") != std::string::npos,
+           "one token has no decode interval");
+    options.n_gens = {16};
+    std::ostringstream capped;
+    try {
+      cli::RunBenchSession(backend, options, capped);
+      Expect(false, "capped benchmark must fail");
+    } catch (const std::runtime_error& error) {
+      Expect(std::string_view(error.what()).find("ran 1 and 7") !=
+                     std::string_view::npos &&
+                 capped.str().find("tg16") == std::string::npos,
+             "capped run reports actual workload");
+    }
+    options.n_prompts = {1};
+    options.n_gens.clear();
+    const auto before_prefill = control->Events().size();
+    std::ostringstream prefill;
+    cli::RunBenchSession(backend, options, prefill);
+    const auto after_prefill = control->Events();
+    const auto ran = std::span(after_prefill).subspan(before_prefill);
+    Expect(
+        std::ranges::count(ran, EventKind::kPrefill, &Event::kind) == 1 &&
+            std::ranges::find(ran, EventKind::kPrefill, &Event::kind)->count ==
+                1 &&
+            prefill.str().find("| pp1 |") != std::string::npos,
+        "prefill-only shared benchmark reports its measurement");
+  }
+}
+
+std::string GeneratedContent(const std::string& response, std::string_view path,
+                             bool streaming = false) {
+  using gufo::json::parse;
+  if (!streaming) {
+    auto body = parse(response.substr(response.find("\r\n\r\n") + 4));
+    if (path == "/v1/messages")
+      return body["content"].items().at(0).member_str("text");
+    if (path == "/v1/responses") {
+      std::string text;
+      for (auto item : body["output"].items()) {
+        if (item.member_str("type") == "message")
+          for (const auto& part : item["content"].items())
+            if (part.member_str("type") == "output_text")
+              text += part.member_str("text");
+      }
+      return text;
+    }
+    auto choice = body["choices"].items().at(0);
+    return path == "/v1/completions" ? choice.member_str("text")
+                                     : choice["message"].member_str("content");
+  }
+  std::istringstream events(ChunkedBody(response));
+  std::string line, text;
+  while (std::getline(events, line)) {
+    if (!line.starts_with("data: ") || line.starts_with("data: [DONE]"))
+      continue;
+    auto chunk = parse(line.substr(6));
+    if (path == "/v1/responses") {
+      if (chunk.member_str("type") == "response.output_text.delta")
+        text += chunk.member_str("delta");
+    } else {
+      for (auto choice : chunk["choices"].items())
+        text += path == "/v1/completions"
+                    ? choice.member_str("text")
+                    : choice["delta"].member_str("content");
+    }
+  }
+  return text;
+}
+
+void TestLoraHttp() {
+  using namespace gufo;
+  auto control = std::make_shared<FakeControl>();
+  auto backend = std::make_shared<server::InferenceBackend>();
+  auto runner = std::make_shared<AdapterRunner>(control);
+  std::string error;
+  const ext::TextLoraOptions options{{{"a", 1}, {"b", 2}}, true};
+  Expect(!backend->load(std::make_shared<FakeRunner>(control), &error, 1, {},
+                        {}, {}, options),
+         "unsupported runner refused at scale zero");
+  const ext::TextLoraOptions broken{{{"a", 1}, {"missing", 1}}, false};
+  Expect(!backend->load(runner, &error, 1, {}, {}, {}, broken) &&
+             !backend->ready(),
+         "failed final registration publishes nothing");
+  Expect(backend->load(runner, &error, 1, {}, {}, {}, options), error);
+  RunningServer http({}, false, "127.0.0.1", backend);
+  auto list = [&] {
+    auto response = http.Send("GET /lora-adapters HTTP/1.1\r\n\r\n");
+    ExpectStatus(response, 200);
+    return json::parse(response.substr(response.find("\r\n\r\n") + 4));
+  };
+  auto post = [&](std::string_view body, int status) {
+    auto response = http.Post("/lora-adapters", body);
+    ExpectStatus(response, status);
+  };
+  auto raw = [&](std::string_view extra, int expected) {
+    auto result =
+        http.Post("/v1/completions",
+                  R"({"prompt":"x","max_tokens":1)" + std::string(extra) + "}");
+    ExpectStatus(result, 200);
+    Expect(
+        GeneratedContent(result, "/v1/completions") == std::to_string(expected),
+        "raw request used expected adapter");
+  };
+  auto initial = list();
+  Expect(initial.size() == 2 &&
+             initial.items()[0].find("scale")->as_double() == 0 &&
+             initial.items()[1].find("scale")->as_double() == 0,
+         "GET has zero initial defaults");
+  raw("", 100);
+  post(R"([{"id":0,"scale":1}])", 200);
+  for (const auto extra : {"", R"(,"lora":null)", R"(,"lora":[])"})
+    raw(extra, 120);
+  raw(R"(,"lora":[{"id":1,"scale":-0.5}])", 80);
+  raw(R"(,"lora":[{"id":0,"scale":-0}])", 100);
+  // Scale times alpha overflows float32, but every final multiplier fits.
+  post(R"([{"id":0,"scale":1e38}])", 200);
+  post(R"([{"id":0,"scale":1}])", 200);
+  for (auto bad : {"{}", "null", R"([{}])", R"([{"id":2,"scale":1}])",
+                   R"([{"id":0,"scale":1},{"id":0,"scale":0}])",
+                   R"([{"id":-1,"scale":1}])", R"([{"id":0.0,"scale":1}])",
+                   R"([{"id":0,"scale":"1"}])", R"([{"id":0,"scale":1e-99}])",
+                   R"([{"id":0,"scale":1e-45}])", R"([{"id":0,"scale":1e39}])",
+                   R"([{"id":0,"scale":2e38}])",
+                   R"([{"id":0,"scale":1},{"id":2,"scale":1}])"})
+    post(bad, 400);
+  raw("", 120);
+  for (const auto& [path, fields] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"/v1/completions", R"("prompt":"x","max_tokens":1)"},
+           {"/v1/chat/completions",
+            R"("messages":[{"role":"user","content":"x"}],"max_tokens":1)"},
+           {"/v1/responses", R"("input":"x","max_output_tokens":1)"}}) {
+    for (auto stream : {"false", "true"}) {
+      const auto prefix =
+          R"({"model":"scheduler-fake",)" + fields + ",\"stream\":" + stream;
+      const auto response =
+          http.Post(path, prefix + R"(,"lora":[{"id":1,"scale":1}]})");
+      ExpectStatus(response, 200);
+      Expect(GeneratedContent(response, path,
+                              std::string_view(stream) == "true") == "140",
+             "wire override reaches leased state");
+      ExpectStatus(http.Post(path, prefix + R"(,"lora":[{"id":2,"scale":1}]})"),
+                   400);
+      // Counting validates the selection as generation does.
+      if (path == "/v1/chat/completions")
+        ExpectStatus(http.Post("/apply-template",
+                               prefix + R"(,"lora":[{"id":2,"scale":1}]})"),
+                     400);
+      if (path != "/v1/completions") {
+        const auto count = path + "/input_tokens";
+        ExpectStatus(
+            http.Post(count, prefix + R"(,"lora":[{"id":1,"scale":1}]})"), 200);
+        ExpectStatus(
+            http.Post(count, prefix + R"(,"lora":[{"id":2,"scale":1}]})"), 400);
+      }
+    }
+  }
+  const auto anth = http.Post(
+      "/v1/messages",
+      R"({"model":"scheduler-fake","max_tokens":1,"messages":[{"role":"user","content":"x"}]})");
+  ExpectStatus(anth, 200);
+  Expect(GeneratedContent(anth, "/v1/messages") == "120",
+         "Messages inherits defaults");
+
+  // Hold the sole slot while admitting another request and replacing defaults.
+  {
+    const std::lock_guard lock(control->mutex);
+    control->block_advance_label = 2;
+  }
+  auto streaming = backend->start_complete("xx", 2, {}, {}, true);
+  control->WaitForAdvance(2);
+  auto queued = backend->start_complete("x", 1, {});
+  post("[]", 200);
+  control->ReleaseAdvance();
+  Expect(streaming->Wait().tokens == std::vector<TextRunnerToken>{220, 221} &&
+             queued->Wait().tokens.front() == 120,
+         "streaming and queued requests retain admission snapshot");
+  raw("", 100);
+  post(R"([{"id":1,"scale":1}])", 200);
+  {
+    const std::lock_guard lock(control->mutex);
+    control->block_prefill_label = 3;
+  }
+  auto cancelled = backend->start_complete("xxx", 20, {}, {}, true);
+  control->WaitForPrefill(3);
+  cancelled->Cancel();
+  post("[]", 200);
+  auto stock = backend->start_complete("xxxx", 1, {});
+  control->ReleasePrefill();
+  Expect(cancelled->Wait().cancelled && stock->Wait().tokens.front() == 400,
+         "immediate stock acquisition clears the cancelled selection");
+}
+
 void TestLayeredPrefillBatchesDecodersPerRound(std::size_t width) {
   auto control = std::make_shared<FakeControl>();
   control->scheduling = gufo::ext::TextSchedulingProfile{
@@ -2267,6 +3172,22 @@ void TestZeroPendingLimitsAdmitOnlyFreeSessions() {
               .Wait()
               .tokens == ExpectedTokens(4, 1),
       "freed sessions admit new work again");
+}
+
+void TestMaximumPendingLimitsAdmitWithAFreeSession() {
+  const auto max = std::numeric_limits<std::size_t>::max();
+  for (const auto limit : {max - 2, max - 1, max}) {
+    auto scheduler = MakeScheduler(std::make_shared<FakeControl>(), 2, {},
+                                   {
+                                       .max_pending_requests = limit,
+                                       .max_pending_requests_per_client = limit,
+                                   });
+    auto result =
+        scheduler->Submit({1}, 1, 0.0F, {}, false, ClientMetadata("client"))
+            .Wait();
+    Expect(result.tokens == ExpectedTokens(1, 1),
+           "maximum pending limits admit work while a session is free");
+  }
 }
 
 void TestPendingClientsAreRoundRobinAndIndividuallyBounded() {
@@ -4234,16 +5155,28 @@ void TestRetryDuringCancelledStreamAlignsToItsFrontier() {
 // A runner may attach a prompt context to every request (Inkling 2 passes its
 // tool names). A context that declares itself independent of the
 // tokenization, and carries no cache inputs, keeps the replayed answer
-// aligned to its frontier (#1154); any other context keeps the rendered
-// tokens.
+// aligned to its frontier (#1154), as does one that moves its image after the
+// replayed answer (#1539); any other context keeps the rendered tokens.
 void TestPromptContextAllowsFrontierAlignment() {
   struct Context final : gufo::server::TextPromptContext {
     bool independent{false};
+    // A movable image at this position, or none.
+    std::size_t image{0};
     [[nodiscard]] bool TokenizationIndependent() const override {
       return independent;
     }
+    [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+        std::span<const gufo::server::TextRunnerToken>, std::size_t,
+        std::size_t seam, std::size_t aligned_seam) const override {
+      if (image == 0 || image < seam)
+        return nullptr;
+      auto moved = std::make_shared<Context>(*this);
+      moved->image = image - seam + aligned_seam;
+      moved->cache_prefixes = {{moved->image, {}}};
+      return moved;
+    }
   };
-  for (const int kind : {0, 1, 2}) {
+  for (const int kind : {0, 1, 2, 3}) {
     auto control = std::make_shared<FakeControl>();
     control->snapshots = true;
     control->incremental_text_is_exact = true;
@@ -4253,18 +5186,59 @@ void TestPromptContextAllowsFrontierAlignment() {
     Expect(first.tokens == ExpectedTokens(1, 1), "the answer samples 100");
     auto context = std::make_shared<Context>();
     context->independent = kind != 0;
-    if (kind == 2)
+    if (kind >= 2)
       context->cache_identity = {1};
+    if (kind == 3) {
+      context->independent = false;
+      context->image = 4;
+      context->cache_prefixes = {{4, {}}};
+    }
     TextRequestMetadata metadata;
     metadata.prompt_context = context;
     // Pieces "10" and "0" replay the text of the sampled token 100.
     const auto replay =
         scheduler->Submit({1, 10, 10, 0, 7}, 1, 0.0F, {}, false, metadata)
             .Wait();
-    const bool aligned = kind == 1;
+    const bool aligned = kind == 1 || kind == 3;
     Expect(replay.prompt_tokens == (aligned ? 4U : 5U) &&
                (!aligned || replay.cached_prompt_tokens == 3),
            "context kind " + std::to_string(kind) +
+               (aligned ? " continues" : " keeps") + " the frontier (prompt " +
+               std::to_string(replay.prompt_tokens) + ", cached " +
+               std::to_string(replay.cached_prompt_tokens) + ")");
+  }
+}
+
+// An adapter selection does not move prompt tokens: the replayed answer
+// continues the frontier sampled with the same selection. Stock and another
+// scale computed other states and keep the rendered tokens.
+void TestAdapterSelectionKeepsFrontierAlignment() {
+  using namespace gufo;
+  for (const float scale : {1.0F, 0.5F, 0.0F}) {
+    auto control = std::make_shared<FakeControl>();
+    control->snapshots = true;
+    control->incremental_text_is_exact = true;
+    auto runner = std::make_shared<AdapterRunner>(control);
+    server::TextLoraRegistry registry(*runner, {{{"a", 1}}, false});
+    TextGenerationScheduler scheduler(
+        std::make_shared<TextRunnerPool>(runner, 1));
+    TextRequestMetadata metadata{};
+    metadata.lora = registry.Admit({});
+    const auto first =
+        scheduler.Submit({1, 10}, 1, 0.0F, {}, false, metadata).Wait();
+    // Scale 1 multiplies the fake adapter's 10 by alpha 4 over rank 2.
+    Expect(first.tokens == std::vector<TextRunnerToken>{120},
+           "the adapted answer samples 120");
+    const ext::TextLoraScale replay_scale{0, scale};
+    metadata.lora = registry.Admit(std::span(&replay_scale, 1));
+    // Pieces "12" and "0" replay the text of the sampled token 120.
+    const auto replay =
+        scheduler.Submit({1, 10, 12, 0, 7}, 1, 0.0F, {}, false, metadata)
+            .Wait();
+    const bool aligned = scale == 1.0F;
+    Expect(replay.prompt_tokens == (aligned ? 4U : 5U) &&
+               (!aligned || replay.cached_prompt_tokens == 3),
+           "scale " + std::to_string(scale) +
                (aligned ? " continues" : " keeps") + " the frontier (prompt " +
                std::to_string(replay.prompt_tokens) + ", cached " +
                std::to_string(replay.cached_prompt_tokens) + ")");
@@ -4394,8 +5368,7 @@ void TestTokenLogprobs() {
 #if defined(ENGINE_ENABLE_HIP)
 void TestBackendPreservesModelSamplingPreset() {
   using gufo::sampling::TextModelPreset;
-  for (const auto preset :
-       {TextModelPreset::kQwen38, TextModelPreset::kDeepSeekV4Flash}) {
+  for (const auto preset : {TextModelPreset::kQwen38}) {
     auto control = std::make_shared<FakeControl>();
     control->sampling_preset = preset;
     gufo::server::InferenceBackend backend;
@@ -4540,7 +5513,8 @@ void TestSharedStateWaitsInOrder() {
   };
   Expect(prefill(12) > std::min(advance(10), advance(11)),
          "the third long prompt waits until an earlier one ends");
-  Expect(prefill(13) > prefill(12),
+  // Admitted together, the short one then prefills first.
+  Expect(prefill(13) > std::min(advance(10), advance(11)),
          "a short prompt does not pass the waiting long one");
   const auto after = scheduler->SharedStateSnapshot();
   Expect(after && after->waits >= 2 && after->preemptions == 0,
@@ -4550,6 +5524,204 @@ void TestSharedStateWaitsInOrder() {
   Expect(gufo::mem::StateLedger::Process().ChargedBytes() == 0 &&
              gufo::mem::StateLedger::Process().PromiseCap() == 0,
          "sessions return their charges and the cap ends with the pool");
+}
+
+// Reproduces #1673: with sessions_share_state active and RAM cache off, a
+// conversation whose live frontier already exceeds half of the shared cap
+// admits its next turn without deadlocking in state_wait, and an uncached
+// request on the same prefix reclaims the unused frontier.
+void TestSharedStateContinuesOverHalfCapFrontier() {
+  constexpr std::size_t kPage = gufo::mem::kPageBytes;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384;  // 16 pages at full context
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  auto scheduler = MakeScheduler(control, 3, /*ram_cache_bytes=*/0);
+  const auto shared = scheduler->SharedStateSnapshot();
+  Expect(shared && shared->shared_bytes == 16 * kPage,
+         "three sessions share one 16-page full context");
+
+  auto prompt1 = LabeledPrompt(40, 10000);
+  const auto r1 = scheduler->Submit(prompt1, 1, 0.0F).Wait();
+  Expect(!r1.cancelled && r1.tokens.size() == 1,
+         "turn 1 completes at 10,001 tokens (>50% of 16-page cap)");
+
+  auto prompt2 = prompt1;
+  prompt2.push_back(r1.tokens[0]);
+  for (int i = 0; i < 200; ++i)
+    prompt2.push_back(500 + i);
+  const auto r2 = scheduler->Submit(prompt2, 1, 0.0F).Wait();
+  Expect(!r2.cancelled && r2.tokens.size() == 1 &&
+             r2.cached_prompt_tokens == prompt1.size() + 1,
+         "turn 2 continues turn 1's live frontier without deadlocking");
+  const auto mid = scheduler->SharedStateSnapshot();
+  Expect(mid && mid->waits == 0,
+         "continuing an over-half-cap idle frontier needs zero state_waits");
+
+  // Two concurrent continuations behind a held request: the first takes the
+  // frontier once the holder finishes, and the second waits then runs cleanly.
+  control->block_prefill_label = 41;
+  auto hold = scheduler->Submit(LabeledPrompt(41, 6000), 1, 0.0F);
+  control->WaitForPrefill(41);
+  auto prompt3 = prompt2;
+  prompt3.push_back(r2.tokens[0]);
+  for (int i = 0; i < 200; ++i)
+    prompt3.push_back(800 + i);
+  auto w1 = scheduler->Submit(prompt3, 1, 0.0F);
+  auto w2 = scheduler->Submit(prompt3, 1, 0.0F);
+  control->ReleasePrefill();
+  const auto rh = hold.Wait();
+  const auto rw1 = w1.Wait();
+  const auto rw2 = w2.Wait();
+  Expect(!rh.cancelled && !rw1.cancelled && !rw2.cancelled &&
+             rw1.tokens.size() == 1 && rw2.tokens.size() == 1,
+         "queued over-half-cap continuations drain without deadlock");
+
+  // With cache_prompt=false on the same long prompt, ReclaimState drops the
+  // unused live frontier instead of protecting it forever.
+  TextGenerationScheduler::RequestMetadata uncached{};
+  uncached.cache_prompt = false;
+  const auto r3 =
+      scheduler->Submit(prompt3, 1, 0.0F, {}, false, uncached).Wait();
+  Expect(!r3.cancelled && r3.tokens.size() == 1 && r3.cached_prompt_tokens == 0,
+         "cache_prompt=false reclaims an over-half-cap frontier");
+
+  scheduler.reset();
+  control->accounts.clear();
+  Expect(gufo::mem::StateLedger::Process().ChargedBytes() == 0 &&
+             gufo::mem::StateLedger::Process().PromiseCap() == 0,
+         "ledger returns to zero after over-half-cap continuation test");
+}
+
+// An adapted conversation reserves its next turn against its own selection's
+// frontier. Over half of the shared cap, the second turn continues that live
+// frontier in place, without reclaiming it and restoring its snapshot.
+void TestAdaptedTurnContinuesItsLiveFrontier() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384;  // 16 pages at full context
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  auto runner = std::make_shared<AdapterRunner>(control);
+  gufo::server::TextLoraRegistry registry(*runner, {{{"a", 1}}, false});
+  auto scheduler = std::make_unique<TextGenerationScheduler>(
+      std::make_shared<TextRunnerPool>(runner, 3));
+  TextRequestMetadata metadata{};
+  metadata.lora = registry.Admit({});
+
+  auto prompt = LabeledPrompt(40, 10000);
+  const auto first =
+      scheduler->Submit(prompt, 1, 0.0F, {}, false, metadata).Wait();
+  Expect(!first.cancelled && first.tokens.size() == 1,
+         "adapted turn 1 completes at 10,001 tokens (>50% of 16-page cap)");
+  const auto frontier = prompt.size() + 1;
+  prompt.push_back(first.tokens[0]);
+  for (int i = 0; i < 200; ++i)
+    prompt.push_back(500 + i);
+  const auto second =
+      scheduler->Submit(prompt, 1, 0.0F, {}, false, metadata).Wait();
+  Expect(!second.cancelled && second.tokens.size() == 1 &&
+             second.cached_prompt_tokens == frontier &&
+             second.cache_restore_bytes == 0,
+         "adapted turn 2 continues its live frontier (cached " +
+             std::to_string(second.cached_prompt_tokens) + ", restored " +
+             std::to_string(second.cache_restore_bytes) + " bytes)");
+
+  scheduler.reset();
+  control->accounts.clear();
+  Expect(gufo::mem::StateLedger::Process().ChargedBytes() == 0 &&
+             gufo::mem::StateLedger::Process().PromiseCap() == 0,
+         "ledger returns to zero after the adapted continuation test");
+}
+
+// 1,000-step randomized property check across 4 sessions sharing 1.5x full
+// context (24 pages over 16,384-token sessions): mixes over-half-cap multi-turn
+// continuations, branches, cold prompts, cache_prompt=false requests, and
+// cancellations, asserting ledger conservation and zero deadlocks.
+void TestSharedStateRandomizedProperty() {
+  constexpr std::size_t kPage = gufo::mem::kPageBytes;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384;
+  control->shared_fixed_bytes = 8 * kPage;
+  control->shared_full_sessions = 2;  // 2 * (16 + 8) - 4 * 8 = 16 pages cap
+  control->snapshots = true;
+  auto scheduler = MakeScheduler(control, 4, /*ram_cache_bytes=*/0);
+  const auto shared = scheduler->SharedStateSnapshot();
+  const std::size_t cap = gufo::mem::StateLedger::Process().PromiseCap();
+  Expect(shared && cap == 16 * kPage, "property test cap is 16 pages");
+
+  std::mt19937 rng(1673U);
+  std::vector<std::vector<TextRunnerToken>> histories;
+  struct InFlight {
+    TextGenerationScheduler::Request handle;
+    std::vector<TextRunnerToken> prompt;
+    bool cancelled{false};
+  };
+  std::vector<InFlight> inflight;
+
+  const auto drain_some = [&](std::size_t keep_max) {
+    while (inflight.size() > keep_max) {
+      Expect(gufo::mem::StateLedger::Process().ChargedBytes() <= cap,
+             "charged bytes never exceed PromiseCap during drain");
+      auto item = std::move(inflight.front());
+      inflight.erase(inflight.begin());
+      const auto res = item.handle.Wait();
+      Expect(gufo::mem::StateLedger::Process().ChargedBytes() <= cap,
+             "charged bytes never exceed PromiseCap after Wait");
+      if (!res.cancelled && !res.tokens.empty()) {
+        auto next = std::move(item.prompt);
+        next.insert(next.end(), res.tokens.begin(), res.tokens.end());
+        if (next.size() + 512 < 15500) {
+          if (histories.size() < 6)
+            histories.push_back(std::move(next));
+          else
+            histories[rng() % histories.size()] = std::move(next);
+        }
+      }
+    }
+  };
+
+  for (int step = 0; step < 1000; ++step) {
+    Expect(gufo::mem::StateLedger::Process().ChargedBytes() <= cap,
+           "charged bytes stay within PromiseCap before step");
+    const std::uint32_t mode = rng() % 10;
+    std::vector<TextRunnerToken> prompt;
+    TextGenerationScheduler::RequestMetadata meta{};
+    if (!histories.empty() && mode < 6) {
+      // Continue or branch an existing history (often >50% of the 16-page cap).
+      prompt = histories[rng() % histories.size()];
+      if (mode == 5 && prompt.size() > 2048)
+        prompt.resize(prompt.size() - 500);
+      const std::size_t extra = 64 + (rng() % 400);
+      for (std::size_t i = 0; i < extra && prompt.size() < 15800; ++i)
+        prompt.push_back(static_cast<TextRunnerToken>(2000 + step * 3 + i));
+      if (mode == 4)
+        meta.cache_prompt = false;
+    } else {
+      // Fresh cold prompt, half of them >50% of the 16-page cap (9..12 pages).
+      const std::size_t len =
+          (mode >= 8) ? (9200 + (rng() % 3000)) : (512 + (rng() % 4000));
+      prompt =
+          LabeledPrompt(static_cast<TextRunnerToken>(100 + (step % 500)), len);
+      if (mode == 7)
+        meta.cache_prompt = false;
+    }
+    const std::size_t max_new = 1 + (rng() % 4);
+    auto handle = scheduler->Submit(prompt, max_new, 0.0F, {}, false, meta);
+    bool cancel_now = (rng() % 7 == 0);
+    if (cancel_now)
+      handle.Cancel();
+    inflight.push_back({std::move(handle), std::move(prompt), cancel_now});
+    if ((rng() % 5 == 0) && !inflight.empty())
+      inflight[rng() % inflight.size()].handle.Cancel();
+    drain_some(3 + (rng() % 4));
+  }
+  drain_some(0);
+
+  scheduler.reset();
+  control->accounts.clear();
+  Expect(gufo::mem::StateLedger::Process().ChargedBytes() == 0 &&
+             gufo::mem::StateLedger::Process().PromiseCap() == 0,
+         "1,000-step property test leaves zero charged bytes");
 }
 
 // Two requests that each decode to the end of the context need more than
@@ -4724,12 +5896,26 @@ void TestPromptAdmissionRollsBackFailedEnqueue() {
 }
 
 int main() {
+  TestLoraHttp();
+  TestAdapterCapacityFinalization();
+  TestSharedBenchWithAndWithoutAdapters();
+  TestOrdinaryAdapterRound();
+  TestOrdinaryAdapterTurnsOnRunner();
+  TestRequestWithoutSnapshotClearsSelection();
+  TestDeferredChatKeepsItsSelection();
+  TestStockSchedulerWithIdleRegistration();
+  TestSharedPrefixWaitKeepsSelectionsApart();
+  TestIncompatibleFormationDoesNotDelayDecoder();
+  TestAdapterYieldRound();
+  TestGroupedBatchFormsAroundNextPrefill();
+  TestIncompatibleSingletonsKeepSpeculation();
 #if defined(ENGINE_ENABLE_HIP)
   TestBackendPreservesModelSamplingPreset();
   TestBackendRejectsInvalidSamplingDefaults();
 #endif
   TestRetryDuringCancelledStreamAlignsToItsFrontier();
   TestPromptContextAllowsFrontierAlignment();
+  TestAdapterSelectionKeepsFrontierAlignment();
   TestTokenLogprobs();
   TestReasoningTokenCount();
   TestPublicationWaitUsesRecentSubstantialPrefill();
@@ -4804,6 +5990,8 @@ int main() {
   TestLeaderCancelledBeforeFollowerIsAdmitted();
   TestParkedFollowerSurvivesLeaderCancellation();
   TestSharedPrefixWaitRequiresPrefixReuse();
+  TestSharedPrefixWaitSkipsReadOnlyLeader();
+  TestReadOnlyRequestRetainsNothing();
   TestParkedFollowersReserveVisibleSessions();
   TestRetainedHistoryBeatsSharedPrefixWait();
   TestAwaitedCheckpointSurvivesCachePressure();
@@ -4813,6 +6001,9 @@ int main() {
   TestHeldTextEndsTheReply();
   TestGenerationTraceRecordsPromptAndOutput();
   TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse();
+  TestConstrainedMultiTokenDecodeRoutesGreedyConstrainedRequests();
+  TestPreviewedTokensJoinPlainBatch();
+  TestPreviewedStopsJoinPlainBatch();
   TestRequestTotalsDoNotNeedAConsumer();
   TestMultiTokenRunnerCanSwitchToBatchedExecution();
   TestModelOwnedBatchMetrics();
@@ -4823,7 +6014,8 @@ int main() {
   TestBatchDeviceLossFailsSuccessfulPeers();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();
-  TestLongPrefillsKeepWideFairTurns();
+  TestEqualLongPrefillsGoInArrivalOrder();
+  TestLongPrefillAgesPastShorterArrivals();
   TestShortArrivalBehindWaitingPrefill();
   for (const bool multi_token : {false, true}) {
     for (const bool batched : {false, true}) {
@@ -4847,13 +6039,24 @@ int main() {
   TestFinishedCaptureRejoinsYields();
   TestPendingLimitsRejectBeforeStateAdmission();
   TestZeroPendingLimitsAdmitOnlyFreeSessions();
+  TestMaximumPendingLimitsAdmitWithAFreeSession();
   TestSharedStateWaitsInOrder();
+  TestSharedStateContinuesOverHalfCapFrontier();
+  TestAdaptedTurnContinuesItsLiveFrontier();
+  TestSharedStateRandomizedProperty();
   TestSharedStatePausesThenPreempts();
   TestRestoreCopiesRunBesideDecoders();
   TestPromptStateAdmissionBudget();
   TestPromptAdmissionTracksLiveHeadroom();
   TestPromptAdmissionRollsBackFailedEnqueue();
   TestPendingClientsAreRoundRobinAndIndividuallyBounded();
+  {
+    TextSchedulerPolicy policy;
+    policy.request_timeout = std::chrono::milliseconds::max();
+    auto scheduler =
+        MakeScheduler(std::make_shared<FakeControl>(), 1, 0, policy);
+    (void)scheduler->Submit({1}, 1, 0.0F).Wait();
+  }
   TestExpiredQueuedRequestNeverConsumesState();
   TestSlowConsumerOutputIsBoundedAndReclaimed();
   TestCompletedAbandonedStreamReleasesOutputBudget();

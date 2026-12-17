@@ -50,6 +50,17 @@ and `THIRD_PARTY.md` carry its license and attributions. Changes made here:
   that is not stays F32.
 - Faster exact prefill and decode kernels; see [Benchmarks](BENCHMARKS.md).
 
+## Text adapters
+
+`--lora PATH` registers a GGUF text adapter, selected per request with the
+server's `lora` field
+([request and default scales](../../server.md#text-adapters)). Inkling accepts
+`token_embd.weight`, `blk.N.attn_output.weight` and `blk.N.ffn_down_exps.weight`
+for physical blocks 0-23. Core blocks use their factors on all three passes. The
+target applies embedding updates before normalization and substitutes projected
+image rows afterward. DFlash2 keeps its original weights and uses features from
+the selected target, which verifies its proposals.
+
 ## Speculative decoding
 
 The DFlash2 drafter (next section) proposes, and the target verifies every

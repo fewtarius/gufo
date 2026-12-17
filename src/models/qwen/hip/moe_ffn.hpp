@@ -9,7 +9,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
 namespace gufo::hip {
 
@@ -54,8 +54,9 @@ inline int LaunchGatedMoe(core::GgmlType type, const void* gate, const void* up,
                           const float* x, const std::int32_t* ids, float* out,
                           int rows, int k, int tokens, int experts, int used,
                           hipStream_t stream) {
-  return qfn_mmq_moe_gated_vec(static_cast<int>(type), gate, up, x, ids, out,
-                               rows, k, tokens, experts, used, stream);
+  return qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), gate, up, x, ids,
+                                    out, rows, k, tokens, experts, used,
+                                    stream);
 }
 
 /// One down projection through the vector route: one slot row per token and
@@ -64,8 +65,9 @@ inline int LaunchDownVectorMoe(core::GgmlType type, const void* weights,
                                const float* x, const std::int32_t* ids,
                                float* out, int rows, int k, int tokens,
                                int experts, int used, hipStream_t stream) {
-  return qfn_mmq_moe_vec(static_cast<int>(type), weights, x, ids, out, rows, k,
-                         tokens, experts, used, stream, nullptr, nullptr);
+  return qwen4exp_mmq_moe_vec(static_cast<int>(type), weights, x, ids, out,
+                              rows, k, tokens, experts, used, stream, nullptr,
+                              nullptr);
 }
 
 /// One down projection through the grouped matrix route. Returns non-zero
@@ -77,20 +79,20 @@ inline int LaunchMatrixMoe(core::GgmlType type, const void* weights,
                            hipStream_t stream) {
   switch (type) {
     case core::GgmlType::kQ4_K:
-      return qfn_mmq_q4_K_moe_raw(weights, x, ids, out, rows, k, tokens,
-                                  experts, used, stream);
+      return qwen4exp_mmq_q4_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                       experts, used, stream);
     case core::GgmlType::kQ5_K:
-      return qfn_mmq_q5_K_moe_raw(weights, x, ids, out, rows, k, tokens,
-                                  experts, used, stream);
+      return qwen4exp_mmq_q5_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                       experts, used, stream);
     case core::GgmlType::kQ5_1:
-      return qfn_mmq_q5_1_moe_raw(weights, x, ids, out, rows, k, tokens,
-                                  experts, used, stream);
+      return qwen4exp_mmq_q5_1_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                       experts, used, stream);
     case core::GgmlType::kQ6_K:
-      return qfn_mmq_q6_K_moe_raw(weights, x, ids, out, rows, k, tokens,
-                                  experts, used, stream);
+      return qwen4exp_mmq_q6_K_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                       experts, used, stream);
     case core::GgmlType::kQ8_0:
-      return qfn_mmq_q8_0_moe_raw(weights, x, ids, out, rows, k, tokens,
-                                  experts, used, stream);
+      return qwen4exp_mmq_q8_0_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                       experts, used, stream);
     default:
       return -1;
   }

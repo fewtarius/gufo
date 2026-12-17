@@ -219,8 +219,20 @@ typedef struct GufoCliServeServer {
 /* `gufo serve llm` (`TextServeConfig`). Without
    `max_pending_requests_per_client`, the host uses `max_pending_requests`;
    `cache_ram` is already checked: `off` or a byte count. */
+typedef struct GufoCliLoraFile {
+  GufoCliBytes path;
+  float scale;
+} GufoCliLoraFile;
+
+typedef struct GufoCliLora {
+  const GufoCliLoraFile* files;
+  size_t count;
+  bool init_without_apply;
+} GufoCliLora;
+
 typedef struct GufoCliServeLlm {
   GufoCliBytes model;
+  GufoCliLora lora;
   GufoCliBytes vision_model_path;
   const GufoCliBytes* served_model_names;
   size_t served_model_name_count;
@@ -249,6 +261,7 @@ typedef struct GufoCliServeLlm {
   GufoCliUnsigned max_buffered_output_bytes_total;
   GufoCliString cache_ram;
   GufoCliBytes cache_disk_directory;
+  GufoCliUnsigned cache_ram_reserve_bytes;
   GufoCliUnsigned cache_disk_bytes;
   GufoCliUnsigned cache_disk_staging_bytes;
   bool log_progress;
@@ -280,6 +293,7 @@ typedef struct GufoCliServeImage {
   size_t lora_count;
   const GufoCliServeLoraDefault* lora_defaults;
   size_t lora_default_count;
+  GufoCliUnsigned steps_default;
 } GufoCliServeImage;
 
 /* `gufo serve tts` (`tts`) or `asr`. `voices` are in command-line order;
@@ -320,6 +334,17 @@ typedef struct GufoCliServeRerank {
   size_t served_model_name_count;
 } GufoCliServeRerank;
 
+/* An experimental media modality: `modality` is the subcommand,
+   "audio-generation", "frame-postprocess" or "object-generation". */
+typedef struct GufoCliServeMedia {
+  GufoCliBytes modality;
+  GufoCliBytes model;
+  GufoCliString root;
+  GufoCliUnsigned ttl_seconds;
+  const GufoCliBytes* served_model_names;
+  size_t served_model_name_count;
+} GufoCliServeMedia;
+
 /* The parsed `gufo serve` command line: exactly one modality is non-null.
    `provider_options` were declared for `provider_command`, which is empty
    for video. */
@@ -335,6 +360,7 @@ typedef struct GufoCliServeRequest {
   const GufoCliServeEmbedding* embedding;
   const GufoCliServeDecision* decision;
   const GufoCliServeRerank* rerank;
+  const GufoCliServeMedia* media;
 } GufoCliServeRequest;
 /* Validates the request, loads the model and serves until shutdown, over
    the registry the command opened; sets `print_usage` when the usage
@@ -362,6 +388,8 @@ typedef struct GufoCliDraft {
    `raw` and `no_display_prompt` empty. */
 typedef struct GufoCliTextRequest {
   GufoCliBytes model;
+  GufoCliUnsigned max_context;
+  GufoCliLora lora;
   GufoCliBytes mmproj;
   const GufoCliBytes* images;
   size_t image_count;
@@ -398,6 +426,7 @@ typedef struct GufoCliSizes {
 /* `gufo bench` (`BenchCommandLine`). */
 typedef struct GufoCliBenchRequest {
   GufoCliBytes model;
+  GufoCliLora lora;
   GufoCliSizes n_prompt;
   GufoCliSizes n_gen;
   GufoCliSizes n_depth;

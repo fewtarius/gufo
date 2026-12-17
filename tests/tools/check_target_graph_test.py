@@ -19,7 +19,7 @@ SPEC.loader.exec_module(GRAPH)
 
 class LinkGraphTest(unittest.TestCase):
     def report(self, targets, forbidden=("gufo_serving", "gufo_http")):
-        return {"hip": True, "absent": [], "excluded": [],
+        return {"hip": True, "absent": [], "unselected": [],
                 "forbidden": list(forbidden), "targets": targets}
 
     def test_clean_graph_has_no_violation(self):
@@ -85,28 +85,29 @@ class LinkGraphTest(unittest.TestCase):
         report["absent"] = ["gufo_cache_hip"]
         self.assertTrue(GRAPH.violations(report, ["gufo_cache_hip"]))
 
-    def test_platform_excluded_target_covers_the_gap(self):
-        # An extension whose manifest leaves this platform out has no target
-        # to report, and its libraries are recorded as excluded.
+    def test_unselected_extension_library_is_coverage(self):
+        # GUFO_EXTENSIONS excluded the extension, so its library is undefined.
         report = self.report({"gufo_core": ["gufo_platform"]})
-        report["excluded"] = ["gufo_laguna"]
-        self.assertEqual(
-            GRAPH.violations(report, ["gufo_core", "gufo_laguna"]), [])
+        report["unselected"] = ["gufo_demo"]
+        self.assertEqual(GRAPH.violations(
+            report, ["gufo_core", "gufo_demo"], ["gufo_demo"]), [])
 
-    def test_excluded_target_cannot_also_be_present(self):
-        report = self.report({"gufo_laguna": ["gufo_core"]})
-        report["excluded"] = ["gufo_laguna"]
-        problems = GRAPH.violations(report, ["gufo_laguna"])
-        self.assertEqual(len(problems), 1)
-        self.assertIn("both present and excluded", problems[0])
-
-    def test_excluded_and_absent_cannot_overlap(self):
+    def test_unselected_core_or_family_library_fails(self):
         report = self.report({})
-        report["excluded"] = ["gufo_laguna"]
-        report["absent"] = ["gufo_laguna"]
-        problems = GRAPH.violations(report, ["gufo_laguna"])
-        self.assertTrue(any("both absent and excluded" in problem
-                            for problem in problems), problems)
+        report["unselected"] = ["gufo_core", "gufo_demo_text"]
+        problems = GRAPH.violations(
+            report, ["gufo_core", "gufo_demo_text"], ["gufo_demo"])
+        self.assertEqual(problems, [
+            "protected target gufo_core is not an extension library and "
+            "cannot be unselected",
+            "protected target gufo_demo_text is not an extension library and "
+            "cannot be unselected"])
+
+    def test_present_unselected_library_fails(self):
+        report = self.report({"gufo_demo": []})
+        report["unselected"] = ["gufo_demo"]
+        self.assertIn("target gufo_demo is both present and unselected",
+                      GRAPH.violations(report, ["gufo_demo"], ["gufo_demo"]))
 
     def test_report_cannot_disable_forbidden_policy(self):
         report = self.report({"gufo_core": ["gufo_http"]}, forbidden=())
@@ -128,8 +129,10 @@ class LinkGraphTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps({"schema": 1, "name": name,
                                             "target": target}) + "\n")
+            (root / "src/models/demo/extension.json").write_text("{}\n")
             self.assertEqual(GRAPH.manifest_targets(root),
                              ["gufo_demo", "gufo_demo_text"])
+            self.assertEqual(GRAPH.extension_targets(root), ["gufo_demo"])
 
     def test_repository_link_graph_is_clean(self):
         if BUILD_DIR is None:
@@ -139,7 +142,8 @@ class LinkGraphTest(unittest.TestCase):
         document = json.loads(report.read_text(encoding="utf-8"))
         protected = sorted(set(GRAPH.PROTECTED)
                            | set(GRAPH.manifest_targets(ROOT)))
-        self.assertEqual(GRAPH.violations(document, protected), [])
+        self.assertEqual(GRAPH.violations(
+            document, protected, GRAPH.extension_targets(ROOT)), [])
 
 
 if __name__ == "__main__":

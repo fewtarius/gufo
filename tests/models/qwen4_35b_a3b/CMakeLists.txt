@@ -1,44 +1,30 @@
-# Qwen4-35B-A3B engine checks. Small operator checks are the default;
-# the model probes (reference_probe, gpu_probe) are built explicitly.
+# Qwen4-35B-A3B's own checks. The shared engine's tests are in
+# tests/families/qwen/qwen4exp/; the probe test is in the extension
+# (src/models/qwen4_35b_a3b/tests/).
 add_custom_target(qwen4_35b_a3b_tests)
 
-function(add_qwen4_35b_a3b_test name library labels)
-  set(target qwen4_35b_a3b_${name}_test)
-  add_executable(${target} ${name}_test.cpp)
-  target_link_libraries(${target} PRIVATE ${library})
-  add_test(NAME qwen4_35b_a3b.${name} COMMAND ${target})
-  set_tests_properties(qwen4_35b_a3b.${name} PROPERTIES
-    LABELS "qwen4_35b_a3b;${labels}")
-  add_dependencies(qwen4_35b_a3b_tests ${target})
-endfunction()
+# The MTP draft policy priced with this model's measured costs.
+add_executable(qwen4_35b_a3b_mtp_sampling_test mtp_sampling_test.cpp)
+target_link_libraries(qwen4_35b_a3b_mtp_sampling_test PRIVATE
+  gufo_qwen4_35b_a3b gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4_35b_a3b.mtp_sampling COMMAND qwen4_35b_a3b_mtp_sampling_test)
+set_tests_properties(qwen4_35b_a3b.mtp_sampling PROPERTIES
+  LABELS "qwen4_35b_a3b;cpu")
+add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_mtp_sampling_test)
 
-add_qwen4_35b_a3b_test(runner_options gufo_qwen4_35b_a3b "cpu")
-add_qwen4_35b_a3b_test(continuation_layout gufo_qwen4_35b_a3b "cpu")
-add_qwen4_35b_a3b_test(ngram gufo_qwen4_35b_a3b "cpu")
-add_qwen4_35b_a3b_test(mtp_sampling gufo_core "cpu")
-add_qwen4_35b_a3b_test(rope_scaling gufo_qwen4_35b_a3b "cpu")
-
-add_executable(qwen4_35b_a3b_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
-target_link_libraries(qwen4_35b_a3b_reference_probe PRIVATE
-  gufo_qwen4_35b_a3b_reference gufo::qwen_family)
-set_source_files_properties(reference_probe.cpp PROPERTIES COMPILE_OPTIONS "-O2")
-
-if (ENGINE_ENABLE_HIP)
-  add_library(qwen4_35b_a3b_test_hip INTERFACE)
-  target_link_libraries(qwen4_35b_a3b_test_hip INTERFACE
-    gufo_qwen4_35b_a3b_hip gufo_qwen4_35b_a3b_mmq hip::host)
-  target_compile_definitions(qwen4_35b_a3b_test_hip INTERFACE ENGINE_ENABLE_HIP=1)
-  foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops hc_route_ops gdn_ops
-      attention_ops moe_epilogue_ops moe_ids_ops projection_ops routed_wmma_ops
-      select_ops)
-    add_qwen4_35b_a3b_test(${name} qwen4_35b_a3b_test_hip "hip;gpu;gfx1151")
-  endforeach()
-  # The rope phase and RMS checks compare against the scalar CPU oracle.
-  target_link_libraries(qwen4_35b_a3b_attention_ops_test PRIVATE
-    gufo_qwen4_35b_a3b_reference)
-
-  add_executable(qwen4_35b_a3b_gpu_probe EXCLUDE_FROM_ALL gpu_probe.cpp
-    mtp_audit.cpp)
-  target_link_libraries(qwen4_35b_a3b_gpu_probe PRIVATE
-    gufo_qwen4_35b_a3b_reference qwen4_35b_a3b_test_hip)
+if(TARGET gufo_qwen4_35b_a3b_hip)
+  # A prompt prefilled in two passes, split at every row, against one pass
+  # (#1843). QWEN4_35B_A3B_MODEL names the first GGUF shard; without it the
+  # test is skipped.
+  add_executable(qwen4_35b_a3b_split_prefill_test EXCLUDE_FROM_ALL
+    split_prefill_test.cpp)
+  target_link_libraries(qwen4_35b_a3b_split_prefill_test PRIVATE
+    gufo_qwen4_35b_a3b_hip gufo_qwen_qwen4exp_engine hip::host)
+  add_test(NAME qwen4_35b_a3b.split_prefill
+    COMMAND qwen4_35b_a3b_split_prefill_test)
+  set_tests_properties(qwen4_35b_a3b.split_prefill PROPERTIES
+    LABELS "qwen4_35b_a3b;hip;gpu;gfx1151;external-model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    TIMEOUT 600)
 endif()

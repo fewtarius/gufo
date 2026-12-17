@@ -631,8 +631,9 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
 std::size_t QwenGpuArena::KvBytes(const core::ModelConfig& config,
                                   std::uint32_t max_context,
                                   QwenExecutionPolicy policy) {
-  return DeclareState(config, max_context, policy)
-      .ContextBytes(gufo::mem::StateBytes::kSize);
+  const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  return DeclareState(config, max_context, policy).ContextBytes(count);
 }
 
 std::size_t QwenGpuArena::RecurrentStateBytes(const core::ModelConfig& config,
@@ -678,7 +679,12 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
                                       max_context_ - valid_context),
                       kv_row_bytes),
       2);
-  return GetMemoryUsage().request_state_bytes - unused;
+  // Snapshots copy exact rows; the state claim rounds KV up to whole pages
+  // where state is demand-mapped (KvBytes), which a snapshot never holds.
+  const auto exact_kv = DeclareState(config_, max_context_, policy_)
+                            .ContextBytes(gufo::mem::StateBytes::kSize);
+  const auto kv_padding = KvBytes(config_, max_context_, policy_) - exact_kv;
+  return GetMemoryUsage().request_state_bytes - kv_padding - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
@@ -970,7 +976,8 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
-    hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.instance = "arena"});
     // What those three objects took, so the next plan in this process budgets
     // for the real figure rather than the built-in one.
     std::size_t heap_free_after_runtime = 0;

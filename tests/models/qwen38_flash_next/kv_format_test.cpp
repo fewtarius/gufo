@@ -1,13 +1,13 @@
 // The K/V format selection: what the operator variable may say, what it
 // defaults to, and the row size each format declares.
-#include "src/models/qwen38_flash_next/kv_format.hpp"
+#include "src/families/qwen/qwen4exp_model/kv_format.hpp"
 
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
-namespace qfn = gufo::models::qwen38_flash_next;
+namespace qfn = gufo::models::qwen4exp;
 
 namespace {
 

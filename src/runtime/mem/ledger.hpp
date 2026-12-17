@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -205,10 +207,44 @@ private:
 [[nodiscard]] std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
     std::string_view buddyinfo);
 
+/// Default host RAM the cache leaves to the OS and other processes.
+inline constexpr std::uint64_t kDefaultHostReserveBytes = std::uint64_t{4}
+                                                          << 30;
+namespace detail {
+// The reserve changes at startup. Keep its presence and all 64 value bits
+// together so readers also see a coherent setting during reconfiguration.
+struct HostReserve {
+  std::mutex mutex;
+  std::optional<std::uint64_t> bytes;
+};
+inline HostReserve& ConfiguredHostReserve() noexcept {
+  static HostReserve reserve;
+  return reserve;
+}
+}  // namespace detail
+[[nodiscard]] inline bool HostReserveConfigured() noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  return reserve.bytes.has_value();
+}
+[[nodiscard]] inline std::uint64_t HostReserveBytes() noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  return reserve.bytes.value_or(kDefaultHostReserveBytes);
+}
+/// Sets the process reserve before a model loads. Nullopt restores the default.
+inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  reserve.bytes = bytes;
+}
+
 /// Free pages state memory leaves while serving: the background floor plus
-/// 4 GiB. Disk-tier writes fill free pages with page cache (7-8 GB in a
-/// round of four agents), and with 7-9 GB free the kernel's page migration
-/// evicted the GPU queues for about 1 s per round (11-15 GB free: none).
+/// the larger of 4 GiB and HostReserveBytes(). A smaller reserve keeps the
+/// 4 GiB: the floor guards free pages against compaction, not the reserve.
+/// Disk-tier writes fill free pages with page cache (7-8 GB in a round of four
+/// agents), and with 7-9 GB free the kernel's page migration evicted the GPU
+/// queues for about 1 s per round (11-15 GB free: none).
 [[nodiscard]] std::uint64_t HostFreeFloorBytes();
 
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are:
@@ -222,6 +258,17 @@ private:
 /// matters: MemAvailable minus CmaFree where /proc/meminfo exists, else the
 /// platform's physical-available figure. Not reduced by outstanding state.
 [[nodiscard]] std::uint64_t HostAvailableBytes();
+
+/// The counter `name` from /proc/vmstat text, e.g. "workingset_refault_file".
+[[nodiscard]] std::optional<std::uint64_t> ParseVmstatCounter(
+    std::string_view vmstat, std::string_view name);
+
+/// Bytes of file pages the kernel read back soon after evicting them
+/// (workingset_refault_file times the page size), cumulative since boot.
+/// Reclaim that evicts page cache still in use shows up here within a
+/// second or two; cache no one reads again never does. Empty without
+/// /proc/vmstat.
+[[nodiscard]] std::optional<std::uint64_t> HostRefaultedFileBytes();
 
 /// Free host memory below which no 2 MiB page is created in the background.
 /// Creating order-9 pages with a few GiB free forces direct compaction, and

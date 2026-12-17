@@ -12,9 +12,9 @@
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/ops/moe.hpp"
 #include "src/families/qwen/kernels/ops/swiglu.hpp"
+#include "src/families/qwen/qwen4exp_mmq/mmvq_limits.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "src/models/qwen/hip/moe_route.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq_limits.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace gufo::hip {
 
@@ -119,8 +119,8 @@ static_assert(GatedRouteRows(core::GgmlType::kQ8_0) == MMVQ_MAX_BATCH_SIZE,
 /// uses when it has no measured counts.
 void SetRoutedHints(std::size_t rows, std::size_t used,
                     std::size_t experts) noexcept {
-  qfn_mmq_set_routed_max_expert_rows(static_cast<int>(rows));
-  qfn_mmq_set_routed_tile_cols(RoutedTileCols(rows, used, experts));
+  qwen4exp_mmq_set_routed_max_expert_rows(static_cast<int>(rows));
+  qwen4exp_mmq_set_routed_tile_cols(RoutedTileCols(rows, used, experts));
 }
 
 /// Dense router projection.

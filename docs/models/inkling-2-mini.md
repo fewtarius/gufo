@@ -1,8 +1,6 @@
 # Inkling 2 Mini
 
-Inkling 2 Mini is Thinking Machines' 26B mixture-of-experts model that reads
-text and images and writes text. Gufo runs Unsloth's UD-Q4_K_XL GGUF, which
-keeps the checkpoint's native NVFP4 experts.
+Inkling 2 Mini is Thinking Machines' 26B mixture-of-experts model that reads text and images and writes text. Gufo runs Unsloth's UD-Q4_K_XL GGUF, which keeps the checkpoint's native NVFP4 experts.
 
 ## Files
 
@@ -22,12 +20,14 @@ gufo model install inkling-2-mini
 gufo serve llm --model inkling-2-mini
 ```
 
-Pass `--mmproj PATH` to accept images. Without `--context`, a session gets the
-largest context the device holds, up to the model's native 1,048,576 tokens:
-the eight full-attention visits take 17 KiB per token in q8_0 K/V, mapped as a
-conversation grows. A 24 GiB APU with the weights resident serves 155,648
-tokens and reports `event=context_clamped`. `--context` is taken as given; a
-window the device cannot back is refused with the reason.
+Pass `--mmproj PATH` to accept images. Requests name the model `inkling-2-mini`.
+Without `--context`, a session gets the largest context the device holds, up to
+the model's native 1,048,576 tokens: the eight full-attention visits take
+17 KiB per token in q8_0 K/V, mapped as a conversation grows. A 24 GiB APU
+with the weights resident serves 155,648 tokens and reports
+`event=context_clamped`. `--context` is taken as given; a window the device
+cannot back is refused with the reason. `--lora PATH` registers a per-request
+text adapter ([text adapters](../internal/models/inkling-2-mini/README.md#text-adapters)).
 
 ## Decoding modes
 

@@ -86,16 +86,9 @@ contract and the paired measurement are in
 ## Block-sparse attention (opt-in)
 
 `LAGUNA_SPARSE_ATTN=1` replaces full attention beyond the sink and local window
-with block-sparse attention on the 12 full-attention layers; the 36
-sliding-window layers are already bounded at 512 tokens. Each query reads 2 sink
-blocks, a 32-block local window and the 256 best-scoring older 64-token blocks,
-scored with a per-block channel min/max bound. Below about 18.5k tokens of
-context every candidate fits the budget and the result is exact; above it the
-selection is approximate.
-
-Only prefill takes this path. A single-row decode pays the block scoring once
-per split per K/V head and measured slower with it on, so decode stays dense.
-`LAGUNA_SPARSE_TOPK=N` changes the candidate budget.
+with block-sparse selection on the 12 full-attention layers, in prefill only and
+exact below about 18.5k tokens of context. The method, its knobs and the
+measured gain are in [the internal notes](../internal/models/laguna/README.md#attention).
 
 ## Options
 

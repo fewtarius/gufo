@@ -36,11 +36,14 @@ through a local branch.
 
 ## Platform and build
 
-Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows is
-a supported native build target for development. CMake owns compiler flags,
-dependencies and installation; Nix supplies the pinned toolchain. Linux
-source-build prerequisites are in
-[docs/install.md](docs/install.md#build-from-source).
+Production packages target Linux x86-64 on an AMD graphics processor the fork
+supports: the RDNA 3.5 integrated APUs `gfx1151` (Strix Halo) and `gfx1150`
+(Strix Point), and the RDNA 3 `gfx11xx` / `gfx12xx` parts listed in
+`GUFO_SUPPORTED_HIP_ARCHITECTURES`. The part is chosen at configure time with
+`-DCMAKE_HIP_ARCHITECTURES`; the default is `gfx1151`. Windows is a supported
+native build target for development. CMake owns compiler flags, dependencies
+and installation; Nix supplies the pinned toolchain. Linux source-build
+prerequisites are in [docs/install.md](docs/install.md#build-from-source).
 
 Linking a model extension only on the platform that can build it is the rule
 that keeps Windows green: `src/models/laguna` declares `platforms: ["linux"]`,

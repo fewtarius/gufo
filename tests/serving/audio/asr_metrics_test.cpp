@@ -71,6 +71,8 @@ public:
                     release.acquire();
                   }
                   std::this_thread::sleep_for(delay.load());
+                  // Reported on every outcome, as the runners do.
+                  result->timings.queue_ms = queue_ms.load();
                   if (mode.load() == Mode::kThrow)
                     throw std::runtime_error("injected throw");
                   if (mode.load() == Mode::kInvalid) {
@@ -87,7 +89,7 @@ public:
                   result->timings.total_ms = processing_ms.load();
                   return true;
                 },
-            .live = [this](std::uint32_t,
+            .live = [this](const gufo::ext::LiveTranscriptionOptions&,
                            std::string*) -> std::unique_ptr<LiveTranscription> {
               if (refuse_sessions)
                 return nullptr;
@@ -126,6 +128,7 @@ public:
   std::atomic<Mode> mode{Mode::kOk};
   std::atomic<std::chrono::milliseconds> delay{std::chrono::milliseconds(0)};
   std::atomic<double> processing_ms{0.0};
+  std::atomic<double> queue_ms{-1.0};
   std::atomic<int> entered{0};
   std::counting_semaphore<> release{0};
   std::atomic<bool> refuse_sessions{false};
@@ -161,6 +164,7 @@ int main() {
   Expect(fresh, "gufo_asr_requests_total{status=\"ok\"}", "0");
   Expect(fresh, "gufo_asr_requests_in_flight", "0");
   Expect(fresh, "gufo_asr_request_seconds_count", "0");
+  Expect(fresh, "gufo_asr_queue_seconds_count", "0");
   Expect(fresh, "gufo_asr_live_sessions", "0");
   Expect(fresh, "gufo_asr_voice_sessions", "0");
   assert(fresh.find("llamacpp:") == std::string::npos);
@@ -237,9 +241,31 @@ int main() {
   assert(Bucket(body, "gufo_asr_request_seconds", "+Inf") == seconds_all + 1);
   assert(Bucket(body, "gufo_asr_real_time_factor", "0.2") == factor_before);
   assert(Bucket(body, "gufo_asr_real_time_factor", "0.5") == factor_half + 1);
+  // A runner that reports no wait adds no observations.
+  Expect(body, "gufo_asr_queue_seconds_count", "0");
+
+  // A reported wait is observed and leaves the real-time factor: 500 ms total
+  // with 400 ms queued is 0.1 s of processing for 2 s of audio.
+  const auto factor_tenth = Bucket(body, "gufo_asr_real_time_factor", "0.05");
+  server.queue_ms = 400.0;
+  assert(server.Transcribe());
+  body = server.Scrape();
+  Expect(body, "gufo_asr_queue_seconds_count", "1");
+  assert(Bucket(body, "gufo_asr_queue_seconds", "0.25") == 0);
+  assert(Bucket(body, "gufo_asr_queue_seconds", "0.5") == 1);
+  assert(Bucket(body, "gufo_asr_real_time_factor", "0.05") == factor_tenth + 1);
+  // A failed request still reports the wait it measured. A request cancelled
+  // before the runner runs reports nothing.
+  server.mode = Mode::kError;
+  assert(!server.Transcribe());
+  assert(!server.Transcribe(true));
+  server.mode = Mode::kOk;
+  server.queue_ms = -1.0;
+  server.processing_ms = 0.0;
+  Expect(server.Scrape(), "gufo_asr_queue_seconds_count", "2");
 
   std::string error;
-  auto live = server.service->CreateLiveTranscription(16000, &error);
+  auto live = server.service->CreateLiveTranscription({.rate = 16000}, &error);
   auto voice = server.service->CreateVoiceConversation(24000, &error);
   auto second_voice = server.service->CreateVoiceConversation(24000, &error);
   assert(live && voice && second_voice);
@@ -263,7 +289,7 @@ int main() {
   Expect(server.Scrape(), "gufo_asr_voice_sessions", "0");
 
   server.refuse_sessions = true;
-  assert(!server.service->CreateLiveTranscription(16000, &error));
+  assert(!server.service->CreateLiveTranscription({.rate = 16000}, &error));
   assert(!server.service->CreateVoiceConversation(24000, &error));
   body = server.Scrape();
   Expect(body, "gufo_asr_sessions_total{kind=\"live\"}", "1");
@@ -279,7 +305,7 @@ int main() {
                    const gufo::ext::CancellationCheck&,
                    gufo::ext::TranscriptionResult*,
                    std::string*) { return true; },
-      .live = [](std::uint32_t,
+      .live = [](const gufo::ext::LiveTranscriptionOptions&,
                  std::string*) -> std::unique_ptr<LiveTranscription> {
         return std::make_unique<FakeLive>();
       },
@@ -288,7 +314,7 @@ int main() {
         return std::make_unique<FakeVoice>();
       },
   });
-  auto orphan_live = orphaned->CreateLiveTranscription(16000, &error);
+  auto orphan_live = orphaned->CreateLiveTranscription({.rate = 16000}, &error);
   auto orphan_voice = orphaned->CreateVoiceConversation(24000, &error);
   assert(orphan_live && orphan_voice);
   const auto open = orphaned->RenderMetrics();

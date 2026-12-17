@@ -1,11 +1,19 @@
 #ifndef GUFO_MODELS_QWEN_HIP_DETAIL_ATTENTION_POLICY_HPP_
 #define GUFO_MODELS_QWEN_HIP_DETAIL_ATTENTION_POLICY_HPP_
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 
 #include "src/families/qwen/hip_common/execution_policy.hpp"
+
+#if defined(__HIPCC__)
+#define GUFO_QWEN_HIP_HOST_DEVICE __host__ __device__
+#else
+#define GUFO_QWEN_HIP_HOST_DEVICE
+#endif
 
 namespace gufo::hip::detail {
 
@@ -66,6 +74,17 @@ struct AttentionSupportParams {
   return head_dim != 0 && head_dim <= kFusedQkNormMaxHeadDim;
 }
 
+// Softmax scale for Q.K^T: 1 / sqrt(head_dim), the same expression the
+// sibling attention kernels carry inline (attention_decode.hip:82, qwen3_asr
+// text_ops.hip:340, qwen3_tts talker_ops.hip:94). At the accelerated shape
+// head_dim is 256, so this evaluates to 1/16.
+[[nodiscard]] GUFO_QWEN_HIP_HOST_DEVICE inline float AttentionScale(
+    std::uint32_t head_dim) noexcept {
+  return 1.0F / std::sqrt(static_cast<float>(head_dim));
+}
+
+#undef GUFO_QWEN_HIP_HOST_DEVICE
+
 [[nodiscard]] constexpr bool IsSplitKDecodeAttentionSupported(
     std::size_t sequence_length, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim) noexcept {
@@ -78,6 +97,35 @@ struct AttentionSupportParams {
     std::uint32_t num_heads, std::uint32_t head_dim) noexcept {
   return static_cast<std::size_t>(num_heads) * kSplitKDecodeAttentionMaxSplits *
          (static_cast<std::size_t>(head_dim) + 2);
+}
+
+// A query-head / KV-head / head-dimension triple the tiled attention kernels
+// are written for.
+struct AcceleratedAttentionShape {
+  std::uint32_t num_heads{0};
+  std::uint32_t num_kv_heads{0};
+  std::uint32_t head_dim{0};
+};
+
+// The accelerated shape set. Membership is the single geometry the tiled
+// kernels are written for; adding a geometry is a new row here rather than a
+// new branch in the support predicate.
+inline constexpr std::array<AcceleratedAttentionShape, 1>
+    kAcceleratedAttentionShapes{{
+        {kTiledAttentionQueryHeads, kTiledAttentionKvHeads,
+         kTiledAttentionHeadDim},
+    }};
+
+[[nodiscard]] constexpr bool IsAcceleratedAttentionShape(
+    std::uint32_t num_heads, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim) noexcept {
+  for (const auto& shape : kAcceleratedAttentionShapes) {
+    if (shape.num_heads == num_heads && shape.num_kv_heads == num_kv_heads &&
+        shape.head_dim == head_dim) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// The layout the tiled prefill attention needs: a batch that fits the
@@ -95,8 +143,8 @@ struct AttentionSupportParams {
 [[nodiscard]] constexpr bool IsTiledAttentionSupported(
     const AttentionSupportParams& params) noexcept {
   return IsTiledAttentionLayoutSupported(params) &&
-         params.num_heads == kTiledAttentionQueryHeads &&
-         params.num_kv_heads == kTiledAttentionKvHeads;
+         IsAcceleratedAttentionShape(params.num_heads, params.num_kv_heads,
+                                     params.head_dim);
 }
 
 /// The head geometry the tiled prefill attention accepts. The kernel pairs

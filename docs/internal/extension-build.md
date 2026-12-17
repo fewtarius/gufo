@@ -24,6 +24,10 @@ duplicates, unsupported platforms, omitted dependencies and empty entries are
 configuration errors. Built extensions are ordered dependency-first over
 lexically sorted names; excluded ones are reported lexically.
 
+With `BUILD_TESTING=ON`, a model's tests, and shared tests that use its code,
+are registered only when its extension is selected; `check-pr` builds and runs
+the tests that exist. Any selection, including an empty one, configures.
+
 Every discovered manifest gets structural and safety checks: names, entry and
 target uniqueness, option-type agreement, and no U+0000 anywhere (CMake strings
 can't hold NUL). Only selected manifests get API-compatibility and dependency
@@ -42,9 +46,11 @@ collide.
 Validation is pure CMake; the full JSON schema in `schemas/` runs as a separate
 hosted check.
 
-- `api_version` is a floor, `>= 0.MINOR.REVISION`. The minor must equal the
-  host's and the revision may not exceed it. The host revision comes from
-  `include/gufo/ext/api-series.json` plus the number of change records.
+- `api_version` is a floor, `>= 0.MINOR.REVISION`, optionally followed by an
+  exclusive upper bound, `, < 0.MINOR.REVISION`, in the same series and above
+  the floor. The minor must equal the host's, the revision may not exceed it,
+  and it must be below the bound when one is given. The host revision comes
+  from `include/gufo/ext/api-series.json` plus the number of change records.
 - An extension has an `entry` and an unconditional `registration_target`. Each
   provider has its own `target` and `entry`; a provider whose target is disabled
   registers metadata with `available=false` and a reason, so a CPU build can

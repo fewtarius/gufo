@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "qwen38_flash_next",
   "version": "0.1.0",
-  "api_version": ">= 0.3.0",
+  "api_version": ">= 0.3.90",
   "entry": "qwen38_flash_next_register",
   "registration_target": "gufo_qwen38_flash_next",
   "depends": [],
@@ -129,11 +129,6 @@
       "requires": [
         "hip"
       ]
-    },
-    "gufo_qwen38_flash_next_mmq": {
-      "requires": [
-        "hip"
-      ]
     }
   },
   "production_paths": {
@@ -152,9 +147,7 @@
       "fixtures/"
     ]
   },
-  "vendored_paths": [
-    "src/models/qwen38_flash_next/kernels/rocm/mmq/"
-  ],
+  "vendored_paths": [],
   "docs": {
     "title": "Qwen3.8 Flash-Next",
     "inputs": "Sharded Q4 GGUF; text/images",
@@ -164,12 +157,6 @@
     {
       "target": "qwen38_flash_next_probe_test",
       "ctest": "qwen38_flash_next\\.probe",
-      "check_pr": true,
-      "windows_build": true
-    },
-    {
-      "target": "qwen38_flash_next_runner_options_test",
-      "ctest": "qwen38_flash_next\\.runner_options",
       "check_pr": true,
       "windows_build": true
     },
@@ -194,24 +181,6 @@
     {
       "target": "qwen38_flash_next_mtp_sampling_test",
       "ctest": "qwen38_flash_next\\.mtp_sampling",
-      "check_pr": true,
-      "windows_build": true
-    },
-    {
-      "target": "qwen38_flash_next_rope_scaling_test",
-      "ctest": "qwen38_flash_next\\.rope_scaling",
-      "check_pr": true,
-      "windows_build": true
-    },
-    {
-      "target": "qwen38_flash_next_continuation_layout_test",
-      "ctest": "qwen38_flash_next\\.continuation_layout",
-      "check_pr": true,
-      "windows_build": true
-    },
-    {
-      "target": "qwen38_flash_next_dflash2_policy_test",
-      "ctest": "qwen38_flash_next\\.dflash2_policy",
       "check_pr": true,
       "windows_build": true
     }

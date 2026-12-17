@@ -53,6 +53,8 @@
     {"paths": ["src/serving/launch/**", "src/serving/*/*_serve_launch.*"],
      "check": "`gufo serve` startup: CTest `serve_launch_test` and `cli_parity_test` pass; error messages, exit statuses and the startup and shutdown log lines keep their order for every modality."},
     {"paths": ["src/serving/audio/**", "src/serving/embed/**", "src/serving/vision/**", "src/serving/decision/**", "src/serving/metrics/**"]},
+    {"paths": ["src/serving/media/**", "src/ext/audio_generation.hpp", "src/ext/frame_postprocess.hpp", "src/ext/object_generation.hpp", "src/ext/media_support.hpp", "src/ext/media_runtime.cpp"],
+     "check": "Experimental media routes: CTest `media_api_test` passes; a request field a model does not declare still answers 400 naming it before inference."},
     {"paths": ["src/cli/**"],
      "check": "CLI: one canonical option per behavior; `tests/cli/cli_parity.py` passes."},
     {"paths": ["src/cli/dispatch/src/serve/**", "src/cli/serve/**"],
@@ -66,6 +68,8 @@
      "check": "`gufo eval`: `cargo test -p gufo-eval` and CTest `eval_http_test` pass; report fields, their order, stdout, stderr and exit codes change only on purpose."},
     {"paths": ["src/models/**", "src/families/**"],
      "check": "Model code: the model's own tests and its devlab profiles; follow the model's `AGENTS.md` for numerical contracts."},
+    {"paths": ["src/families/qwen/qwen4exp_*/**"],
+     "check": "Shared qwen4exp code: the affected operator tests, devlab profiles and timings of both Qwen3.8-Flash-Next and Qwen4-35B-A3B against main; a change that helps one model only belongs in its ModelTraits or Ops() override."},
     {"paths": ["CMakeLists.txt", "cmake/**", "flake.nix", ".devops/**"],
      "check": "Build: `nix build` and the Windows package job pass; the release package still builds in lock mode."}
   ]

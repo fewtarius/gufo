@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -24,9 +25,13 @@
 namespace {
 bool watch_allocations{};
 std::size_t watched_allocations{};
+// Fails the allocation this many allocations ahead; negative never fails.
+thread_local std::int64_t fail_allocation_after{-1};
 }  // namespace
 // Observe physical allocation before a rejected ledger admission.
 void* operator new(std::size_t bytes) {
+  if (fail_allocation_after >= 0 && fail_allocation_after-- == 0)
+    throw std::bad_alloc();
   if (watch_allocations)
     ++watched_allocations;
   if (void* pointer = std::malloc(bytes ? bytes : 1))
@@ -44,6 +49,19 @@ using namespace gufo::cache;
 using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
+// Overwrites the first byte of a payload file in place. The store skips the
+// checksum of a file it verified while its inode, size, mtime and ctime are
+// unchanged, and Linux stamps those times from a coarse clock, so a write in
+// the same tick as the file's last change can leave them all equal. Moving
+// mtime forward makes the store check the file again.
+void Corrupt(const fs::path& path) {
+  {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.put('\xff');
+  }
+  fs::last_write_time(path,
+                      fs::last_write_time(path) + std::chrono::seconds(1));
+}
 void DeeperDiskAndRAMEviction() {
   TieredFixture f;
   f.Append(3, 0);
@@ -155,10 +173,7 @@ void CorruptionInvalidatesAllDependents() {
   const auto chunk = first->Manifest().components[0].chunks[0];
   assert(chunk == second->Manifest().components[0].chunks[0]);
   const auto path = f.directory.path / "v2/chunks" / DiskFileName(chunk.file);
-  {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.put('\xff');
-  }
+  Corrupt(path);
   auto destination = f.adapter.CreateSlot(f.guard);
   TransferTiming timing;
   bool fallback{};
@@ -778,12 +793,7 @@ void PublicationCorruptionQuarantinesImmediately() {
     assert(rejected && !description->Quarantined());
     assert(description->Pin() && f.index.Lookup(f.Query()).selected);
 
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     if (queued) {
       PersistenceQueue queue(f.ledger, f.streams, 1, 1, [] { return true; });
       assert(queue.TrySubmit(
@@ -826,12 +836,7 @@ void RepublishedQuarantineCannotRehabilitateOldRAM() {
     manifest.checkpoint = {999};
     manifest.components.resize(1);
     const auto chunk = manifest.components[0].chunks[0];
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     TransferTiming timing;
     bool failed{};
     try {
@@ -995,6 +1000,163 @@ void CatalogAdmissionFailures() {
     assert(f.catalog.EvictOne());
     assert(f.catalog.Size() == 0 && f.catalog.MetadataBytes() == 0);
   }
+}
+// A reference joining a file another record already holds grows that file's
+// array. An allocation failure anywhere in tracking leaves the first record's
+// references as they were; the shared bucket may keep the slot it grew, half
+// full, and then the ledger holds exactly the slot the catalog counts.
+void CatalogSharedReferenceAllocationFailures() {
+  TieredFixture f;
+  f.Append(8, 4);
+  auto first = f.Capture();
+  auto a = f.Publish(*first);
+  f.Append(8, 8);
+  auto second = f.Capture();
+  auto b = f.Publish(*second, false);
+  assert(a->Manifest().components[0].chunks[0] ==
+         b->Manifest().components[0].chunks[0]);
+  const auto baseline = f.ledger.Snapshot().total_bytes;
+  const auto metadata = f.catalog.MetadataBytes();
+  // Each shared bucket holds one reference in one slot and grows to two.
+  std::size_t shared{};
+  for (const auto& component : a->Manifest().components)
+    for (const auto& chunk : component.chunks)
+      for (const auto& other : b->Manifest().components)
+        shared +=
+            std::ranges::count(other.chunks, chunk.file, &DiskPayload::file);
+  assert(shared > 0);
+  const std::size_t kSlot = shared * sizeof(std::uint64_t);
+  bool completed{};
+  for (std::int64_t failure = 0; failure < 512 && !completed; ++failure) {
+    fail_allocation_after = failure;
+    try {
+      f.catalog.Track(second->Id());
+      completed = true;
+    } catch (const std::bad_alloc&) {
+    }
+    fail_allocation_after = -1;
+    if (!completed) {
+      assert(f.catalog.Size() == 1 && f.catalog.MetadataBytes() >= metadata &&
+             f.catalog.MetadataBytes() <= metadata + kSlot);
+      assert(f.ledger.Snapshot().total_bytes - baseline ==
+             f.catalog.MetadataBytes() - metadata);
+      (void)f.catalog.RecordsForTesting();
+    }
+  }
+  assert(completed && f.catalog.Size() == 2);
+  (void)f.catalog.RecordsForTesting();
+  // Retiring the leaf frees its reference to the shared file; the bucket,
+  // half full, keeps the slot and its charge.
+  assert(f.catalog.EvictOne());
+  assert(f.catalog.Size() == 1 &&
+         f.catalog.MetadataBytes() == metadata + kSlot);
+  (void)f.catalog.RecordsForTesting();
+}
+// One conversation's nested checkpoints share its first chunk files while
+// the earlier checkpoints stay alive: their buckets hold every checkpoint,
+// growing their arrays and charges by doubling, and shrink with
+// retirements. Returns the first checkpoint's description.
+std::shared_ptr<const DiskDescription> PublishNested(
+    TieredFixture& f, std::vector<std::shared_ptr<const Checkpoint>>& history,
+    unsigned checkpoints) {
+  std::shared_ptr<const DiskDescription> first;
+  for (unsigned n = 0; n < checkpoints; ++n) {
+    f.Append(8, 4);
+    history.push_back(f.Capture());
+    auto description = f.Publish(*history.back());
+    if (!first)
+      first = std::move(description);
+  }
+  return first;
+}
+// The number of buckets a record's manifest references.
+std::size_t BucketsOf(const DiskManifest& manifest) {
+  std::size_t buckets{};
+  for (const auto& component : manifest.components)
+    buckets += component.chunks.size() + bool(component.tail) +
+               bool(component.private_state);
+  return buckets;
+}
+// A bucket is charged for its array's capacity, not its references: the
+// shared buckets of 17 references hold 32 slots, and retiring all but the
+// first checkpoint shrinks them back to one or two.
+void CatalogBucketChargeFollowsCapacity() {
+  constexpr std::size_t kSlot = sizeof(std::uint64_t);
+  TieredFixture f;
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  const auto first = PublishNested(f, history, 1);
+  const auto alone = f.catalog.MetadataBytes();
+  (void)PublishNested(f, history, 16);
+  assert(f.catalog.Size() == 17);
+  (void)f.catalog.RecordsForTesting();
+  const auto pin = first->Pin();
+  while (f.catalog.Size() > 1)
+    assert(f.catalog.EvictOne());
+  (void)f.catalog.RecordsForTesting();
+  // Every bucket left holds the first checkpoint alone, in at most two
+  // slots; a bucket that kept its peak array would hold 32.
+  const auto buckets = BucketsOf(first->Manifest());
+  assert(f.catalog.MetadataBytes() >= alone);
+  assert(f.catalog.MetadataBytes() <= alone + buckets * kSlot);
+}
+// Recovery admits each bucket's growth where a reference finds it full. A
+// failure at any admission leaves the ledger as it was, and the catalog that
+// recovers counts what a catalog that tracked the same checkpoints counts.
+void CatalogRecoveryAdmitsBucketGrowth() {
+  TieredFixture f;
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  (void)PublishNested(f, history, 17);
+  const auto tracked = f.catalog.MetadataBytes();
+  const auto baseline = f.ledger.Snapshot().total_bytes;
+  bool completed{};
+  unsigned failures{};
+  for (; failures < 4096 && !completed; ++failures) {
+    {
+      PrefixIndex index{f.ledger};
+      f.ledger.FailAfter(LedgerStep::kReserve, failures);
+      try {
+        DiskCatalog recovered(f.ledger, f.disk, index);
+        f.ledger.ClearFaults();
+        completed = true;
+        assert(recovered.Size() == 17 && recovered.MetadataBytes() == tracked);
+        (void)recovered.RecordsForTesting();
+      } catch (const std::bad_alloc&) {
+      }
+      f.ledger.ClearFaults();
+    }
+    assert(f.ledger.Snapshot().total_bytes == baseline);
+  }
+  // 17 records, their buckets, and the growth of the shared buckets.
+  assert(completed && failures > 17);
+}
+// The allowance pass counts the growth of full shared buckets in what a
+// publication adds. The third nested checkpoint doubles its shared buckets
+// from two slots to four; an allowance one byte short of the result fits
+// everything else that publication adds, so only that growth starts the pass.
+void CatalogAllowanceCountsBucketGrowth() {
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  TieredFixture unbounded;
+  (void)PublishNested(unbounded, history, 2);
+  const auto before = unbounded.catalog.MetadataBytes();
+  (void)PublishNested(unbounded, history, 1);
+  const auto after = unbounded.catalog.MetadataBytes();
+  assert(after > before);
+  TieredFixture f;
+  for (unsigned n = 0; n < 2; ++n) {
+    f.Append(8, 4);
+    history.push_back(f.Capture());
+    (void)f.Publish(*history.back(), false);
+  }
+  PrefixIndex index{f.ledger};
+  DiskCatalog catalog(f.ledger, f.disk, index, UINT64_MAX, after - 1);
+  assert(catalog.Size() == 2 && catalog.MetadataBytes() == before);
+  f.Append(8, 4);
+  history.push_back(f.Capture());
+  (void)f.Publish(*history.back(), false);
+  std::size_t retired{};
+  catalog.Track(history.back()->Id(), [&](const DiskEviction&) { ++retired; });
+  assert(retired > 0 && catalog.Find(history.back()->Id()));
+  assert(catalog.MetadataBytes() <= catalog.MetadataAllowance());
 }
 // Publishes a checkpoint that holds only its token list and one private file
 // of its own, TieredFile(3, id), so metadata dominates the way a long
@@ -1522,7 +1684,8 @@ void VisitGeneratedRebuildsDurableOnlyPaths() {
     f.index.DropResident(entry);
   const auto visit = [&] {
     std::vector<std::vector<Token>> seen;
-    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens) {
+    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens,
+                                         std::span<const std::uint8_t>) {
       // Reentrant const lookups stay valid.
       (void)f.index.CachedPrefixTokens(
           {identity, tokens, InputIdentity(tokens.size()), 0});
@@ -2527,6 +2690,10 @@ int main(int argc, char** argv) {
   InvalidUnusedRAMComponentStillSelectsMixed();
   DurableAvailabilityAdmissionOrder();
   CatalogAdmissionFailures();
+  CatalogSharedReferenceAllocationFailures();
+  CatalogBucketChargeFollowsCapacity();
+  CatalogRecoveryAdmitsBucketGrowth();
+  CatalogAllowanceCountsBucketGrowth();
   DiskMetadataAllowanceRule();
   CatalogMetadataTracksAdmissionAndRetirement();
   MetadataAllowanceEvictsInsteadOfFillingTheLedger();

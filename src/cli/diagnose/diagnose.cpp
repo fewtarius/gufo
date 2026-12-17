@@ -1,5 +1,6 @@
 #include "src/cli/diagnose/diagnose.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -20,6 +21,7 @@
 #include "src/runtime/diagnostics/gpu_architecture.hpp"
 #include "src/runtime/diagnostics/linux_sysfs.hpp"
 #include "src/runtime/diagnostics/system_inventory.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -141,16 +143,44 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.details["driverName"] = inventory.gpu.driver_name;
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
+    if (inventory.gpu.hip_device_index >= 0) {
+      check.details["hipDeviceIndex"] =
+          std::to_string(inventory.gpu.hip_device_index);
+    }
 
     if (diagnostics::IsSupportedGpuArchitecture(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message =
-          "Detected supported AMD GPU (" + inventory.gpu.architecture + ")";
+      if (diagnostics::IsRdna35Architecture(inventory.gpu.architecture)) {
+        check.message = std::string(
+            diagnostics::GpuMarketingName(inventory.gpu.architecture));
+      } else {
+        check.message =
+            "Detected supported AMD GPU (" + inventory.gpu.architecture + ")";
+      }
+      // Inference opens HIP device 0. When the supported part is enumerable
+      // but sits at another index — a discrete AMD GPU in the same machine is
+      // first in ROCr order — the run would land on the wrong device.
+      if (inventory.gpu.availability.starts_with("available (no HIP device")) {
+        // HIP enumerates devices but none is this card, so inference would
+        // run on another GPU.
+        check.status = diagnostics::DiagnosticStatus::kWarn;
+        check.message = std::string(diagnostics::GpuMarketingName(
+                            inventory.gpu.architecture)) +
+                        " is " + inventory.gpu.availability;
+      } else if (inventory.gpu.hip_device_index > 0) {
+        check.status = diagnostics::DiagnosticStatus::kWarn;
+        check.message =
+            std::string(
+                diagnostics::GpuMarketingName(inventory.gpu.architecture)) +
+            " is HIP device " + std::to_string(inventory.gpu.hip_device_index) +
+            "; inference uses device 0, run with ROCR_VISIBLE_DEVICES=" +
+            std::to_string(inventory.gpu.hip_device_index);
+      }
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message = "Unsupported GPU architecture: detected " +
                       inventory.gpu.architecture +
-                      "; supported: gfx1151, gfx11xx, gfx12xx";
+                      "; supported: gfx1150, gfx1151, gfx11xx, gfx12xx";
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);
     }

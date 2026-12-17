@@ -14,14 +14,14 @@
 #include <vector>
 
 #include "gufo/ext/experimental/hip_profile.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "src/models/laguna/gpu/device_model.hpp"
 #include "src/models/laguna/gpu/kernels/kernels.hpp"
 #include "src/models/laguna/gpu/kernels/kv_q8.hpp"
 #include "src/models/laguna/pooled_layout.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace gufo::models::laguna::gpu {
 namespace {
@@ -69,7 +69,7 @@ std::size_t SessionBytesForContextLocked(const Config& config,
 
 constexpr std::uint32_t kVecBatch = 8;
 // DFlash verify batches are n<=Session::kMaxVerifyRows (16) tokens, used=10
-// -> rows up to 160. The underlying qfn_mmq_moe_vec/mul_mat_vec_moe_gated
+// -> rows up to 160. The underlying qwen4exp_mmq_moe_vec/mul_mat_vec_moe_gated
 // kernels chunk larger batches internally (mmvq_moe_max_batch groups) and
 // assert tokens<=MMVQ_MAX_ROUTED_BATCH(64) - well above 16 - so this was a
 // too-conservative proxy for "fits the vector path", tuned for n=1 decode
@@ -332,7 +332,7 @@ std::size_t SessionScratchBytes(const Config& config, std::uint32_t capacity,
   i32_elems += config.expert_count;  // counts (uint32)
   i32_elems += kMaxExperts + 1;      // route_bounds
   i32_elems += kMaxExperts;          // route_cursors
-  i32_elems += 2 * qwen38_flash_next::rocm::RoutedCompactRows(
+  i32_elems += 2 * qwen4exp::rocm::RoutedCompactRows(
                        slots, config.expert_count);  // rows_token, rows_slot
   i32_elems += 2 * TileCapacityFor(slots, config.expert_count);
 
@@ -610,7 +610,7 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
     ffn_clock->AddStage("routed");
     ffn_clock->AddStage("shared_down");
   }
-  if (qfn_mmq_init(0) != 0)
+  if (qwen4exp_mmq_init(0) != 0)
     return Fail(error_msg, "mmq initialization failed");
 
   const std::size_t kv_row = static_cast<std::size_t>(c.num_kv) * c.head_dim;
@@ -717,9 +717,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        route_bounds.Allocate(kMaxExperts + 1) &&
        route_cursors.Allocate(kMaxExperts) &&
        rows_token.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        rows_slot.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        tiles_pair.Allocate(TileCapacityFor(slots, c.expert_count)) &&
        tiles_down.Allocate(TileCapacityFor(slots, c.expert_count)) &&
        act_half.Allocate(slots * c.expert_ff) && expert_scale.Allocate(slots) &&
@@ -793,11 +793,11 @@ bool Session::Impl::Quantized(const float* in, std::uint32_t n,
   if (quant_cache_src == in && quant_cache_n == n && quant_cache_k == k)
     return true;
   const std::size_t bytes =
-      qfn_mmq_q8_1_mmq_bytes(static_cast<int>(n), static_cast<int>(k));
+      qwen4exp_mmq_q8_1_mmq_bytes(static_cast<int>(n), static_cast<int>(k));
   if (quant_cache.bytes() < bytes && !quant_cache.Allocate(bytes))
     return false;
-  if (qfn_mmq_quantize_q8_1_mmq(in, quant_cache.get(), static_cast<int>(n),
-                                static_cast<int>(k), stream) != 0) {
+  if (qwen4exp_mmq_quantize_q8_1_mmq(in, quant_cache.get(), static_cast<int>(n),
+                                     static_cast<int>(k), stream) != 0) {
     return false;
   }
   quant_cache_src = in;
@@ -811,11 +811,11 @@ bool Session::Impl::QuantizedVec(const float* in, std::uint32_t n,
   if (q8_vec_quant_src == in && q8_vec_quant_n == n && q8_vec_quant_k == k)
     return true;
   const std::size_t bytes =
-      qfn_mmq_q8_1_bytes(static_cast<int>(n), static_cast<int>(k));
+      qwen4exp_mmq_q8_1_bytes(static_cast<int>(n), static_cast<int>(k));
   if (q8_vec_quant.bytes() < bytes && !q8_vec_quant.Allocate(bytes))
     return false;
-  if (qfn_mmq_quantize_q8_1(in, q8_vec_quant.get(), static_cast<int>(n),
-                            static_cast<int>(k), stream) != 0) {
+  if (qwen4exp_mmq_quantize_q8_1(in, q8_vec_quant.get(), static_cast<int>(n),
+                                 static_cast<int>(k), stream) != 0) {
     return false;
   }
   q8_vec_quant_src = in;
@@ -829,11 +829,10 @@ bool Session::Impl::QuantizedTiled(const float* in, std::uint32_t n,
   if (q8_tiled_quant_src == in && q8_tiled_quant_n == n &&
       q8_tiled_quant_k == k)
     return true;
-  const std::size_t bytes = qwen38_flash_next::rocm::Q8TiledBytes(n, k);
+  const std::size_t bytes = qwen4exp::rocm::Q8TiledBytes(n, k);
   if (q8_tiled_quant.bytes() < bytes && !q8_tiled_quant.Allocate(bytes))
     return false;
-  qwen38_flash_next::rocm::QuantizeQ8Tiled(in, q8_tiled_quant.get(), n, k,
-                                           stream);
+  qwen4exp::rocm::QuantizeQ8Tiled(in, q8_tiled_quant.get(), n, k, stream);
   q8_tiled_quant_src = in;
   q8_tiled_quant_n = n;
   q8_tiled_quant_k = k;
@@ -843,7 +842,7 @@ bool Session::Impl::QuantizedTiled(const float* in, std::uint32_t n,
 bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
                           std::uint32_t n, std::string* error_msg) {
   if (w.type == GgmlType::kQ8_0) {
-    // qfn_mmq_q8_0_dense_vec_preq avoids mul_mat_q's WMMA-tile mmq_x>=16
+    // qwen4exp_mmq_q8_0_dense_vec_preq avoids mul_mat_q's WMMA-tile mmq_x>=16
     // granularity floor (gfx1151 is WMMA-only, no MFMA - mmq_x=8 is never
     // usable there), which otherwise wastes 15/16 of a GEMM tile at n=1
     // (confirmed via profiling: 43% of all decode kernel time). Verified:
@@ -858,10 +857,10 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
     if (n <= 8) {
       if (!QuantizedVec(in, n, w.cols))
         return Fail(error_msg, "Q8_0 vec activation quantization failed");
-      if (qfn_mmq_q8_0_dense_vec_preq(w.data, nullptr, q8_vec_quant.get(), out,
-                                      static_cast<int>(w.rows),
-                                      static_cast<int>(n),
-                                      static_cast<int>(w.cols), stream) != 0) {
+      if (qwen4exp_mmq_q8_0_dense_vec_preq(
+              w.data, nullptr, q8_vec_quant.get(), out,
+              static_cast<int>(w.rows), static_cast<int>(n),
+              static_cast<int>(w.cols), stream) != 0) {
         return Fail(error_msg, "Q8_0 dense vec projection failed");
       }
       return true;
@@ -885,7 +884,7 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
       const std::int32_t bound[2] = {0, static_cast<std::int32_t>(n)};
       if (hipMemcpyAsync(dense_bounds.get(), bound, sizeof(bound),
                          hipMemcpyHostToDevice, stream) == hipSuccess &&
-          qwen38_flash_next::rocm::RoutedF16GemmQ8Wide(
+          qwen4exp::rocm::RoutedF16GemmQ8Wide(
               w.data, xh_wide.get(), dense_tiles.get(),
               static_cast<std::uint32_t>((n + 127) / 128), dense_bounds.get(),
               dense_rows.get(), dense_rows.get(), nullptr, out, nullptr, w.rows,
@@ -894,13 +893,13 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
       }
     }
     if (QuantizedTiled(in, n, w.cols) &&
-        qwen38_flash_next::rocm::W8A8Gemm(w.data, q8_tiled_quant.get(), out, n,
-                                          w.rows, w.cols, stream)) {
+        qwen4exp::rocm::W8A8Gemm(w.data, q8_tiled_quant.get(), out, n, w.rows,
+                                 w.cols, stream)) {
       return true;
     }
     if (!Quantized(in, n, w.cols))
       return Fail(error_msg, "Q8_0 activation quantization failed");
-    if (qfn_mmq_q8_0_dense_gemm_preq(
+    if (qwen4exp_mmq_q8_0_dense_gemm_preq(
             w.data, quant_cache.get(), out, static_cast<int>(w.rows),
             static_cast<int>(n), static_cast<int>(w.cols), stream) != 0) {
       return Fail(error_msg, "Q8_0 dense projection failed");
@@ -913,9 +912,10 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
     const std::uint32_t rows = std::min(kVecBatch, n - r0);
     const float* src = in + static_cast<std::size_t>(r0) * w.cols;
     float* dst = out + static_cast<std::size_t>(r0) * w.rows;
-    if (qfn_mmq_dense_vec(static_cast<int>(w.type), w.data, src, dst,
-                          static_cast<int>(w.rows), static_cast<int>(w.cols),
-                          static_cast<int>(rows), stream) != 0) {
+    if (qwen4exp_mmq_dense_vec(static_cast<int>(w.type), w.data, src, dst,
+                               static_cast<int>(w.rows),
+                               static_cast<int>(w.cols), static_cast<int>(rows),
+                               stream) != 0) {
       return Fail(error_msg, "quantized dense projection failed");
     }
   }
@@ -934,8 +934,8 @@ bool Session::Impl::Experts(const DeviceTensor& w, const float* in, float* out,
     return Fail(error_msg, "Laguna: wide expert batch on the vector path");
   }
   (void)n_tokens;
-  if (qfn_mmq_moe_vec(static_cast<int>(w.type), w.data, in, ids.get(), out, M,
-                      K, T, E, U, stream, nullptr, nullptr) != 0) {
+  if (qwen4exp_mmq_moe_vec(static_cast<int>(w.type), w.data, in, ids.get(), out,
+                           M, K, T, E, U, stream, nullptr, nullptr) != 0) {
     return Fail(error_msg, "routed expert projection failed");
   }
   return true;
@@ -1150,7 +1150,7 @@ bool Session::Impl::DenseFfn(const DeviceLayer& layer, std::uint32_t n,
 
 bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
                                   bool* scaled, std::string* error_msg) {
-  using qwen38_flash_next::rocm::WeightType;
+  using qwen4exp::rocm::WeightType;
   const Config& c = model->config;
   const std::uint32_t used = c.expert_used;
   const std::uint32_t experts = c.expert_count;
@@ -1169,8 +1169,8 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   const std::uint32_t pair_rows = gated ? PairTileRows() : kPlainTileRows;
   const std::uint32_t down_rows = DownTileRows(de.type);
 
-  qwen38_flash_next::rocm::ExpertCounts(ids.get(), counts.get(), n, experts,
-                                        used, stream);
+  qwen4exp::rocm::ExpertCounts(ids.get(), counts.get(), n, experts, used,
+                               stream);
   LAGUNA_HIP(hipMemcpyAsync(h_counts, counts.get(),
                             experts * sizeof(std::uint32_t),
                             hipMemcpyDeviceToHost, stream));
@@ -1215,13 +1215,13 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   LAGUNA_HIP(hipMemcpyAsync(tiles_down.get(), host_down,
                             down_tiles * sizeof(std::int32_t),
                             hipMemcpyHostToDevice, stream));
-  qwen38_flash_next::rocm::RoutedCompact(
-      ids.get(), counts.get(), route_bounds.get(), route_cursors.get(),
-      rows_token.get(), rows_slot.get(), n, used, experts, stream);
+  qwen4exp::rocm::RoutedCompact(ids.get(), counts.get(), route_bounds.get(),
+                                route_cursors.get(), rows_token.get(),
+                                rows_slot.get(), n, used, experts, stream);
   rocm::NarrowRows(cxn, xh, n, c.hidden_size, c.hidden_size, stream);
 
-  using qwen38_flash_next::rocm::RoutedF16Gemm;
-  using qwen38_flash_next::rocm::RoutedGatedF16Gemm;
+  using qwen4exp::rocm::RoutedF16Gemm;
+  using qwen4exp::rocm::RoutedGatedF16Gemm;
   const auto gate_type = static_cast<WeightType>(ge.type);
   const auto down_type = static_cast<WeightType>(de.type);
   bool ok;
@@ -1246,7 +1246,7 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   const bool down_wide = kQ8WideDownTile && down_type == WeightType::kQ8_0;
   const bool down_ok =
       down_wide
-          ? qwen38_flash_next::rocm::RoutedF16GemmQ8Wide(
+          ? qwen4exp::rocm::RoutedF16GemmQ8Wide(
                 de.data, act_half.get(), tiles_down.get(), down_tiles,
                 route_bounds.get(), rows_slot.get(), rows_slot.get(), nullptr,
                 down_e.get(), nullptr, de.rows, de.cols, stream)
@@ -1315,11 +1315,11 @@ bool Session::Impl::MoeRoute(const DeviceLayer& layer, std::uint32_t n,
     const bool paired =
         ge.type == ue.type && ge.rows == ue.rows && ge.cols == ue.cols;
     if (paired) {
-      if (qfn_mmq_moe_vec(static_cast<int>(ge.type), ge.data, cxn, ids.get(),
-                          gate_e.get(), static_cast<int>(ge.rows),
-                          static_cast<int>(ge.cols), static_cast<int>(n),
-                          static_cast<int>(ge.experts), static_cast<int>(used),
-                          stream, ue.data, up_e.get()) != 0) {
+      if (qwen4exp_mmq_moe_vec(
+              static_cast<int>(ge.type), ge.data, cxn, ids.get(), gate_e.get(),
+              static_cast<int>(ge.rows), static_cast<int>(ge.cols),
+              static_cast<int>(n), static_cast<int>(ge.experts),
+              static_cast<int>(used), stream, ue.data, up_e.get()) != 0) {
         return Fail(error_msg, "paired expert projection failed");
       }
     } else if (!Experts(ge, cxn, gate_e.get(), n, used, n, error_msg) ||

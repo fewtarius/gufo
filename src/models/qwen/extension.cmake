@@ -49,6 +49,7 @@ gufo_extension_target(
     hip/decode.cpp
     hip/decode_step.cpp
     hip/executor.cpp
+    hip/lora.cpp
     hip/model_loader.cpp
     hip/moe_ffn.cpp
     hip/prefill.cpp
@@ -72,7 +73,7 @@ gufo_extension_target(
     gufo::qwen_family
     # The richer MMQ surface the Qwen and Laguna Mixture-of-Experts paths use;
     # the family target carries the rest of the shared Qwen kernels.
-    gufo::qwen38_flash_next_mmq
+    gufo_qwen_qwen4exp_mmq
     gufo_compare
     hip::host
 )

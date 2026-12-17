@@ -192,6 +192,8 @@ def load_prompt_suite(
     categories: set[str] | None = None,
     excluded_categories: set[str] | None = None,
 ) -> list[PromptCase]:
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive")
     document = json.loads(path.read_text(encoding="utf-8"))
     prompts = document.get("prompts") if isinstance(document, dict) else None
     if not isinstance(prompts, list) or not prompts:
@@ -479,7 +481,10 @@ def run_request(
 
     prompt_tokens = usage.get("prompt_tokens")
     completion_tokens = usage.get("completion_tokens")
-    details = usage.get("prompt_tokens_details", {})
+    # Some endpoints send null for omitted optional usage fields.
+    details = usage.get("prompt_tokens_details")
+    if details is None:
+        details = {}
     metrics = usage.get("gufo")
     if endpoint_profile == "openai" and not isinstance(metrics, dict):
         metrics = None
@@ -497,7 +502,9 @@ def run_request(
         or (metrics is not None and not isinstance(metrics, dict))
     ):
         raise RuntimeError("terminal usage has an incompatible schema")
-    cached_prompt_tokens = details.get("cached_tokens", 0)
+    cached_prompt_tokens = details.get("cached_tokens")
+    if cached_prompt_tokens is None:
+        cached_prompt_tokens = 0
     if (
         isinstance(cached_prompt_tokens, bool)
         or not isinstance(cached_prompt_tokens, int)
@@ -552,7 +559,8 @@ def run_request(
             raise RuntimeError(
                 "terminal usage is missing string gufo.execution_plan"
             )
-        cache_hit = bool(metrics.get("cache_hit", cache_hit))
+        if (reported_hit := metrics.get("cache_hit")) is not None:
+            cache_hit = bool(reported_hit)
     elif timings is not None:
         # llama-server `timings`: prompt_n counts prompt tokens actually
         # evaluated, cache_n the tokens reused from its prompt cache.  When a
@@ -1222,6 +1230,9 @@ def run_corpus_benchmark(
         raise ValueError("temperature must be between zero and two")
     if corpus_layout not in {"distinct", "homogeneous"}:
         raise ValueError("corpus layout must be distinct or homogeneous")
+    if corpus_layout == "distinct" and any(level > len(cases) for level in concurrency_levels):
+        raise ValueError("distinct layout needs at least one selected case per concurrent request; "
+                         "select more cases, lower concurrency, or use homogeneous layout")
     if endpoint_profile not in ENDPOINT_PROFILES:
         raise ValueError("endpoint profile must be gufo or openai")
     if prefill_first and cache_prompt is not True:

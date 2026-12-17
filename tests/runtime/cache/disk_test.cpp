@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -82,6 +83,20 @@ struct Directory {
   }
   ~Directory() { fs::remove_all(path); }
 };
+// Overwrites one byte of a payload file in place. The store skips the
+// checksum of a file it verified while its inode, size, mtime and ctime are
+// unchanged, and Linux stamps those times from a coarse clock, so a write in
+// the same tick as the file's last change can leave them all equal. Moving
+// mtime forward makes the store check the file again.
+void Corrupt(const fs::path& path, std::streamoff offset) {
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(offset);
+    file.put('\xff');
+  }
+  fs::last_write_time(path,
+                      fs::last_write_time(path) + std::chrono::seconds(1));
+}
 DiskFileId Id(unsigned n) {
   DiskFileId id{};
   id[0] = n & 255;
@@ -275,12 +290,7 @@ void LargePieceReadAndCorruption() {
   assert(copied == state.size() && read.bytes == state.size() &&
          !read.verification_cached);
   disk.PrefetchPayload(*snapshot, true, payload, payload.bytes);
-  {
-    std::fstream corrupt(directory.path / "v2/private" / DiskFileName(Id(3)),
-                         std::ios::in | std::ios::out | std::ios::binary);
-    corrupt.seekp(513);
-    corrupt.put('\xff');
-  }
+  Corrupt(directory.path / "v2/private" / DiskFileName(Id(3)), 513);
   bool invalid = false;
   try {
     (void)disk.ReadPayload(*snapshot, true, payload, staging,
@@ -1127,11 +1137,19 @@ void RetireKeepsInheritedPayload() {
   };
   publish(7, true);
   publish(8, false);
+  const auto seven = store.Describe({7});
+  const auto eight = store.Describe({8});
   assert(store.TryRetire({7}, 0) == DiskRetireResult::kRetired);
+  assert(eight->TryRecordUse({42, 0, {}}));  // Retirement shifted its position.
+  assert(store.UseHistory({8}).last_used == 42);
+  assert(!seven->TryRecordUse({43, 0, {}}));
   assert(fs::exists(chunk_path) && fs::exists(private_path(8)));
   assert(!fs::exists(private_path(7)));
   assert(store.TryRetire({8}, 0) == DiskRetireResult::kRetired);
   assert(!fs::exists(chunk_path) && !fs::exists(private_path(8)));
+  publish(7, true);
+  assert(!seven->TryRecordUse({44, 0, {}}));  // Same ID, new publication.
+  assert(store.TryRetire({7}, 0) == DiskRetireResult::kRetired);
   store.CheckClaimsForTesting();
   assert(store.Stats().managed_bytes == 0);
 }
@@ -1633,6 +1651,158 @@ void DoubleBufferedStreamWriteAndEmptySourceInheritance() {
          child_desc->Manifest().components[0].chunks[0].checksum ==
              expected_crc);
 }
+void RemovalObserverNotifiedOnRetireAndReclaim() {
+  Directory directory;
+  const std::vector<std::uint8_t> chunk(8, 0x33);
+  const std::array<std::uint8_t, 16> priv{7};
+  std::vector<std::pair<bool, DiskFileId>> removed;
+  {
+    DiskStore store(ledger, directory.path, 1ULL << 30);
+    bool should_throw = false;
+    store.SetRemovalObserver([&](bool private_file, DiskFileId id) {
+      removed.emplace_back(private_file, id);
+      if (should_throw)
+        throw std::runtime_error("observer failure must not abort unlink");
+    });
+    auto m1 = Manifest();
+    m1.checkpoint = {30};
+    m1.tokens.resize(2);
+    m1.components[0].chunks[0] = {Id(200), chunk.size(), DiskChecksum(chunk)};
+    m1.components[0].tail.reset();
+    m1.components[0].position.valid_rows = 2;
+    m1.components[1].position.valid_rows = 2;
+    m1.components[1].private_state =
+        DiskPayload{Id(201), priv.size(), DiskChecksum(priv)};
+    const std::array<DiskWriteBuffer, 2> buffers{
+        {{false, Id(200), chunk}, {true, Id(201), priv}}};
+    store.Publish(Id(30), m1, buffers);
+    should_throw = true;
+    assert(store.TryRetire({30}, 0) == DiskRetireResult::kRetired);
+    assert(removed.size() == 2);
+    assert(removed[0] == std::make_pair(false, Id(200)));
+    assert(removed[1] == std::make_pair(true, Id(201)));
+    assert(store.Stats().managed_bytes == 0);
+  }
+  // Orphaned files unlinked during ReclaimOrphans also fire the observer.
+  removed.clear();
+  {
+    DiskStore seeding(ledger, directory.path, 1ULL << 30);
+    auto m2 = Manifest();
+    m2.checkpoint = {31};
+    m2.tokens.resize(2);
+    m2.components[0].chunks[0] = {Id(202), chunk.size(), DiskChecksum(chunk)};
+    m2.components[0].tail.reset();
+    m2.components[0].position.valid_rows = 2;
+    m2.components[1].position.valid_rows = 2;
+    m2.components[1].private_state =
+        DiskPayload{Id(203), priv.size(), DiskChecksum(priv)};
+    const std::array<DiskWriteBuffer, 2> buffers{
+        {{false, Id(202), chunk}, {true, Id(203), priv}}};
+    seeding.Publish(Id(31), m2, buffers);
+  }
+  fs::remove(directory.path / "v2/manifests" / DiskFileName(Id(31)));
+  fs::remove(directory.path / "v2/uses" / DiskFileName(Id(31)));
+  {
+    DiskStore reclaimed(ledger, directory.path, 1ULL << 30);
+    reclaimed.SetRemovalObserver([&](bool private_file, DiskFileId id) {
+      removed.emplace_back(private_file, id);
+    });
+    reclaimed.ReclaimOrphans();
+    reclaimed.WaitForReclamation();
+    assert(removed.size() == 2);
+    std::sort(removed.begin(), removed.end());
+    assert(removed[0] == std::make_pair(false, Id(202)));
+    assert(removed[1] == std::make_pair(true, Id(203)));
+  }
+}
+// The first sweep after opening removes the orphans the constructor's listing
+// found and does not list the cache again; anything that may have changed
+// what is referenced sends it back to the full sweep.
+void FirstSweepUsesTheOpenListing() {
+  Directory directory;
+  const std::vector<std::uint8_t> chunk(8, 0x33);
+  const std::array<std::uint8_t, 16> priv{7};
+  const auto publish = [&](DiskStore& store, unsigned checkpoint) {
+    auto m = Manifest();
+    m.checkpoint = {checkpoint};
+    m.tokens.resize(2);
+    m.components[0].chunks[0] = {Id(checkpoint + 1), chunk.size(),
+                                 DiskChecksum(chunk)};
+    m.components[0].tail.reset();
+    m.components[0].position.valid_rows = 2;
+    m.components[1].position.valid_rows = 2;
+    m.components[1].private_state =
+        DiskPayload{Id(checkpoint + 2), priv.size(), DiskChecksum(priv)};
+    const std::array<DiskWriteBuffer, 2> buffers{
+        {{false, Id(checkpoint + 1), chunk}, {true, Id(checkpoint + 2), priv}}};
+    store.Publish(Id(checkpoint), m, buffers);
+  };
+  const auto file = [&](const char* name, unsigned id) {
+    return directory.path / "v2" / name / DiskFileName(Id(id));
+  };
+  const auto orphan = [&](const char* name, unsigned id, std::size_t bytes) {
+    std::ofstream(file(name, id)) << std::string(bytes, 'x');
+  };
+  std::uint64_t live_bytes{};
+  {
+    DiskStore store(ledger, directory.path, 1ULL << 30);
+    publish(store, 400);
+    live_bytes = store.Stats().managed_bytes;
+  }
+  // One orphan per managed directory; the manifest does not decode.
+  orphan("manifests", 500, 64);
+  orphan("chunks", 501, 10);
+  orphan("private", 502, 11);
+  orphan("uses", 503, 12);
+  orphan("tmp", 504, 13);
+  const std::uint64_t orphan_bytes = 64 + 10 + 11 + 12 + 13;
+  {
+    DiskStore store(ledger, directory.path, 1ULL << 30);
+    assert(store.Entries().size() == 1);
+    assert(store.Stats().rejected_manifests == 1);
+    assert(store.Stats().managed_bytes == live_bytes + orphan_bytes);
+    // Not in the listing: only a sweep that lists the cache can see it.
+    orphan("chunks", 505, 14);
+    store.ReclaimOrphans();
+    store.WaitForReclamation();
+    for (const auto& [name, id] :
+         {std::pair{"manifests", 500}, std::pair{"chunks", 501},
+          std::pair{"private", 502}, std::pair{"uses", 503},
+          std::pair{"tmp", 504}})
+      assert(!fs::exists(file(name, id)));
+    assert(fs::exists(file("chunks", 505)));
+    assert(fs::exists(file("manifests", 400)) &&
+           fs::exists(file("chunks", 401)) && fs::exists(file("private", 402)));
+    assert(store.Stats().managed_bytes == live_bytes);
+    // Recovery is complete: the rejected manifest no longer gates writes.
+    publish(store, 410);
+    const auto two = store.Stats().managed_bytes;
+    // Every later sweep lists the cache.
+    store.ReclaimOrphans();
+    store.WaitForReclamation();
+    assert(!fs::exists(file("chunks", 505)));
+    assert(store.Stats().managed_bytes == two);
+    assert(store.Entries().size() == 2);
+    live_bytes = two;
+  }
+  // A retirement before the first sweep drops the listing: what it retired is
+  // gone, and the sweep sees files the listing never did.
+  orphan("chunks", 506, 15);
+  {
+    DiskStore store(ledger, directory.path, 1ULL << 30);
+    assert(store.Stats().managed_bytes == live_bytes + 15);
+    assert(store.Retire({410}));
+    orphan("private", 507, 16);
+    store.ReclaimOrphans();
+    store.WaitForReclamation();
+    assert(!fs::exists(file("chunks", 506)) &&
+           !fs::exists(file("private", 507)));
+    assert(fs::exists(file("chunks", 401)) && !fs::exists(file("chunks", 411)));
+    assert(store.Entries().size() == 1);
+    (void)store.Retire({400});
+    assert(store.Stats().managed_bytes == 0);
+  }
+}
 int main() {
   Format();
   ChecksumReference();
@@ -1661,6 +1831,8 @@ int main() {
   ReleasedTokensAreEmptyNotDangling();
   InFlightPublicationKeepsItsTokens();
   DoubleBufferedStreamWriteAndEmptySourceInheritance();
+  RemovalObserverNotifiedOnRetireAndReclaim();
+  FirstSweepUsesTheOpenListing();
   assert(ledger.Snapshot().total_bytes == 0);
   std::cout << "disk format, ownership and metadata index passed\n";
 }

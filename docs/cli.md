@@ -40,6 +40,9 @@ gufo serve [server options] <modality> [model options]
 | `video` | Video generation | `/v1/videos` |
 | `decision` | Decision models | `/v1/systemone` |
 | `rerank` | Reranking models | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` |
+| `audio-generation` | Music and sound effects (experimental) | `/v1/audio/music`, `/v1/audio/sound-effects` |
+| `frame-postprocess` | Upscaling and frame interpolation (experimental) | `/v1/images/upscale`, `/v1/videos/upscale`, `/v1/videos/interpolate` |
+| `object-generation` | 3D objects (experimental) | `/v1/3d/generations` |
 
 One process serves one model. To offer several models under one URL, put
 them behind [llama-swap](server.md#llama-swap).
@@ -74,6 +77,12 @@ These server options work with every modality:
   share the memory of those that do: a request runs when its prompt and the
   first 8,192 generated tokens fit, and waits otherwise. `/props` reports the
   longest prompt as `max_prompt_tokens`.
+
+**Text LoRA adapters**
+
+For a text provider that supports GGUF LoRA, pass `--lora PATH` for scale 1 or `--lora-scaled PATH:SCALE` to `serve llm`, `prompt`, `chat` or `bench`. Repeat either flag or supply a CSV row. Quote fields containing commas and double embedded quotes. For example, pass the row as one shell argument with `--lora-scaled '"a,b.gguf:0.5",c.gguf:1'`. A scaled field ends at its last colon, so Windows drive letters are preserved. IDs start at zero in argument order. Add `--lora-init-without-apply` to register every file with a zero default scale. A configured file requires a capable runner even at zero scale. Qwen3.8 27B supports attention output, recurrent output and FFN down on its Q4 and Q8 targets. Inkling 2 Mini accepts token embedding, attention output and routed expert down factors. Qwen3.8 Flash-Next accepts attention output, GDN output and shared-expert down factors on its 48 trunk layers. Qwen4-35B-A3B accepts the same on its 40 trunk layers plus routed expert down factors. Their MTP heads and the DFlash2 drafter keep their original weights.
+
+Adapter-configured commands use the shared text runner. Native benchmark depth, prefill validation and concurrency, and prompt image attachments, require the native driver. For stock comparisons through the shared benchmark, add `--lora-init-without-apply` to a configured file. Alone, the flag registers nothing and keeps the native driver. With an adapter file configured, the shared benchmark supports single-axis workloads. With only `-n` it uses a one-token seed prompt, and with only `-p` it generates one token to measure prefill. A rate without a timed interval is shown as `n/a`; a context-capped workload reports the actual token counts and fails.
 
 **Sampling**
 
@@ -111,7 +120,7 @@ the same distribution.
   [Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md),
   [Inkling 2 Mini](models/inkling-2-mini.md)), `mtp`
   ([Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md); DFlash2 is faster), `dspark`
-  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md)).
+  ([DeepSeek V4.1 Flash](models/deepseek-v4.1-flash.md)).
 - `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file. Without
   `--speculative`, `--dspark-model` selects `dspark`, else `--dflash-model`
   selects `dflash2`.
@@ -124,7 +133,7 @@ the same distribution.
 | --- | --- | --- |
 | `--prefill-chunk` | ignored | Deprecated and ignored; it will be removed. A prompt beside decoding requests is split by layers, so they keep decoding. |
 | `--max-pending` | 16 | Requests waiting for a session. `0` turns the queue off: when every session is busy, a request gets `429` at once, so a router can fail over. |
-| `--max-pending-per-client` | `--max-pending` | Waiting requests per client IP. At most `--max-pending`; `0` lets a client run only on a free session. |
+| `--max-pending-per-client` | `--max-pending` | Waiting requests per client IP. At most `--max-pending`; `0` lets a client run only on a free session. Behind a reverse proxy on the same host, the client is the address the proxy appends to `X-Forwarded-For`; a local forwarder that passes the header through unchanged, such as `ssh -L` or socat, lets clients choose it. |
 | `--request-timeout-ms` | off | Cancel a request after this long, waiting included. |
 | `--stall-timeout-ms` | off | Exit as `device_lost` when generation stops progressing, so a supervisor restarts the server. At least 60000. |
 | `--max-output-bytes` | 1 MiB | Largest response. |
@@ -186,6 +195,29 @@ to one of: `request_timeout`, `invalid_request`, `resolve_failed`,
 
 `gufo eval` uses [proxies and certificates](#proxies-and-certificates) as the
 other commands do.
+
+## Cleaning model files
+
+`gufo model clean` lists what in the [model directory](install.md#model-files)
+no installed model needs: unused files, partial downloads and leftovers of
+interrupted installs. It deletes nothing until you add `--delete`, and even then
+it leaves to you any entry `gufo model` did not write, such as weights you
+copied there. Hidden entries are neither listed nor deleted.
+
+```sh
+gufo model clean                               # list
+gufo model clean --keep qwen3-asr              # also list every other installed model
+gufo model clean --keep qwen3-asr --delete     # delete what that lists
+```
+
+`--keep ID` takes an installed model or one an extension offers; repeat it for
+each model. An ID that is neither makes the command fail without deleting
+anything.
+
+> **Warning:** `--delete` with `--keep` removes every installed model you did
+> not name. The [scheduled NixOS sync](install.md#scheduled-models-on-nixos)
+> does the same with `clean = true;`. Give it its own model directory if people
+> or other tools install models there.
 
 ## Proxies and certificates
 

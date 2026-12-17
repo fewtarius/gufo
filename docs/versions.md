@@ -1,8 +1,8 @@
 # Versions
 
 Gufo follows Semantic Versioning, so a version number tells you whether an
-upgrade can break your setup. This page explains what counts as breaking and
-where releases are published.
+upgrade can break your setup. This page explains what counts as breaking,
+where releases are published and how to follow them.
 
 ## What a version promises
 
@@ -39,12 +39,28 @@ Until a release is tagged, `stable` is the newest qualified state and
 | --- | --- | --- |
 | [This fork](https://github.com/fewtarius/gufo/tags) | `vX.Y.Z` | Source at that revision |
 | [Upstream releases](https://github.com/gufo-org/gufo/releases) | `vX.Y.Z` | Upstream source, Debian package and Windows ZIP |
+| [APT repository](https://github.com/gufo-org/apt#install) | `X.Y.Z-1` | Upstream releases, as the `gufo` Debian package for Debian 13 |
+| [AUR package](https://aur.archlinux.org/packages/gufo) | `X.Y.Z-1` | Upstream releases, as the community-maintained `gufo` package, updated after each release is published; a recipe fix raises the last number |
 | Container images | `X.Y.Z`, `X.Y`, `latest` | Upstream builds only; they do not contain this fork's models |
+| Container images | `edge`, `sha-<revision>` | Upstream development builds, updated continuously |
 | Nix flake | `github:fewtarius/gufo/vX.Y.Z` | The fork at that tag |
 
 A released version never changes. The container images and the Debian package
 come from upstream, so use them for upstream's models and build this fork from
 source for the models it adds; [install](install.md) covers both.
+
+## Follow releases
+
+Every GitHub release opens with a short summary of its new models, speedups,
+fixes and breaking changes. To hear about new releases:
+
+- **Feed:** add `https://github.com/gufo-org/gufo/releases.atom` to any RSS
+  or Atom reader. Each entry carries the summary and the full release notes.
+- **GitHub:** on the [repository](https://github.com/gufo-org/gufo), choose
+  **Watch**, then **Custom**, then **Releases**.
+- **X:** follow [@gufoengine](https://x.com/gufoengine).
+- **Reddit:** [search for Gufo](https://www.reddit.com/search/?q=gufo) to
+  find release posts and discussion.
 
 ## Which documentation to read
 

@@ -144,7 +144,9 @@ __launch_bounds__(256, 3) __global__ void QwenTiledAttentionKernel(
       (kv_head * kGqa) + (pair_in_group * kTileAttentionHeadsPerBlock);
   constexpr std::size_t attention_width = QueryHeads * kTileAttentionHeadDim;
   constexpr std::size_t kv_width = KvHeads * kTileAttentionHeadDim;
-  constexpr float attention_scale = 1.0F / 16.0F;
+  constexpr std::size_t kv_half2_stride = kv_width / 2;
+  const float attention_scale =
+      detail::AttentionScale(kTileAttentionHeadDim);
 
   __shared__ __half2 q_tile[kTileAttentionColumns][kTileAttentionHalf2Dim];
   __shared__ __half2

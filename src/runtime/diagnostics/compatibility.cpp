@@ -69,7 +69,7 @@ CompatibilityReport EvaluateCompatibility(const SystemInventory& inventory,
     CompatibilityItem gpu_item;
     gpu_item.component = "gpu";
     gpu_item.detected_value = inventory.gpu.architecture;
-    gpu_item.required_value = "gfx1151, gfx11xx, gfx12xx";
+    gpu_item.required_value = "gfx1150, gfx1151, gfx11xx, gfx12xx";
     gpu_item.evidence = inventory.gpu.source;
     if (IsSupportedGpuArchitecture(inventory.gpu.architecture)) {
       gpu_item.verdict = CompatibilityVerdict::kSupported;
@@ -77,8 +77,8 @@ CompatibilityReport EvaluateCompatibility(const SystemInventory& inventory,
     } else {
       gpu_item.verdict = CompatibilityVerdict::kUnsupported;
       gpu_item.remediation_hint =
-          "gufo requires a supported AMD GPU (Strix Halo gfx1151, RDNA3 "
-          "gfx11xx or gfx12xx). Detected: " +
+          "gufo requires a supported AMD GPU (Strix Halo gfx1151, Strix "
+          "Point gfx1150, RDNA3 gfx11xx or gfx12xx). Detected: " +
           inventory.gpu.architecture;
       overall = CompatibilityVerdict::kUnsupported;
     }

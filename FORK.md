@@ -137,26 +137,60 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 weight loading. The Laguna drafter is a v1 model. |
 | `src/families/qwen/kernels/dflash_kernels.{hpp,hip}` | The v1 attention gate and the per-tap RMSNorm. |
 | `src/families/qwen/text/tokenizer.{hpp,cpp}` | The Laguna control tokens and the Laguna pre-tokenizer, which the artifact's chat template and tokenizer require. Upstream's Qwen4 pre-tokenizer sits beside them. |
-| `src/models/qwen38_flash_next/kernels/rocm/**` | The richer MMQ surface the Laguna engine uses, the paired routed gate/up GEMM with a selectable tile width, and the routed GEMM tile widths the Laguna experts ask for. `Session::~Session` also drains the queue before releasing device storage and graphs: a launch queued by the last request can still reference both, and when the queue cannot be drained the storage is left to the driver's teardown rather than returned while live commands walk it. `TrimRollback` guards the same way and returns early when the depth is already trimmed, so the destructor needs its own drain. |
-| `src/models/qwen38_flash_next/{kv_format,continuation_layout,continuation_adapter}.{hpp,cpp}` | The q8_0 K/V row plane the Qwen runner can store, carried alongside upstream's DFlash2 window and the MTP layout. |
-| `src/models/qwen38_flash_next/extension.cmake`, `extension.json` | The MMQ kernel library is declared as an extension target and exported as `gufo::qwen38_flash_next_mmq`, because the Qwen and Laguna extensions link it and upstream's extension gate requires a declared dependency and a namespaced export. |
-| `src/models/qwen/extension.cmake`, `extension.json` | Lists `qwen38_flash_next` in `depends` and links that extension's two exports. |
+| `src/families/qwen/qwen4exp_mmq/**` | The richer MMQ surface the Laguna engine uses: the Q8_0 dense quantize/GEMM split (`qwen4exp_mmq_q8_1_mmq_bytes`, `qwen4exp_mmq_quantize_q8_1_mmq`, `qwen4exp_mmq_q8_0_dense_gemm_preq`), `qwen4exp_mmq_dense_vec` with its dense Q4_K/Q5_K/Q5_1/Q4_1/Q6_K dispatch, Q6_K in the routed vector projection, and the header-defined `MMVQ_MAX_*` limits. |
+| `src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp` | The q8_0 K/V row plane the Qwen runner can store: packed stores and loads in `PrepareAttention`, `StoreKv`, `RerotateKeys`, `Attention` and `WmmaCausalAttention`. |
+| `src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp`, `kernels_routed_wide.hip.hpp` | The paired routed gate/up GEMM with a selectable tile width and an output scale, the routed down-projection tile widths the Laguna experts ask for (64, 192) and `RoutedF16GemmQ8Wide`. |
+| `src/families/qwen/qwen4exp_engine/rocm/{executor,executor_layers,executor_passes,device_model}.cpp`, `device_model.hpp` | The K/V format travels with the session state and the snapshot (`kv_format` in the header); `Projection` re-encodes routed BF16 experts and Q4_K/Q5_K/IQ4_XS tiles as documented by the fork's loader fixes; `Session::~Session` drains the queue before releasing device storage and graphs, and `TrimRollback` guards the same way; the capture-stall report; the routed gate/up refusal names its dispatch; the q8_0 plane, KV-format selection, and the host memory trace (`GUFO_TRACE_LOAD`). |
+| `src/families/qwen/qwen4exp_engine/rocm/dflash2.hip` | `#pragma clang fp reassociate(off) contract(off)` in the Q6_K GEMV, so a Q6_K row rounds alike at every pass width on this toolchain too. |
+| `src/families/qwen/qwen4exp_engine/{engine,engine.hpp,runner}.cpp*` | The K/V format option and its validation, the non-finite logit diagnostic, the K/V format report and `QWEN_KV_CACHE_TYPE=q8_0` remedy in the resource claim, and the keep-q8-head decision for drafters. |
+| `src/families/qwen/qwen4exp_model/{kv_format.{hpp,cpp},cpu_ops.cpp,ngram.cpp,weights.cpp}` | The q8_0 K/V format, Q5_0 and K-quant rows in the CPU decoder and n-gram table, the wider format lists for a 4-bit K-quant file, and the `output_hc` fallback for sidecars that name the nextn head mixer that way. |
+| `src/families/qwen/qwen4exp_engine/{continuation_layout.hpp,continuation_adapter.cpp}`, `continuation_identity.hpp` | The q8_0 K/V row plane carried alongside upstream's DFlash2 window and the MTP layout. |
+| `src/models/qwen/extension.cmake`, `extension.json` | Lists `qwen38_flash_next` in `depends`, links `gufo_qwen_qwen4exp_mmq`, and adds the Qwen3.6 35B-A3B docs page to the manifest. |
 | `src/models/qwen/hip/arena.cpp` | The q8_0 plane lives in upstream's page-backed state region, so `d_attention_kv_q8` points into it instead of its own allocation; the plane geometry is shared by the snapshot copies; a purely recurrent model declares and snapshots no plane. |
 | `src/models/inkling2/{engine,state_layout,cache_adapter}.{hpp,cpp}`, `src/models/inkling2/hip/{fast.hip,fast.hpp}`, `src/models/inkling2/{runner,extension}.*` | Inkling 2 Mini can store its K/V rows as q8_0, and its drafter context stays f16 whatever the target format is. The row width is a parameter of `StateLayout`, not a constant. |
 | `src/families/qwen/kernels/sample.hip` | `LinearSpeculativeSamplingKernel` reported the draft token's weight through the array that holds the segment maxima, so a warp could overwrite a maximum another warp had not read yet; the residual CDF and the acceptance decision were wrong in about 40% of runs. The weights have their own array. Upstream's sorted path already does this. |
+| `src/runtime/quant/ggml_dequant.{hpp,cpp}` | `QuantizeQ4_K`, ggml's `quantize_row_q4_K_ref` with the draft-head quantizer's plain-IEEE rounding, shared by the IQ4_XS upload re-encode and the MTP tests. A zero 6-bit scale keeps the search's codes, as ggml and the device kernel do. |
 | `src/runtime/hip/transfer_pool.{hpp,cpp}` | A pool creates a lane's stream and a slot's event on first lease rather than at construction: a HIP stream reserves a command buffer in the device heap (8.5 MiB on ROCm 7 / gfx1151), and a pool sized for the worst case held 541 MiB before the first session existed. A creation that reports `hipErrorOutOfMemory` is retried once, which is what a driver that has just reclaimed a destroyed stream's queue reports. |
 | `src/runtime/hip/component_cache_resources.cpp` | Reports the device heap the transfer lanes take, which a server with a handful of sessions was paying for all 64 of them. |
 | `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
 | `src/platform/npu/CMakeLists.txt` | A GPU-only tree (no XRT under `AUTO`, or `GUFO_ENABLE_NPU=OFF`) builds no backend module to load, and probing reports no device. |
 | `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, the Laguna tests, and the link fixes below. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` links `gufo_logging`, because the runtime diagnostic above lives in that library. `gufo_diagnostics` carries `src/cli/extension_diagnostics.cpp` and links `gufo_ext_runtime`, because `src/cli/diagnose/diagnose.cpp` calls it and every target that links the diagnostics library needs the symbols. |
-| `cmake/Checks.cmake` | Registers the two Laguna suites in the hosted CPU gate, and adds them to the Windows skip list, where the extension is not selected and they have no targets. The block between `BEGIN GENERATED MODEL CTEST OVERRIDES` and its `END` is what the model list produces; the surrounding lines are the fork's own. |
+| `cmake/Checks.cmake` | Fully generated from the model manifests: the fork's Laguna suites and the Qwen3.6 docs and tests come from `src/models/laguna/extension.json` and `src/models/qwen/extension.json`. The `BEGIN/END GENERATED` blocks are the only fork-visible part; do not hand-edit them. |
 | `cmake/GufoNpuDesigns.cmake` | `find_program` also looks in `<GUFO_XRT_INCLUDE_DIR>/../bin` for `xclbinutil`, which aiecc runs as its last step. A Linux XRT install keeps it out of `PATH`, so the design build failed on any host configured without XRT's bin directory exported. |
-| `tools/ci/source-layout.json` | `src/runtime/hip/profile.hpp` and `src/runtime/sched/profile.hpp` are different components with the same name, and the two fork-edited serve sources sit above the size cap upstream sets for them. |
+| `tools/ci/source-layout.json` | The duplicate names the fork's own files share with upstream's (`profile.hpp`, `ledger.*`, `adapter.hpp`, ...) and the size caps for the fork-edited sources that sit above the limit. |
 | `tests/runtime/cache/CMakeLists.txt`, `tests/runtime/cache/transfer_pool_test.cpp`, `tests/runtime/cache/backing_test.cpp`, `tests/runtime/cache/fake_hip/hip/hip_runtime.h` | The pool creates its lanes and slots on first lease, so the suites count native handles at the point they must exist rather than straight after construction, and inject each native creation failure across the leases that bring a pair into being. `backing_test` warms a pool before it injects a stream-allocation failure, because the driver's own allocations during the first lease would otherwise take the injection. The suite compiles `component_cache_resources.cpp` directly, so it names `gufo_logging` itself. |
-| `tests/models/deepseek_v4_flash/CMakeLists.txt` | Undefined `ds4_*` symbols at link time, fixed here. |
-| `tests/models/qwen27b/serving_test.cpp` | Serving-test API drift, fixed here. |
+| `src/models/deepseek41flash/{runner.cpp,tool_calls.cpp}`, `kernels/rocm/mmq/{common.hip.hpp,ds41_ggml_stubs.h,vendors/hip.h}`, `dspark_sampler.hpp` | Compiler-warning and diagnostics fixes: `static inline` helpers in the vendored headers, the `logprobs` and `terminal_logprobs` defaults in the runner's stop paths, and the tool-dialect hooks. |
+| `tests/models/qwen27b/{CMakeLists.txt,serving_test.cpp}` | The serving test drives the Qwen model directly, so it links `gufo_qwen_hip` and `gufo_qwen_vision`, and follows the serving API drift. |
 | `tests/models/qwen27b/sampling_test.hip` | Unchanged: the rollout test that caught the sampling race above. |
 | `extensions.lock` | Adds `laguna` to upstream's shipped selection. Every other entry is upstream's. |
+
+### What the v0.42.0 merge needed
+
+v0.42.0 split the old `src/models/qwen38_flash_next/` sources out into the
+shared `src/families/qwen/` tree (`qwen4exp_model`, `qwen4exp_engine`,
+`qwen4exp_mmq`, `qwen4exp_kernels`) and renamed `src/models/deepseek_v4_flash`
+to `src/models/deepseek41flash`. The fork's edits moved with them:
+
+- The q8_0 K/V plane, the MMQ surface, the paired routed GEMM and the executor
+  protections that used to live under `src/models/qwen38_flash_next/` are now
+  the `src/families/qwen/qwen4exp_*` rows in the table above. `DeviceModel`'s
+  load-format rules and the `KVFormat` helpers moved to `qwen4exp_model`.
+- `src/models/qwen38_flash_next` is again a thin binding (traits + operator
+  table) like upstream's; the fork no longer edits its `extension.cmake` or
+  `extension.json` except for the `kv_format` CPU test entry.
+- `Executor::SessionBytes`, `Executor::DeclareSessionState` and the snapshot
+  header carry the K/V row format; the fork's `KvFormat` and upstream's
+  `MixerHeads` travel together.
+- `qwen4exp_engine/engine.cpp` and `rocm/kernels_gemm.hip.cpp` sat over the
+  3000-line source-layout cap after the merge: `NonFiniteLogitsError` moved to
+  `engine.hpp`, and the Laguna-facing routed entry points moved to
+  `kernels_routed_wide.hip.hpp`, included at the end of `kernels_gemm.hip.cpp`.
+- `tools/ci/generate-infrastructure.py --write` regenerated the model-dependent
+  infrastructure (Checks.cmake, the vendored-path list in check-format, docs
+  and devlab manifests) at the new paths.
+- `CMakeLists.txt` regained `GUFO_SUPPORTED_HIP_ARCHITECTURES` and the NPU
+  `AUTO` default beside upstream's `if(ENGINE_ENABLE_HIP)` block, which had
+  lost its `endif()` in the merge.
 
 ### What the v0.40.0 merge needed
 

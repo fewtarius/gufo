@@ -162,6 +162,8 @@ std::uint64_t PinnableBytes(const HostMemorySample& sample) {
 }
 
 std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample) {
+  if (mem::HostReserveConfigured())
+    return SnapshotCeilingBytes(sample);
   return PinnableBytes(sample) / 2;
 }
 
@@ -174,7 +176,7 @@ std::uint64_t SnapshotCeilingBytes(const HostMemorySample& sample) {
 }
 
 std::uint64_t HostReserveBytes(const HostMemorySample& sample) {
-  return std::min(kHostSnapshotHeadroomBytes, sample.available / 2);
+  return std::min(mem::HostReserveBytes(), sample.available / 2);
 }
 
 std::uint64_t HostAvailableBytes() {
@@ -195,8 +197,11 @@ std::optional<std::uint64_t> SampleAvailableRamBytes() {
 }
 
 std::uint64_t HostReserveShortfallBytes(const HostMemorySample& sample) {
-  return SaturatingSubtract(
-      std::max(sample.cma_free, kHostSnapshotHeadroomBytes), sample.available);
+  // Measured against the configured reserve, not the availability-capped
+  // HostReserveBytes(): a host below its reserve is short by the difference,
+  // even where the cap would lower the reserve to half of what it has left.
+  return SaturatingSubtract(std::max(sample.cma_free, mem::HostReserveBytes()),
+                            sample.available);
 }
 
 std::uint64_t HostHeadroomBytes(const HostMemorySample& sample) {

@@ -61,11 +61,12 @@ inline constexpr std::array<std::string_view, 11> kSupportedGpuArchitectures{
     std::string_view pci_id;
     std::string_view architecture;
   };
-  static constexpr std::array<Entry, 22> kEntries{{
-      // Strix Halo / Strix Point (gfx1151)
+  static constexpr std::array<Entry, 23> kEntries{{
+      // Strix Halo (gfx1151) / Strix Point (gfx1150)
       {"1002:1586", "gfx1151"},
       {"1002:1587", "gfx1151"},
       {"1002:1588", "gfx1151"},
+      {"1002:150e", "gfx1150"},
       // Phoenix (gfx1103)
       {"1002:15bf", "gfx1103"},
       {"1002:15be", "gfx1103"},
@@ -101,6 +102,33 @@ inline constexpr std::array<std::string_view, 11> kSupportedGpuArchitectures{
       return entry.architecture;
   }
   return {};
+}
+
+// True for the RDNA 3.5 integrated APUs (Strix Halo gfx1151, Strix Point
+// gfx1150), which share the tuned kernel path and have their own marketing
+// names and memory descriptions.
+[[nodiscard]] inline bool IsRdna35Architecture(std::string_view raw) {
+  const auto arch = NormalizeGpuArchitecture(raw);
+  return arch.starts_with("gfx1151") || arch.starts_with("gfx1150");
+}
+
+// Human-readable name for a supported part, for diagnostics messages.
+[[nodiscard]] inline std::string_view GpuMarketingName(std::string_view raw) {
+  const auto arch = NormalizeGpuArchitecture(raw);
+  if (arch.starts_with("gfx1151"))
+    return "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)";
+  if (arch.starts_with("gfx1150"))
+    return "AMD Strix Point GPU (gfx1150, Radeon 890M)";
+  return raw;
+}
+
+// Unified memory type for a supported part. Strix Halo always pairs its iGPU
+// with LPDDR5X; other supported parts report the shared "Unified" kind.
+[[nodiscard]] inline std::string_view GpuMemoryType(std::string_view raw) {
+  const auto arch = NormalizeGpuArchitecture(raw);
+  if (arch.starts_with("gfx1151"))
+    return "LPDDR5X (Unified)";
+  return "Unified";
 }
 
 }  // namespace gufo::diagnostics

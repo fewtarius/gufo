@@ -24,6 +24,11 @@ gufo extension list
 > and its build scripts run when it builds. Add only extensions whose source
 > you've read or whose author you trust, and pin each one to an exact revision.
 
+An extension can also serve a kind of model Gufo itself has none of: music and
+sound effects, upscaling and frame interpolation, or 3D objects. These run under
+`gufo serve audio-generation`, `frame-postprocess` and `object-generation`, on
+[experimental routes](server.md#other-model-services).
+
 There are two ways to add one: install it as a module into the Gufo you
 already have, or compile it into your own Gufo build.
 
@@ -60,6 +65,9 @@ for: the same compiler, ROCm, flags and API. After you upgrade Gufo,
 `gufo extension list` shows `needs update`, and Gufo skips the module until
 `gufo extension update` rebuilds it from its pinned source. `update` also moves
 registry extensions to their newest reviewed release that your Gufo supports.
+When the registry withdraws an installed release, `list` and `update` warn
+and `list` marks it `no longer listed in the registry`; it stays installed
+until you remove it.
 
 **Conflicts.** `install` refuses an extension whose name, provider, files or
 model ID clash with one Gufo already has. `--replace-builtin` replaces the

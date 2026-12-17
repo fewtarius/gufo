@@ -33,10 +33,10 @@ Reasoning Defaults:
 
 Speculative:
       --speculative <MODE>     HTTP draft backend: dspark, dflash2, mtp, or off
-      --dflash-model <PATH>    Path to Qwen DFlash2 GGUF file
+      --dflash-model <PATH>    Path to the DFlash2 drafter
       --draft-policy <POLICY>  Deprecated and ignored: each model sets its draft length
-      --dspark-model <PATH>    Path to DeepSeek V4 Flash DSpark support GGUF file
-      --mtp-model <PATH>       Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf sidecar)
+      --dspark-model <PATH>    Path to DeepSeek V4.1 Flash DSpark draft GGUF file
+      --mtp-model <PATH>       Path to the MTP draft GGUF (Qwen3.8-Flash-Next: mtp-...-shared-*.gguf). Omit it when the --model GGUF carries its own MTP block, as Qwen4-35B-A3B does: the model then drafts from itself.
   -d, --draft-tokens <N>       Deprecated and ignored: each model sets its draft length
       --min-draft-tokens <N>   Deprecated and ignored: each model sets its draft length
 
@@ -52,6 +52,7 @@ Scheduling:
 
 Cache:
       --cache-ram-bytes <N|off>       Retained RAM-cache byte budget (default: 0 = auto: half of free RAM, at most 32 GiB; explicit values may use free RAM minus 4 GiB). off keeps no RAM checkpoints and commits no cache memory; sessions still reuse their own live state, and --cache-disk still works (Qwen and Flash-Next then use up to 512 MiB of backing for disk captures)
+      --cache-ram-reserve-bytes <N>   RAM the cache leaves to the OS and other processes (default: 4294967296). When set, the automatic RAM-cache budget uses all free RAM above it instead of half, without the 32 GiB cap; the cache gives memory back when other processes push free RAM below it
       --cache-disk <DIR>              Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)
       --cache-disk-bytes <N>          Retained disk-cache byte budget (default: 8589934592)
       --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)
@@ -61,6 +62,11 @@ Logging:
       --trace <PATH>       Append text request bodies, rendered prompts, generated text and replies to PATH as JSON Lines; the file holds client content
       --log-level <LEVEL>  Log verbosity: error, warn, info or debug (default: info)
   -v, --verbose            Shorthand for --log-level=debug
+
+Text adapters:
+      --lora <PATH>               Register text GGUF adapters at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Register text GGUF adapters at their scales, in CSV order
+      --lora-init-without-apply   Register adapters with all default scales zero
 
 Server:
   -i, --host <IP>              Bind address

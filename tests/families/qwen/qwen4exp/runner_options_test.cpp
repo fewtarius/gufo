@@ -29,55 +29,37 @@ void Require(bool ok, const char* msg) {
     throw std::runtime_error(msg);
 }
 
-// Reference model of upstream's pre-#2057 FitSessions decision.
-mem::SessionFit::Kind MainFitKind(std::size_t sessions,
-                                  std::size_t session_bytes,
-                                  std::size_t demand_bytes,
-                                  std::size_t capacity) {
-  if (session_bytes == 0 || sessions == 0)
-    return mem::SessionFit::Kind::kFits;
-  const std::size_t full = capacity / session_bytes;
-  if (sessions <= full)
-    return mem::SessionFit::Kind::kFits;
-  demand_bytes = std::min(demand_bytes, session_bytes);
-  const std::size_t fixed = session_bytes - demand_bytes;
-  if (demand_bytes == 0 || full == 0 ||
-      (fixed != 0 && sessions > capacity / fixed))
-    return mem::SessionFit::Kind::kRefused;
-  const std::size_t held = full * session_bytes;
-  const std::size_t fixed_all = sessions * fixed;
-  if (held < fixed_all || held - fixed_all < demand_bytes)
-    return mem::SessionFit::Kind::kRefused;
-  return mem::SessionFit::Kind::kShared;
-}
-
 void TestSelectCopyRows() {
-  // Widest kFits wins immediately over narrower widths.
+  // Widest kFits wins immediately over narrower widths. FitSessions keeps an
+  // eighth of the capacity free (StateReserveBytes), so the free memory a fit
+  // is stated against is larger than the sessions' own bytes.
   const auto widest_fits = qfn::SelectCopyRows(64, [](std::uint32_t rows) {
     const std::size_t deferred =
         std::size_t{(rows / 8) - 1} * 70 * kMiB + 100 * kMiB;
-    return qfn::FitCopyRowWidth(2, 10 * kGiB, 8 * kGiB, 21 * kGiB - deferred);
+    return qfn::FitCopyRowWidth(2, 10 * kGiB, 8 * kGiB, 24 * kGiB - deferred);
   });
   Require(widest_fits == 64, "widest kFits should return 64");
 
   // Narrowing from kShared to kFits prefers the widest kFits (24 rows).
   const auto narrow_to_fits = qfn::SelectCopyRows(64, [](std::uint32_t rows) {
     const std::size_t deferred = std::size_t{(rows / 8) - 1} * 100 * kMiB;
-    // 2 * 10 GiB fits when deferred <= 200 MiB (rows <= 24).
+    // 2 * 10 GiB fits with the reserve held when deferred <= 200 MiB
+    // (rows <= 24).
     return qfn::FitCopyRowWidth(2, 10 * kGiB, 8 * kGiB,
-                                20 * kGiB + 200 * kMiB - deferred);
+                                23 * kGiB + 100 * kMiB - deferred);
   });
   Require(narrow_to_fits == 24, "narrowing to kFits should return 24");
 
   // Shared-pool cliff regression: 4 sessions (10 GiB total, 8 GiB demand,
-  // 2 GiB fixed) with 20.3 GiB free and 70 MiB per extra 8-row rollback
-  // segment. At 48..64 rows free - deferred < 20 GiB so full_sessions == 1
-  // (from_held == false, cap_bytes == 8 GiB); at <= 40 rows free - deferred >=
-  // 20 GiB so full_sessions == 2 (from_held == true, cap_bytes == 12 GiB).
-  // SelectCopyRows must narrow to 40, not stop at 64 and not over-narrow to 8.
+  // 2 GiB fixed) with 23.17 GiB free and 70 MiB per extra 8-row rollback
+  // segment. At 48..64 rows the usable seventh-eighths leaves < 20 GiB, so
+  // full_sessions == 1 (from_held == false, cap_bytes == 8 GiB); at <= 40 rows
+  // it reaches 20 GiB, so full_sessions == 2 (from_held == true, cap_bytes ==
+  // 12 GiB). SelectCopyRows must narrow to 40, not stop at 64 and not
+  // over-narrow to 8.
   const auto avoid_cliff = qfn::SelectCopyRows(64, [](std::uint32_t rows) {
     const std::size_t deferred = std::size_t{(rows / 8) - 1} * 70 * kMiB;
-    const std::size_t free_bytes = 20 * kGiB + 300 * kMiB;
+    const std::size_t free_bytes = 23 * kGiB + 170 * kMiB;
     return qfn::FitCopyRowWidth(4, 10 * kGiB, 8 * kGiB, free_bytes - deferred);
   });
   Require(avoid_cliff == 40,
@@ -124,16 +106,17 @@ void TestSelectCopyRows() {
   Require(zero_fixed_shared == 64,
           "fixed == 0 shared fit must keep widest 64 like main");
 
-  // All widths only admit via remainder-backed fallback (e.g. #2057 2-session
-  // full_sessions == 1): keep the widest newly admitted width (64).
+  // Remainder-backed fallback only: with the reserve, a 2-session #2057
+  // share (full_sessions == 1) is admitted from 40 rows down, so the widest
+  // admitted remainder-backed width is 40.
   const auto two_session_shared =
       qfn::SelectCopyRows(64, [](std::uint32_t rows) {
         const std::size_t deferred = std::size_t{(rows / 8) - 1} * 70 * kMiB;
         return qfn::FitCopyRowWidth(2, 10 * kGiB, 8 * kGiB,
                                     14 * kGiB - deferred);
       });
-  Require(two_session_shared == 64,
-          "2-session newly admitted shared fit keeps widest 64");
+  Require(two_session_shared == 40,
+          "2-session remainder-backed share narrows to the widest admitted");
 
   // kRefused at widest -> fallback kShared at 48..32 -> from_held kShared at
   // 24..8 must pick 24 (widest from_held), not 48 and not 8.
@@ -178,7 +161,7 @@ void TestSelectCopyRows() {
       "zero max_rows should return 8");
 }
 
-void TestSelectCopyRowsMatchesMainExhaustive() {
+void TestSelectCopyRowsPreferenceExhaustive() {
   for (std::size_t sessions : {1U, 2U, 3U, 4U, 6U}) {
     for (std::size_t demand : {0U, 4U, 8U, 12U}) {
       for (std::size_t fixed : {0U, 1U, 2U, 4U}) {
@@ -193,23 +176,26 @@ void TestSelectCopyRowsMatchesMainExhaustive() {
           const auto eval_session = [&](std::uint32_t rows) -> std::size_t {
             return base_session + (rows >= 40 ? 1U : 0U);
           };
-          std::optional<std::uint32_t> main_fits;
-          std::optional<std::uint32_t> main_shared;
-          std::optional<std::uint32_t> new_shared;
+          std::optional<std::uint32_t> fits;
+          std::optional<std::uint32_t> shared_held;
+          std::optional<std::uint32_t> shared_other;
           for (std::uint32_t rows = 64; rows >= 8; rows -= 8) {
             const std::size_t deferred = eval_deferred(rows);
             if (free_bytes <= deferred)
               continue;
-            const std::size_t cap = free_bytes - deferred;
-            const std::size_t s = eval_session(rows);
-            const auto mk = MainFitKind(sessions, s, demand, cap);
-            if (mk == mem::SessionFit::Kind::kFits && !main_fits)
-              main_fits = rows;
-            if (mk == mem::SessionFit::Kind::kShared && !main_shared)
-              main_shared = rows;
-            const auto nf = mem::FitSessions(sessions, s, demand, cap);
-            if (nf.kind == mem::SessionFit::Kind::kShared && !new_shared)
-              new_shared = rows;
+            const auto r = qfn::FitCopyRowWidth(sessions, eval_session(rows),
+                                                demand, free_bytes - deferred);
+            if (r.fit.kind == mem::SessionFit::Kind::kFits) {
+              if (!fits)
+                fits = rows;
+            } else if (r.fit.kind == mem::SessionFit::Kind::kShared) {
+              if (r.from_held) {
+                if (!shared_held)
+                  shared_held = rows;
+              } else if (!shared_other) {
+                shared_other = rows;
+              }
+            }
           }
           const auto actual = qfn::SelectCopyRows(64, [&](std::uint32_t rows) {
             const std::size_t deferred = eval_deferred(rows);
@@ -219,14 +205,14 @@ void TestSelectCopyRowsMatchesMainExhaustive() {
             return qfn::FitCopyRowWidth(sessions, eval_session(rows), demand,
                                         free_bytes - deferred);
           });
-          if (main_fits) {
-            Require(actual == *main_fits, "exhaustive: must match main kFits");
-          } else if (main_shared) {
-            Require(actual == *main_shared,
-                    "exhaustive: must match main kShared");
-          } else if (new_shared) {
-            Require(actual == *new_shared,
-                    "exhaustive: must pick widest newly admitted width");
+          if (fits) {
+            Require(actual == *fits, "exhaustive: widest kFits must win");
+          } else if (shared_held) {
+            Require(actual == *shared_held,
+                    "exhaustive: widest from_held share must win");
+          } else if (shared_other) {
+            Require(actual == *shared_other,
+                    "exhaustive: widest remainder-backed share must win");
           } else {
             Require(actual == 8, "exhaustive: all-refused must return 8");
           }
@@ -240,5 +226,5 @@ void TestSelectCopyRowsMatchesMainExhaustive() {
 
 int main() {
   TestSelectCopyRows();
-  TestSelectCopyRowsMatchesMainExhaustive();
+  TestSelectCopyRowsPreferenceExhaustive();
 }

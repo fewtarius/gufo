@@ -18,28 +18,6 @@ void Require(bool ok, const char* msg) {
     throw std::runtime_error(msg);
 }
 
-gufo::mem::SessionFit::Kind MainFitKind(std::size_t sessions,
-                                        std::size_t session_bytes,
-                                        std::size_t demand_bytes,
-                                        std::size_t capacity) {
-  using Kind = gufo::mem::SessionFit::Kind;
-  if (session_bytes == 0 || sessions == 0)
-    return Kind::kFits;
-  const std::size_t full = capacity / session_bytes;
-  if (sessions <= full)
-    return Kind::kFits;
-  demand_bytes = std::min(demand_bytes, session_bytes);
-  const std::size_t fixed = session_bytes - demand_bytes;
-  if (demand_bytes == 0 || full == 0 ||
-      (fixed != 0 && sessions > capacity / fixed))
-    return Kind::kRefused;
-  const std::size_t held = full * session_bytes;
-  const std::size_t fixed_all = sessions * fixed;
-  if (held < fixed_all || held - fixed_all < demand_bytes)
-    return Kind::kRefused;
-  return Kind::kShared;
-}
-
 void TestSelectVerifierRows() {
   using gufo::mem::FitSessions;
   using gufo::mem::SessionFit;
@@ -64,22 +42,29 @@ void TestSelectVerifierRows() {
                                  kDemand, capacity);
     });
   };
+  // FitSessions promises a session the capacity left after an eighth is kept
+  // free for the page pool to grow into (StateReserveBytes); a capacity
+  // stated for a fit is scaled up by the same eighth.
+  const auto with_reserve = [](std::size_t bytes) -> std::size_t {
+    return (bytes * 8 + 6) / 7;
+  };
 
   // Full fit prefers widest fitting width.
-  Require(fit_at(2, 2 * (kBaseState + extra_replay(64))) == 64,
+  Require(fit_at(2, with_reserve(2 * (kBaseState + extra_replay(64)))) == 64,
           "full fit at 64 rows should keep 64");
-  Require(fit_at(2, 2 * (kBaseState + extra_replay(32))) == 32,
+  Require(fit_at(2, with_reserve(2 * (kBaseState + extra_replay(32)))) == 32,
           "full fit at 32 rows should narrow to 32");
 
   // Shared-pool cliff regression: at 4 sessions, capacity fits 2 full sessions
   // at 32 rows (from_held == true, cap_bytes ~= 12 GiB) but only 1 full session
   // at 64 rows (from_held == false, cap_bytes == 8 GiB). SelectVerifierRows
   // must narrow to 32 rather than keeping 64, and must not over-narrow to 16.
-  Require(fit_at(4, 2 * (kBaseState + extra_replay(32)) + kMiB) == 32,
-          "SelectVerifierRows must narrow to 32 to preserve from_held pool");
+  Require(
+      fit_at(4, with_reserve(2 * (kBaseState + extra_replay(32)) + kMiB)) == 32,
+      "SelectVerifierRows must narrow to 32 to preserve from_held pool");
 
   // When only 16 rows preserves from_held sharing, narrow all the way to 16.
-  Require(fit_at(4, 2 * kBaseState + kMiB) == kMinRows,
+  Require(fit_at(4, with_reserve(2 * kBaseState + kMiB)) == kMinRows,
           "SelectVerifierRows must narrow to 16 when only 16 shares from_held");
 
   // Preserve main's width whenever 64 rows already shares from_held: 4 sessions
@@ -151,7 +136,10 @@ void TestSelectVerifierRows() {
            .has_value(),
       "widest < min_rows must return nullopt");
 
-  // Exhaustive equivalence against main across small-integer geometries.
+  // Exhaustive equivalence against the documented preference across
+  // small-integer geometries: the widest kFits wins, else the widest width
+  // sharing from full_sessions alone, else the widest remainder-backed share,
+  // else none.
   for (std::size_t sessions : {1U, 2U, 3U, 4U, 6U}) {
     for (std::size_t demand : {0U, 4U, 8U, 12U}) {
       for (std::size_t fixed : {0U, 1U, 2U, 4U}) {
@@ -162,31 +150,35 @@ void TestSelectVerifierRows() {
           const auto extra = [](std::uint32_t rows) -> std::size_t {
             return rows == 64 ? 3U : rows == 32 ? 1U : 0U;
           };
-          std::optional<std::uint32_t> main_fits;
-          std::optional<std::uint32_t> main_shared;
-          std::optional<std::uint32_t> new_shared;
+          std::optional<std::uint32_t> fits;
+          std::optional<std::uint32_t> shared_held;
+          std::optional<std::uint32_t> shared_other;
           for (std::uint32_t rows = 64; rows >= 16; rows /= 2) {
-            const std::size_t s = base + extra(rows);
-            const auto mk = MainFitKind(sessions, s, demand, cap);
-            if (mk == SessionFit::Kind::kFits && !main_fits)
-              main_fits = rows;
-            if (mk == SessionFit::Kind::kShared && !main_shared)
-              main_shared = rows;
-            const auto nf = FitSessions(sessions, s, demand, cap);
-            if (nf.kind == SessionFit::Kind::kShared && !new_shared)
-              new_shared = rows;
+            const auto r =
+                FitVerifierRowWidth(sessions, base + extra(rows), demand, cap);
+            if (r.fit.kind == SessionFit::Kind::kFits) {
+              if (!fits)
+                fits = rows;
+            } else if (r.fit.kind == SessionFit::Kind::kShared) {
+              if (r.from_held) {
+                if (!shared_held)
+                  shared_held = rows;
+              } else if (!shared_other) {
+                shared_other = rows;
+              }
+            }
           }
           const auto actual = SelectVerifierRows(64, 16, [&](std::uint32_t r) {
             return FitVerifierRowWidth(sessions, base + extra(r), demand, cap);
           });
-          if (main_fits) {
-            Require(actual == main_fits, "exhaustive: must match main kFits");
-          } else if (main_shared) {
-            Require(actual == main_shared,
-                    "exhaustive: must match main kShared");
-          } else if (new_shared) {
-            Require(actual == new_shared,
-                    "exhaustive: must pick widest newly admitted width");
+          if (fits) {
+            Require(actual == fits, "exhaustive: widest kFits must win");
+          } else if (shared_held) {
+            Require(actual == shared_held,
+                    "exhaustive: widest from_held share must win");
+          } else if (shared_other) {
+            Require(actual == shared_other,
+                    "exhaustive: widest remainder-backed share must win");
           } else {
             Require(!actual.has_value(),
                     "exhaustive: all-refused must return nullopt");

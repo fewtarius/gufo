@@ -73,6 +73,10 @@ struct ds41_dspark_model {
   uint64_t draft_head_bytes = 0;
   uint32_t draft_head_exact_type = 0;
   const void* draft_head_exact_p = nullptr;
+  /* A TP2 rank's copy of the whole output weight (draft_head_exact_p),
+   * owned. */
+  void* full_head = nullptr;
+  uint64_t full_head_bytes = 0;
   uint32_t* markov_w2_qs = nullptr;
   uint16_t* markov_w2_scales = nullptr;
   struct ds41_dspark_scratch* scratch = nullptr;
@@ -84,6 +88,10 @@ bool ds41_dspark_upload(ds41_dspark_model* m);
 /* Quantizes the target's output head into the draft-only Q2_S64 head.
  * Failure leaves draft_head NULL (falls back to the exact target head). */
 bool ds41_dspark_prepare_head(ds41_engine* engine);
+/* The device bytes ds41_dspark_prepare_head allocates: its 2-bit head, and on
+ * a TP2 rank, whose output weight holds its vocabulary rows only, a copy of
+ * the whole output weight for the exact reranking. */
+uint64_t ds41_dspark_head_bytes(const ds41_engine* engine);
 void ds41_dspark_free(ds41_dspark_model* m);
 
 /* Per-session drafter state: the stage rings, valid for positions
@@ -103,6 +111,13 @@ bool ds41_dspark_state_set_range(ds41_dspark_state* s, uint32_t start,
 /* Appends the main KV rows of the decoder's captured features of positions
  * [pos0, pos0 + rows); rows that do not continue the ring restart it. */
 bool ds41_dspark_inject(ds41_dspark_state* s, uint32_t pos0, uint32_t rows);
+struct ds41_dspark_inject_item {
+  ds41_dspark_state* state = nullptr;
+  uint32_t pos0 = 0;
+  uint32_t rows = 0;
+};
+bool ds41_dspark_inject_batch(const ds41_dspark_inject_item* items,
+                              uint32_t count);
 /* Draft count tokens (1..DS41_DSPARK_BLOCK) after `anchor`, the token at
  * position ds41_dspark_state_end. Writes exactly count IDs. An optional
  * sampler proposes from post-Markov candidates (writing q's top probability

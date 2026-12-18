@@ -17,6 +17,15 @@
 extern "C" {
 #endif
 
+/* After a launch that streams at least DS41_V41_BRIDGE_BYTES (about 60 us
+ * of DRAM reads), an empty kernel launched on the null stream without its
+ * barrier: the next ordered kernel then starts about 4 us sooner after the
+ * long one ends (the command processor resolves the barrier of the packet
+ * right behind a long kernel late). Smaller launches skip it, where the
+ * extra packet costs more than it saves. Changes no ordering or results. */
+#define DS41_V41_BRIDGE_BYTES (14ull << 20)
+void ds41_v41_bridge(uint64_t bytes);
+
 /* out[t, r] = sum_k W[r, k] * x[t, k]; W is row-major BF16 or F32. */
 int ds41_v41_matmul_bf16(const uint16_t* w, const float* x, float* out,
                          uint32_t rows, uint32_t k, uint32_t n);
@@ -54,13 +63,20 @@ int ds41_v41_gemv_swiglu(int type, const void* gate, const void* up,
  * MALL-resident 4-bit symmetric Markov W2 (Q4_M256: 128 B qs + 16 B scales per
  * 256-dim row) with top-128 exact target-head reranking. */
 #define DS41_V41_Q2S64_BLOCK_BYTES 72u
-#define DS41_V41_Q2S64_MAX_TOKENS 16u
+#define DS41_V41_Q2S64_MAX_TOKENS 20u
 #define DS41_V41_MARKOV_RERANK_SCRATCH_BYTES 8192u
+#define DS41_V41_MARKOV_MAX_BATCH 8u
 struct ds41_v41_proposal;
+struct ds41_v41_markov_screen_batch {
+  uint32_t count;
+  uint32_t logit_row[DS41_V41_MARKOV_MAX_BATCH];
+};
 int ds41_v41_quantize_q2s64(int src_type, const void* src, void* dst,
                             uint32_t m, uint32_t k);
 int ds41_v41_gemv_q2s64(const void* w, const float* x, float* y, uint32_t m,
                         uint32_t k, uint32_t n);
+int ds41_v41_dense_f16_q2s64(const void* w, const float* x, float* out,
+                             uint32_t m, uint32_t n, uint32_t k);
 int ds41_v41_quantize_markov_q4(const uint16_t* w2_f16, uint32_t* dst_qs,
                                 uint16_t* dst_scales, uint32_t vocab);
 int ds41_v41_markov_q4_rerank(const uint32_t* w2_qs, const uint16_t* w2_scales,
@@ -71,14 +87,25 @@ int ds41_v41_markov_q4_rerank(const uint32_t* w2_qs, const uint16_t* w2_scales,
                               float temperature, void* scratch,
                               struct ds41_v41_proposal* proposal,
                               int32_t* tokens, uint32_t token_index);
-/* Decode routed experts in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS or IQ2_S with FP32
- * activations: y[s, 0:m] = W[ids[s]] x_s for s < slots, x_s = x + (s /
- * slots_per_x) * x_slot (x_slot 0 shares one input); expert e's blocks start
- * at w + e * expert_bytes, or at w_table[e] when w_table holds the expert's
- * base pointers (the streamed store's resident slots and stage rows), and a
- * negative id writes zeros unless zero_dropped is 0, which leaves y[s]
- * untouched for a later launch to fill. Every slot sees the same arithmetic.
- * Returns 1 for other types. */
+int ds41_v41_markov_q4_screen_batch(const uint32_t* w2_qs,
+                                    const uint16_t* w2_scales,
+                                    const float* markov_x,
+                                    const float* approx_logits, uint32_t vocab,
+                                    struct ds41_v41_markov_screen_batch desc,
+                                    void* scratch_array);
+int ds41_v41_markov_q4_finish(int exact_type, const void* exact_w,
+                              const float* head_x, uint32_t k, int stochastic,
+                              const uint32_t* draw, float temperature,
+                              void* scratch, struct ds41_v41_proposal* proposal,
+                              int32_t* tokens, uint32_t token_index);
+/* Decode routed experts in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+ * IQ3_S, MXFP4, Q2_K or Q4_K with FP32 activations: y[s, 0:m] = W[ids[s]] x_s
+ * for s < slots, x_s = x + (s / slots_per_x) * x_slot (x_slot 0 shares one
+ * input); expert e's blocks start at w + e * expert_bytes, or at w_table[e]
+ * when w_table holds the expert's base pointers (the streamed store's resident
+ * slots and stage rows), and a negative id writes zeros unless zero_dropped is
+ * 0, which leaves y[s] untouched for a later launch to fill. Every slot sees
+ * the same arithmetic. Returns 1 for other types. */
 int ds41_v41_gemv_experts(int type, const void* w, uint64_t expert_bytes,
                           const int32_t* ids, uint32_t slots, const float* x,
                           uint32_t x_slot, uint32_t slots_per_x, float* y,
@@ -123,10 +150,16 @@ int ds41_v41_gemv_experts_grouped(
  * k floats, rounded to FP16 as they are staged, and out rows groups * m floats;
  * non-finite outputs read as 0. With DS41_V41_DENSE_X_HALF in io the x rows are
  * already FP16 (the same results), with DS41_V41_DENSE_OUT_HALF out rows are
- * FP16 (rounded from the floats). Returns 1 for other types, m not a multiple
- * of 256 or k not a multiple of 256. */
+ * FP16 (rounded from the floats). With DS41_V41_DENSE_OUT_QROPE (one group,
+ * m a multiple of 512) each 512-row head of a token is stored in
+ * DS41_V41_QROPE_HEAD_BYTES: its first 448 rows as FP16 (rounded from the
+ * floats), then its 64 rope rows as the floats, for ds41_v41_attention_qrope.
+ * Returns 1 for other types, m not a multiple of 256 or k not a multiple of
+ * 256. */
 #define DS41_V41_DENSE_X_HALF 1u
 #define DS41_V41_DENSE_OUT_HALF 2u
+#define DS41_V41_DENSE_OUT_QROPE 4u
+#define DS41_V41_QROPE_HEAD_BYTES (448u * 2u + 64u * 4u)
 int ds41_v41_dense_f16(int type, const void* w, const void* x, void* out,
                        uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
                        uint32_t io);
@@ -136,38 +169,67 @@ int ds41_v41_dense_f16(int type, const void* w, const void* x, void* out,
 int ds41_v41_dense_f16_pair(int type, const void* w1, void* out1, uint32_t m1,
                             const void* w2, void* out2, uint32_t m2,
                             const void* x, uint32_t n, uint32_t k, uint32_t io);
-/* Batched routed experts (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S) on the FP16
- * matrix cores, with FP16 activations x. rows lists the slots grouped by
- * expert, expert e owning rows[bounds[e] .. bounds[e + 1]), and
- * tiles[0:n_tiles] names 64 of them each as expert | index << 16 (see
- * ds41_v41_routed_plan). A slot s reads x row s / x_div. With w_up, y[s, r] =
- * route_w[s] * silu(min(gate, limit)) * clamp(up, +-limit), FP16 if y_half,
- * else FP32; without it, y (FP32) [s, r] = (W x)[r]. Non-finite products read
- * as 0. Returns 1 for other types or k not a multiple of 256. */
+/* Slots per routed_f16 tile for `slots` routed slots over `n_experts`
+ * experts: 128 once the experts average at least 64 slots each, where the
+ * wider tile decodes each weight fragment for twice the products (IQ2_XS at
+ * 384 experts: 7% faster at 64 per expert, 14% at 96; 3% slower at 44), else
+ * 64. The width changes which workgroup computes an output, not its sum
+ * order. */
+inline uint32_t ds41_v41_routed_tile_slots(uint32_t slots, uint32_t n_experts) {
+  return (uint64_t)slots >= 64ull * n_experts ? 128u : 64u;
+}
+/* Batched routed experts (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS; down
+ * projections also IQ3_S, MXFP4 and Q2_K) on the FP16 matrix cores, with FP16
+ * activations x. rows lists the slots grouped by expert, expert e owning
+ * rows[bounds[e] .. bounds[e + 1]), and tiles[0:n_tiles] names tile_slots (64
+ * or 128) of them each
+ * as expert | index << 16 (see ds41_v41_routed_plan). A slot s reads x row s /
+ * x_div. With w_up, y[s, r] = route_w[s] * silu(min(gate, limit)) * clamp(up,
+ * +-limit), FP16 if y_half, else FP32; without it, y (FP32) [s, r] = (W x)[r].
+ * Non-finite products read as 0. Returns 1 for other types or k not a multiple
+ * of 256. */
 int ds41_v41_routed_f16(int type, const void* w, const void* w_up,
                         uint64_t expert_bytes, const uint16_t* x,
                         uint32_t x_div, const int32_t* rows,
                         const int32_t* bounds, const int32_t* tiles,
-                        uint32_t n_tiles, const float* route_w, float limit,
-                        void* y, int y_half, uint32_t m, uint32_t k,
+                        uint32_t n_tiles, uint32_t tile_slots,
+                        const float* route_w, float limit, void* y, int y_half,
+                        uint32_t m, uint32_t k,
                         const void* const* w_table = nullptr,
                         const void* const* w_up_table = nullptr);
+/* ds41_v41_routed_f16 for the slots at positions [lo, hi) of `rows` (the
+ * tiles holding them run; only those rows are stored). With `sorted`, a
+ * gate/up pair stores the row of position p at y row p, and a single
+ * projection reads position p's activations from x row p (the sorted pair's
+ * output); results are the unranged call's. A gate/up pair needs FP16
+ * output (y_half) for a ranged or sorted call. */
+int ds41_v41_routed_f16_range(
+    int type, const void* w, const void* w_up, uint64_t expert_bytes,
+    const uint16_t* x, uint32_t x_div, const int32_t* rows,
+    const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
+    uint32_t tile_slots, const float* route_w, float limit, void* y, int y_half,
+    uint32_t m, uint32_t k, const void* const* w_table,
+    const void* const* w_up_table, int32_t lo, int32_t hi, int sorted);
 /* y[0:n] = x[0:n] rounded to FP16 (bits). */
 int ds41_v41_to_half(const float* x, uint16_t* y, uint64_t n);
 /* Host side: rows[slots], bounds[n_experts + 1] and tiles (at most
- * slots / 64 + n_experts entries) from the slot experts ids[slots]; negative
+ * slots / tile_slots + n_experts entries) from the slot experts ids[slots],
+ * tile_slots per tile; negative
  * ids are skipped. Returns the tile count. */
 uint32_t ds41_v41_routed_plan(const int32_t* ids, uint32_t slots,
                               uint32_t n_experts, int32_t* rows,
-                              int32_t* bounds, int32_t* tiles);
+                              int32_t* bounds, int32_t* tiles,
+                              uint32_t tile_slots);
 
 /* Device-side stable plan with the same layout. Supports 1..512 experts;
- * tiles has slots / 64 + n_experts entries, unused entries set to -1. Launch
+ * tiles has slots / tile_slots + n_experts entries, unused entries set to
+ * -1. Launch
  * routed_f16 with that upper bound; unused tiles return before reading weights.
  */
 int ds41_v41_routed_plan_device(const int32_t* ids, uint32_t slots,
                                 uint32_t n_experts, int32_t* rows,
-                                int32_t* bounds, int32_t* tiles);
+                                int32_t* bounds, int32_t* tiles,
+                                uint32_t tile_slots);
 
 /* dst[r, 0:cols] = src[r, 0:cols] for `rows` rows with the given strides
  * (floats). */
@@ -235,6 +297,15 @@ int ds41_v41_q_kv_norm(const float* qa, const float* q_weight, float* qr,
                        const float* kv_weight, float* kvn, uint32_t kv_dim,
                        uint32_t rope_dim, const float* inv_freq, uint32_t pos0,
                        uint32_t n, float eps);
+/* Batched q_kv_norm over n_jobs contiguous chunks of rows_per_job tokens each,
+ * where job j uses inv_freqs[j] and pos0s[j]. */
+int ds41_v41_q_kv_norm_batch(const float* qa, const float* q_weight, float* qr,
+                             uint16_t* qr_half, uint32_t q_dim, const float* kv,
+                             const float* kv_weight, float* kvn,
+                             uint32_t kv_dim, uint32_t rope_dim,
+                             const float* const* inv_freqs,
+                             const uint32_t* pos0s, uint32_t n_jobs,
+                             uint32_t rows_per_job, float eps);
 
 /* mHC per token. mixes[t, 24] = (fn . flatten(h[t])) * rsqrt(mean(h[t]^2) +
  * eps). */
@@ -268,6 +339,15 @@ int ds41_v41_hc_state_pass(const float* y, const float* x, uint32_t rows,
                            float* h_out, const float* pre, const float* norm_w,
                            float* xn, const float* fn, float* mixes,
                            uint32_t hc, uint32_t dim, float eps, uint32_t n);
+/* ds41_v41_hc_state_pass's FFN close with y the sum of its routed rows
+ * already taken (ds41_v41_slot_sum; a TP2 rank's gathered sums): the kernel
+ * the routed-row form runs, so the state and mixes match it bit for bit. */
+int ds41_v41_hc_state_pass_summed(const float* y, const float* post,
+                                  const float* comb, const float* h,
+                                  float* h_out, const float* pre,
+                                  const float* norm_w, float* xn,
+                                  const float* fn, float* mixes, uint32_t hc,
+                                  uint32_t dim, float eps, uint32_t n);
 /* out[t, b, i] = post[t, b] * y[t, i] + sum_a comb[t, a, b] * residual[t, a,
  * i]. */
 int ds41_v41_hc_expand(const float* y, const float* residual, const float* post,
@@ -279,6 +359,12 @@ int ds41_v41_hc_expand_sum(const float* x, const float* extra, uint32_t rows,
                            const float* residual, const float* post,
                            const float* comb, float* out, uint32_t hc,
                            uint32_t dim, uint32_t n);
+/* out[t, i] = extra[t, i] + sum_r x[t, r, i], summed in the order the hc
+ * expand kernels sum their y; extra may be NULL. A TP2 rank sums its columns
+ * of the routed and shared rows, and the hc kernels take the gathered y as
+ * their extra with no rows. */
+int ds41_v41_slot_sum(const float* x, const float* extra, uint32_t rows,
+                      float* out, uint32_t dim, uint32_t n);
 /* Fused decode hc_expand + hc_collapse_norm (hc == 4): writes expanded state
  * `out` and immediately collapses+RMSNorms it with `pre` and `norm_w` into
  * `xn`. */
@@ -310,6 +396,14 @@ int ds41_v41_indexer_score(const float* q, ds41_fp4_rows keys, const float* w,
                            float w_scale, float* score, uint64_t score_stride,
                            uint32_t pos0, uint32_t n, uint32_t ratio,
                            uint32_t heads, uint32_t head_dim);
+/* Masked WMMA indexer scoring for candidate-filtered layers (block size 8):
+ * skips zero-mask tiles/waves and writes -inf for masked-out positions. */
+int ds41_v41_indexer_score_masked(const float* q, ds41_fp4_rows keys,
+                                  const float* w, float w_scale, float* score,
+                                  uint64_t score_stride, const uint32_t* mask,
+                                  uint64_t mask_stride, uint32_t pos0,
+                                  uint32_t n, uint32_t ratio, uint32_t heads,
+                                  uint32_t head_dim);
 /* Small-batch (1-4 rows), 32-head, D128 scores restricted to 8-row
  * candidate blocks. The mask must select min(candidate_stride, visible
  * blocks) blocks. Scratch holds n * candidate_stride uint32 block ids.
@@ -368,20 +462,30 @@ int ds41_v41_attention(float* q, const float* ring, const float* chunk,
                        uint32_t heads, uint32_t head_dim, float scale,
                        const float* inv_freq, uint32_t rope_dim,
                        float* rope_scratch);
+/* ds41_v41_attention's matrix-core form (n >= DS41_V41_ATTN_SPLIT_TOKENS,
+ * D512, 64 rope dimensions) taking q as DS41_V41_DENSE_OUT_QROPE heads: the
+ * same results as the FP32 rows, with 44% fewer Q bytes. */
+int ds41_v41_attention_qrope(
+    const void* q, const float* ring, const float* chunk, uint32_t window,
+    uint32_t floor, ds41_fp4_rows comp, const uint32_t* idx, uint32_t k,
+    uint32_t ratio, const float* sinks, float* out, uint16_t* out_half,
+    uint32_t pos0, uint32_t n, uint32_t heads, uint32_t head_dim, float scale,
+    const float* inv_freq, uint32_t rope_dim, float* rope_scratch);
 
 /* Routing per token: scores = sqrt(softplus(logits)); top-k of scores + bias;
  * weights normalized and multiplied by route_scale. ids/weights are [n, k]. */
 int ds41_v41_route(const float* logits, const float* bias, int32_t* ids,
                    float* weights, uint32_t n_experts, uint32_t k,
                    float route_scale, uint32_t n);
-/* Fused decode BF16 router matvec + top-k route for n <= 32 tokens and
+/* Decode BF16 router matvec + top-k route for n <= 32 tokens and
  * n_experts <= 512. Writes logits as matmul_bf16_vec8 and selects ids/weights
- * bit-identically to ds41_v41_route. */
+ * bit-identically to ds41_v41_route. Runs on `stream`. */
 #define DS41_V41_ROUTER_FUSED_MAX_TOKENS 32
 int ds41_v41_router_bf16_route(const uint16_t* w, const float* x, float* logits,
                                const float* bias, int32_t* ids, float* weights,
                                uint32_t n_experts, uint32_t dim, uint32_t k,
-                               float route_scale, uint32_t n);
+                               float route_scale, uint32_t n,
+                               hipStream_t stream);
 
 /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
  * weight may be NULL. */
@@ -402,6 +506,24 @@ int ds41_v41_dspark_attention(const float* q, const float* ring, uint32_t first,
                               const float* block_kv, uint32_t n_block,
                               const float* sinks, float* out, uint32_t heads,
                               uint32_t head_dim, float scale);
+/* Fused and batched DSpark block attention: applies forward rope_tail(q) on
+ * load and inverse rope_fp8(out) on store (when job.inv_freq is non-NULL) for
+ * n_jobs independent sessions in one launch. */
+typedef struct ds41_dspark_attn_job {
+  const float* q;
+  const float* ring;
+  const float* block_kv;
+  float* out;
+  const float* inv_freq;
+  uint32_t first;
+  uint32_t n_ring;
+  uint32_t pos0;
+} ds41_dspark_attn_job;
+int ds41_v41_dspark_attention_rope_batch(const ds41_dspark_attn_job* jobs,
+                                         uint32_t n_jobs, uint32_t window,
+                                         uint32_t n_block, const float* sinks,
+                                         uint32_t heads, uint32_t head_dim,
+                                         uint32_t rope_dim, float scale);
 /* out[t * out_stride + i] = mean over the hc streams of h[t, :, i]. */
 int ds41_v41_hc_mean(const float* h, float* out, uint64_t out_stride,
                      uint32_t hc, uint32_t dim, uint32_t n);

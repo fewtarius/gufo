@@ -640,6 +640,10 @@ std::string DiskFileName(DiskFileId id) {
 constexpr std::size_t kEntrySlotBytes =
     sizeof(DurableEntry) + sizeof(DiskManifest) + 64;
 struct DiskStore::Impl {
+  // A uses/ record: last use, admitted bytes, reuse flag and position, the
+  // wall-clock use time, then the checksum. Shorter records from earlier
+  // versions still read; they lack the later fields.
+  static constexpr std::size_t kUseRecordBytes = 48;
   ResourceLedger* ledger;
   ResourceCharge metadata, entry_capacity;
   platform::Directory root;
@@ -650,7 +654,13 @@ struct DiskStore::Impl {
   std::vector<DurableEntry> entries;
   std::uint64_t budget_bytes;
   DiskPublicationStats publication_stats;
-  bool recovery_required{};
+  // The uses/ record `name` of checkpoint `id`; zero when absent or invalid.
+  [[nodiscard]] DiskUseHistory ReadUseHistory(CheckpointId id,
+                                              const std::string& name) const;
+  // Only a failed durability barrier can be retried by a streamed writer.
+  // Startup and inconsistent claim counts still need explicit recovery.
+  enum class Recovery { kNone, kExplicit, kBeforeStream };
+  Recovery recovery{Recovery::kNone};
   // Publications batch durability with one syncfs until it fails other than
   // with a writeback error; then they fsync each payload. Under the publish
   // lock.
@@ -795,7 +805,7 @@ struct DiskStore::Impl {
         // A live entry's reference missing from the index means table and
         // entries disagree: hand the store to recovery rather than unlink
         // payload on a count that cannot be trusted.
-        recovery_required = true;
+        recovery = Recovery::kExplicit;
         return;
       }
       if (--it->second.owners == 0) {
@@ -1012,7 +1022,8 @@ struct DiskStore::Impl {
     // Rejected manifests still own on-disk claims until durably reclaimed. A
     // new write could otherwise fill their missing dependencies and resurrect
     // conflicting checkpoint identities on the next restart.
-    recovery_required = stats.rejected_manifests != 0;
+    if (stats.rejected_manifests != 0)
+      recovery = Recovery::kExplicit;
     // A process abort can leave unsynced renames or deletions in any managed
     // namespace. Persist the discovered namespace before exposing entries or
     // spending deletion credits; no payload reads or orphan cleanup are needed.
@@ -1375,7 +1386,7 @@ struct DiskStore::Impl {
     }
   }
   void RequireRecovered() const {
-    if (recovery_required)
+    if (recovery != Recovery::kNone)
       throw std::runtime_error(
           "cache durability outcome uncertain; run orphan recovery before "
           "publication or retirement");
@@ -1383,7 +1394,8 @@ struct DiskStore::Impl {
   void Reclaim() {
     // Any incomplete cleanup must establish deletion durability before its
     // released byte capacity can fund another publication.
-    recovery_required = true;
+    if (recovery == Recovery::kNone)
+      recovery = Recovery::kExplicit;
     if (const auto listed = std::exchange(listed_orphans, std::nullopt)) {
       // The constructor listed the cache and nothing has changed it since:
       // remove what it found. The managed bytes it counted stay exact.
@@ -1400,7 +1412,7 @@ struct DiskStore::Impl {
         }
         Sync(*order[d]);
       }
-      recovery_required = false;
+      recovery = Recovery::kNone;
       return;
     }
     // One pass over the manifests, then every directory sweep below is a
@@ -1435,7 +1447,7 @@ struct DiskStore::Impl {
       std::lock_guard guard(stats_mutex);
       stats.managed_bytes = managed;
     }
-    recovery_required = false;
+    recovery = Recovery::kNone;
   }
   void Rename(const platform::Directory& target, const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
@@ -2122,7 +2134,7 @@ struct DiskStore::Impl {
       if (!index_guard.owns_lock())
         index_guard.lock();
       if (manifest_attempted)
-        recovery_required = true;
+        recovery = Recovery::kBeforeStream;
       entries.pop_back();
       RollbackClaims(claims_registered);
       // Conservatively retain every byte as an orphan once the manifest may
@@ -2361,6 +2373,14 @@ DiskPublicationStats DiskStore::PublishStream(
           .count();
   if (stop.stop_requested())
     throw std::runtime_error("cache publication cancelled");
+  if (impl_->recovery == Impl::Recovery::kBeforeStream) {
+    // The failed job may have consumed its sources. Sweep under the store
+    // lock before reading any of this new job's sources. A failed sweep
+    // leaves the barrier in place for the next job.
+    impl_->Reclaim();
+    if (stop.stop_requested())
+      throw std::runtime_error("cache publication cancelled");
+  }
   impl_->Publish(file, manifest, {}, sources, staging, access);
   return Difference(impl_->publication_stats, before);
 }
@@ -2520,14 +2540,29 @@ DiskUseHistory DiskStore::UseHistory(CheckpointId id) const {
       [&](const auto& e) { return e.manifest_->checkpoint == id; });
   if (it == impl_->entries.end())
     return {};
+  const auto name = DiskFileName(it->file_);
+  auto history = impl_->ReadUseHistory(id, name);
+  if (!history.used_at_seconds) {
+    // Records written before the wall-clock field, or lost to a crash: the
+    // manifest was written once, at publication.
+    std::error_code ec;
+    platform::FileInfo manifest{};
+    if (platform::StatAt(impl_->manifests, name, false, &manifest, ec) &&
+        Regular(manifest))
+      history.used_at_seconds =
+          std::max<std::int64_t>(manifest.modified_ns / 1'000'000'000, 1);
+  }
+  return history;
+}
+DiskUseHistory DiskStore::Impl::ReadUseHistory(CheckpointId id,
+                                               const std::string& name) const {
   std::error_code ec;
-  const Fd file(platform::OpenAt(impl_->uses, DiskFileName(it->file_),
-                                 platform::FileMode::kRead, ec));
+  const Fd file(platform::OpenAt(uses, name, platform::FileMode::kRead, ec));
   platform::FileInfo info{};
-  std::array<std::uint8_t, 40> bytes{};
+  std::array<std::uint8_t, kUseRecordBytes> bytes{};
   if (!platform::FileValid(file.Get()) ||
       !platform::Stat(file.Get(), &info, ec) || !Regular(info) ||
-      (info.size != 16 && info.size != bytes.size()))
+      (info.size != 16 && info.size != 40 && info.size != bytes.size()))
     return {};
   std::size_t offset = 0;
   while (offset < info.size) {
@@ -2553,7 +2588,11 @@ DiskUseHistory DiskStore::UseHistory(CheckpointId id) const {
     return {word(0), 0, {}};
   if (word(16) > 1 || (word(16) && word(24) > word(8)))
     return {};
-  return {word(0), word(8), word(16) ? std::optional(word(24)) : std::nullopt};
+  const auto used_at = info.size == bytes.size() ? word(32) : 0;
+  if (used_at > static_cast<std::uint64_t>(INT64_MAX))
+    return {};
+  return {word(0), word(8), word(16) ? std::optional(word(24)) : std::nullopt,
+          static_cast<std::int64_t>(used_at)};
 }
 std::uint64_t DiskStore::LastUse(CheckpointId id) const {
   return UseHistory(id).last_used;
@@ -2572,7 +2611,7 @@ bool DiskStore::TryRecordUseAt(CheckpointId id, const DiskUseHistory& history,
   if (history.reused_at && *history.reused_at > history.admitted_bytes)
     return false;
   std::unique_lock guard(impl_->mutex, std::try_to_lock);
-  if (!guard.owns_lock() || impl_->recovery_required)
+  if (!guard.owns_lock() || impl_->recovery != Impl::Recovery::kNone)
     return false;
   std::unique_lock index_guard(impl_->index_mutex);
   const auto& entries = impl_->entries;
@@ -2602,19 +2641,23 @@ bool DiskStore::TryRecordUseAt(CheckpointId id, const DiskUseHistory& history,
     const auto after_removal = impl_->stats.managed_bytes -
                                std::min(impl_->stats.managed_bytes, released);
     if (after_removal > impl_->budget_bytes ||
-        impl_->budget_bytes - after_removal < 40)
+        impl_->budget_bytes - after_removal < Impl::kUseRecordBytes)
       return false;
   }
-  std::array<std::uint8_t, 40> bytes{};
-  const std::array<std::uint64_t, 4> words{
+  std::array<std::uint8_t, Impl::kUseRecordBytes> bytes{};
+  const std::array<std::uint64_t, 5> words{
       history.last_used, history.admitted_bytes,
-      history.reused_at.has_value() ? 1U : 0U, history.reused_at.value_or(0)};
+      history.reused_at.has_value() ? 1U : 0U, history.reused_at.value_or(0),
+      static_cast<std::uint64_t>(
+          std::max<std::int64_t>(history.used_at_seconds, 0))};
   for (std::size_t word = 0; word < words.size(); ++word)
     for (unsigned i = 0; i < 8; ++i)
       bytes[word * 8 + i] = words[word] >> (8 * i);
-  const auto checksum = DiskChecksum(std::span(bytes).first(32), id.value);
+  constexpr auto kPayload = Impl::kUseRecordBytes - 8;
+  const auto checksum =
+      DiskChecksum(std::span(bytes).first(kPayload), id.value);
   for (unsigned i = 0; i < 8; ++i)
-    bytes[32 + i] = checksum >> (8 * i);
+    bytes[kPayload + i] = checksum >> (8 * i);
   try {
     // Use history is advisory: unlinking an old record before replacement may
     // lose recency on a crash, but never changes restore eligibility.
@@ -2665,7 +2708,7 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
     gone_claims = UnlinkClaimRefs(*retired.manifest_);
   } catch (...) {
     // The entry left the index but its counts did not all follow.
-    recovery_required = true;
+    recovery = Recovery::kExplicit;
     throw;
   }
   index_guard.unlock();
@@ -2697,7 +2740,8 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   } catch (...) {
     // Both checkpoint identities and freed payload capacity remain uncertain
     // until every deletion has crossed its directory durability barrier.
-    recovery_required = true;
+    if (recovery == Recovery::kNone)
+      recovery = Recovery::kBeforeStream;
     throw;
   }
 }

@@ -33,6 +33,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
             "laguna",
             "loom",
             "minimax_h3",
+            "nemochonk",
             "qwen",
             "qwen38_flash_next",
             "qwen3_asr",
@@ -40,6 +41,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
             "qwen3_tts",
             "qwen4_35b_a3b",
             "qwen_image_21",
+            "yue2",
         ]
         self.assertEqual(names, sorted(expected))
 

@@ -22,8 +22,8 @@ print(reply.choices[0].message.content)
 ```
 
 Gufo ignores API keys. Supported fields behave as documented here; fields Gufo
-can't honor return 400 instead of being silently dropped. The
-[server reference](internal/server.md) lists every field.
+can't honor return 400 instead of being silently dropped. The [server
+reference](internal/server.md) lists every field; [two machines](two-machines.md) can serve one model.
 
 ## Endpoints
 
@@ -118,11 +118,11 @@ results. Send PNG, JPEG or WebP as a data URL or a public HTTPS URL; Gufo
 refuses private and loopback addresses. Arithmetic-coded and lossless JPEG
 files are rejected; see [image inputs](internal/server.md).
 
-All images in a request share 20 MiB of encoded data and 15 seconds of
-downloading, and each can have up to 32 megapixels. There's no fixed number of
-images, but their tokens must fit the context. `detail` (`low`, `high`,
-`original` or `auto`) trades detail for tokens where the model supports it; see
-the model's page.
+All images in a request share 3/4 of `--max-request-bytes` (96 MiB by default,
+at least 20 MiB) and 15 seconds of downloading; each can have up to 20 MiB and
+32 megapixels. There's no fixed number of images, but their tokens must fit the
+context. `detail` (`low`, `high`, `original` or `auto`) trades detail for tokens
+where the model supports it; see the model's page.
 
 ## Embeddings
 
@@ -199,11 +199,12 @@ nothing, into the same exit.
 
 `/metrics` exports llama-server's Prometheus counters: tokens processed and
 generated, cached prompt tokens, speeds, queue depth and speculative
-acceptance. `gufo_request_queue_seconds` and
-`gufo_time_to_first_token_seconds` are histograms of the wait before a session
-admits a request, equal to `queue_ms` in the request log, and of the time to
-the first generated token. `/slots` shows what each session is doing,
-`/props` which model, build and settings are running, and
+acceptance. `gufo_request_queue_seconds` and `gufo_time_to_first_token_seconds`
+are histograms of the wait before a session admits a request, equal to
+`queue_ms` in the request log, and of the time to the first generated token.
+`gufo_slot_*` counters split tokens and prefill and decode seconds by session
+([details](internal/server.md#metrics)). `/slots` shows what each session is
+doing, `/props` which model, build and settings are running, and
 `POST /apply-template` the prompt a chat request becomes.
 See the [GPUStack Grafana setup](../examples/gpustack/README.md) for model dashboards and [troubleshooting](troubleshooting.md) for logs.
 

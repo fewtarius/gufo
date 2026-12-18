@@ -120,7 +120,7 @@ typedef struct GufoCliTranscribeRequest {
   GufoCliBytes language;
   GufoCliBytes prompt;
   GufoCliBytes format;
-  uint64_t max_tokens;
+  GufoCliUnsigned max_tokens;
   uint64_t context;
   uint64_t repeat;
   uint64_t warmup;
@@ -219,9 +219,12 @@ typedef struct GufoCliServeServer {
 /* `gufo serve llm` (`TextServeConfig`). Without
    `max_pending_requests_per_client`, the host uses `max_pending_requests`;
    `cache_ram` is already checked: `off` or a byte count. */
+/* `kind`: 0 LoRA, 1 steering ablation, 2 steering addition
+   (`ext::TextAdapterKind`). */
 typedef struct GufoCliLoraFile {
   GufoCliBytes path;
   float scale;
+  uint8_t kind;
 } GufoCliLoraFile;
 
 typedef struct GufoCliLora {
@@ -264,8 +267,22 @@ typedef struct GufoCliServeLlm {
   GufoCliUnsigned cache_ram_reserve_bytes;
   GufoCliUnsigned cache_disk_bytes;
   GufoCliUnsigned cache_disk_staging_bytes;
+  /* --cache-disk-max-age, already checked, in seconds. */
+  GufoCliUnsigned cache_disk_max_age_seconds;
   bool log_progress;
   GufoCliBytes trace_path;
+  GufoCliUnsigned tp_world_size;
+  GufoCliUnsigned tp_rank;
+  GufoCliBytes tp_bind;
+  GufoCliBytes tp_peer;
+  GufoCliBytes tp_token_file;
+  GufoCliBytes tp_transport;
+  GufoCliBytes tp_rdma_device;
+  GufoCliUnsigned tp_rdma_port;
+  GufoCliUnsigned tp_gid_index;
+  /* Any --tp-* option other than --tp-world-size was given, even with its
+     default value. */
+  bool tp_options_given;
 } GufoCliServeLlm;
 
 /* `gufo serve video`; without `manifest`, the pinned source manifest. */

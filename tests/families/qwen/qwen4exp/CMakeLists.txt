@@ -10,7 +10,8 @@ add_custom_target(qwen4exp_tests)
 
 add_executable(qwen4exp_runner_options_test runner_options_test.cpp)
 target_include_directories(qwen4exp_runner_options_test PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(qwen4exp_runner_options_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+target_link_libraries(qwen4exp_runner_options_test PRIVATE
+  gufo_qwen_qwen4exp_engine_host gufo_mem)
 add_test(NAME qwen4exp.runner_options COMMAND qwen4exp_runner_options_test)
 set_tests_properties(qwen4exp.runner_options PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
@@ -24,6 +25,14 @@ set_tests_properties(qwen4exp.weight_source PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_weight_source_test)
 
+add_executable(qwen4exp_mtp_format_reject_test mtp_format_reject_test.cpp)
+target_include_directories(qwen4exp_mtp_format_reject_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_mtp_format_reject_test PRIVATE gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4exp.mtp_format_reject COMMAND qwen4exp_mtp_format_reject_test)
+set_tests_properties(qwen4exp.mtp_format_reject PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_mtp_format_reject_test)
+
 add_executable(qwen4exp_continuation_layout_test continuation_layout_test.cpp)
 target_include_directories(qwen4exp_continuation_layout_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_continuation_layout_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -31,6 +40,14 @@ add_test(NAME qwen4exp.continuation_layout COMMAND qwen4exp_continuation_layout_
 set_tests_properties(qwen4exp.continuation_layout PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_continuation_layout_test)
+
+add_executable(qwen4exp_image_context_test image_context_test.cpp)
+target_include_directories(qwen4exp_image_context_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_image_context_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.image_context COMMAND qwen4exp_image_context_test)
+set_tests_properties(qwen4exp.image_context PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_image_context_test)
 
 add_executable(qwen4exp_ngram_test ngram_test.cpp)
 target_include_directories(qwen4exp_ngram_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -47,6 +64,14 @@ add_test(NAME qwen4exp.script_extension COMMAND qwen4exp_script_extension_test)
 set_tests_properties(qwen4exp.script_extension PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_script_extension_test)
+
+add_executable(qwen4exp_dflash2_metadata_test dflash2_metadata_test.cpp)
+target_include_directories(qwen4exp_dflash2_metadata_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_dflash2_metadata_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.dflash2_metadata COMMAND qwen4exp_dflash2_metadata_test)
+set_tests_properties(qwen4exp.dflash2_metadata PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_dflash2_metadata_test)
 
 add_executable(qwen4exp_dflash2_policy_test dflash2_policy_test.cpp)
 target_include_directories(qwen4exp_dflash2_policy_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -83,7 +108,7 @@ set_tests_properties(qwen4exp.prompt_lookup PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_prompt_lookup_test)
 
-# TP=2 weight partition and RDMA GID selection (HIP-free).
+# TP=2 weight partition (HIP-free).
 add_executable(qwen4exp_tp_partition_test tp_partition_test.cpp)
 target_include_directories(qwen4exp_tp_partition_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_tp_partition_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -91,14 +116,6 @@ add_test(NAME qwen4exp.tp_partition COMMAND qwen4exp_tp_partition_test)
 set_tests_properties(qwen4exp.tp_partition PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_tp_partition_test)
-
-add_executable(qwen4exp_rdma_gid_test rdma_gid_test.cpp)
-target_include_directories(qwen4exp_rdma_gid_test PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(qwen4exp_rdma_gid_test PRIVATE gufo_qwen_qwen4exp_engine_host)
-add_test(NAME qwen4exp.rdma_gid COMMAND qwen4exp_rdma_gid_test)
-set_tests_properties(qwen4exp.rdma_gid PROPERTIES
-  LABELS "qwen4exp;families;qwen;cpu")
-add_dependencies(qwen4exp_tests qwen4exp_rdma_gid_test)
 
 # The F32 oracle alone, under each model's name (reference_probe).
 set_source_files_properties(reference_probe.cpp PROPERTIES COMPILE_OPTIONS "-O2")
@@ -223,6 +240,14 @@ set_tests_properties(qwen4exp.routed_wmma_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 add_dependencies(qwen4exp_tests qwen4exp_routed_wmma_ops_test)
 
+add_executable(qwen4exp_routed_vec_ops_test routed_vec_ops_test.cpp)
+target_include_directories(qwen4exp_routed_vec_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_routed_vec_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.routed_vec_ops COMMAND qwen4exp_routed_vec_ops_test)
+set_tests_properties(qwen4exp.routed_vec_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
+add_dependencies(qwen4exp_tests qwen4exp_routed_vec_ops_test)
+
 add_executable(qwen4exp_select_ops_test select_ops_test.cpp)
 target_include_directories(qwen4exp_select_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_select_ops_test PRIVATE qwen4exp_test_hip)
@@ -287,6 +312,9 @@ target_link_libraries(qwen4exp_dflash2_gemv_bench PRIVATE qwen4exp_test_hip)
 add_executable(qwen4exp_hc_mix_bench EXCLUDE_FROM_ALL hc_mix_bench.cpp)
 target_link_libraries(qwen4exp_hc_mix_bench PRIVATE qwen4exp_test_hip)
 
+add_executable(qwen4exp_gdn_bench EXCLUDE_FROM_ALL gdn_bench.cpp)
+target_link_libraries(qwen4exp_gdn_bench PRIVATE qwen4exp_test_hip)
+
 add_executable(qwen4exp_attn_bench EXCLUDE_FROM_ALL attn_bench.cpp)
 target_link_libraries(qwen4exp_attn_bench PRIVATE qwen4exp_test_hip)
 
@@ -308,6 +336,18 @@ if (TARGET gufo_qwen38_flash_next_hip)
     "QWEN4EXP_PROBE_MODEL_NS=gufo::models::qwen38_flash_next")
   target_link_libraries(qwen38_flash_next_gpu_probe PRIVATE
     gufo_qwen_qwen4exp_reference gufo_qwen38_flash_next_hip qwen4exp_test_hip)
+endif()
+
+# Two ranks of Flash-Next over RDMA against one host (tp_probe.cpp). It
+# pairs over the authenticated TP=2 link, which is Linux only.
+if (TARGET gufo_qwen38_flash_next_hip AND NOT WIN32)
+  add_executable(qwen38_flash_next_tp_probe EXCLUDE_FROM_ALL tp_probe.cpp)
+  target_compile_definitions(qwen38_flash_next_tp_probe PRIVATE
+    "QWEN4EXP_TEST_MODEL_OPS=\"src/models/qwen38_flash_next/kernels/rocm/model_ops.hpp\""
+    "QWEN4EXP_TEST_MODEL_TRAITS=\"src/models/qwen38_flash_next/traits.hpp\""
+    "QWEN4EXP_TEST_MODEL_NS=gufo::models::qwen38_flash_next")
+  target_link_libraries(qwen38_flash_next_tp_probe PRIVATE
+    gufo_qwen38_flash_next_hip qwen4exp_test_hip gufo_tp_control)
 endif()
 
 # CTest reads QWEN38_FLASH_NEXT_MODEL and QWEN38_FLASH_NEXT_MTP_MODEL.

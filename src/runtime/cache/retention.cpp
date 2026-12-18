@@ -38,7 +38,9 @@ std::size_t GridLimit(std::size_t ram_bytes, std::size_t private_bytes) {
 std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
                                            const Slot& slot,
                                            const CapturePlanRequest& r) {
-  if (r.reused > r.prompt || r.stable > r.prompt || r.common > r.prompt)
+  if (r.reused > r.prompt || r.stable > r.prompt || r.common > r.prompt ||
+      std::ranges::any_of(r.branch_points,
+                          [&](Rows position) { return position > r.prompt; }))
     throw std::invalid_argument("capture boundary outside prompt");
   const auto passes = adapter.PlanPrefill(slot, r.reused, r.prompt);
   Rows previous = r.reused;
@@ -72,15 +74,41 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
   add(r.stable, CheckpointPurpose::kPrompt, true);
   add(r.prompt, CheckpointPurpose::kPrompt, true);
   if (r.grid && r.prompt) {
+    const bool on_passes = adapter.GetCapabilities().grid_on_pass_ends;
+    // Where an on-pass grid capture may end: each pass end, and halfway
+    // through a long pass, where one extra epoch keeps re-prefill after an
+    // edit short.
+    std::vector<Rows> stops;
+    if (on_passes) {
+      Rows start = r.reused;
+      for (const auto end : passes) {
+        const Rows half = (start + (end - start) / 2) / 2048 * 2048;
+        if (half > start && half - start >= 4096 && end - half >= 4096)
+          stops.push_back(half);
+        stops.push_back(end);
+        start = end;
+      }
+    }
+    const auto& ends = on_passes ? stops : passes;
     const Rows grid = (r.prompt - 1) / 2048;
     const Rows count = std::min<Rows>(grid, 4);
     std::size_t planned = 0;
+    Rows snapped = 0;
     for (Rows i = 1; i <= count && planned < r.grid_limit; ++i) {
       Rows position = (grid / count * i + grid % count * i / count) * 2048;
-      auto pass = std::ranges::upper_bound(passes, position);
-      if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
+      auto pass = std::ranges::upper_bound(ends, position);
+      if (pass != ends.begin() &&
+          (on_passes || position - *std::prev(pass) <= 128) &&
           *std::prev(pass) > r.reused && *std::prev(pass) - r.reused >= 2048)
         position = *std::prev(pass);
+      else if (on_passes)
+        continue;
+      else if (!std::ranges::binary_search(passes, position))
+        position = adapter.OptionalCaptureBoundary(slot, position, r.prompt);
+      // Grid points that snap to one stop plan it once.
+      if (on_passes && position == snapped)
+        continue;
+      snapped = position;
       if (position > r.reused && position - r.reused >= 2048 &&
           r.prompt - position > 128) {
         add(position, CheckpointPurpose::kGrid, false);
@@ -88,9 +116,11 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
       }
     }
   }
-  if (r.learn && r.common >= r.reused && r.common - r.reused >= 512 &&
-      r.prompt - r.common > 64) {
-    Rows position = r.common;
+  const auto learned = [&](Rows position) {
+    if (!std::ranges::binary_search(passes, position))
+      position = adapter.OptionalCaptureBoundary(slot, position, r.prompt);
+    if (position < r.reused || position - r.reused < 512)
+      return;
     Rows planned = 0;
     for (const auto& c : result)
       if (c.boundary > r.reused && c.boundary <= position)
@@ -98,7 +128,12 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
     if (planned && position - planned <= 64)
       position = planned;
     add(position, CheckpointPurpose::kLearned, false);
-  }
+  };
+  for (const auto position : r.branch_points)
+    if (position < r.prompt)
+      learned(position);
+  if (r.learn && r.common >= r.reused && r.prompt - r.common > 64)
+    learned(r.common);
   std::ranges::sort(result, {}, &CaptureCandidate::boundary);
   return result;
 }

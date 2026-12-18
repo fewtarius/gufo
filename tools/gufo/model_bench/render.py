@@ -475,18 +475,24 @@ def render_document(config: BenchConfig, document: str, only: set[str] | None = 
     known = {t.id: t for t in config.tables()}
     rendered: list[str] = []
 
+    from .tp2 import TABLES as TP2_TABLES, render_table as render_tp2
+
     def replace(match: re.Match[str]) -> str:
         # A marker may name an artifact subdirectory, so one page can carry the
         # same table measured on more than one device: bench:single-ar@flip.
         raw = match.group("id")
         table_id, _, subdir = raw.partition("@")
-        if table_id not in known or (only and raw not in only and table_id not in only):
+        if (table_id not in known and table_id not in TP2_TABLES) or (
+                only and raw not in only and table_id not in only):
             return match.group(0)
         saved = config.artifacts_override
         if subdir:
             config.artifacts_override = config.model_dir / subdir
         try:
-            body = render_table(config, known[table_id], existing.get(raw))
+            if table_id in TP2_TABLES:
+                body = render_tp2(config, table_id)
+            else:
+                body = render_table(config, known[table_id], existing.get(raw))
         finally:
             config.artifacts_override = saved
         rendered.append(raw)

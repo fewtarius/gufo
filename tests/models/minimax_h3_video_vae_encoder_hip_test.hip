@@ -16,9 +16,9 @@
 
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/platform/crypto/sha256.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
 #include "src/models/minimax_h3/video_vae_encoder.hpp"
+#include "src/platform/crypto/sha256.hpp"
 
 namespace {
 

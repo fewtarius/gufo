@@ -51,8 +51,6 @@ namespace {
                                        : QwenGpuArena::kMoeScratchRows;
 }
 
-constexpr std::size_t kMaxTargetLayerTaps = 5;
-
 /// What an arena's own runtime objects cost the device pool.
 ///
 /// Every arena creates a stream, a hipBLAS handle and a hipBLASLt handle, and
@@ -588,7 +586,11 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   }
 
   auto& state = usage.request_state_bytes;
-  CheckedAdd(KvBytes(config, max_context, policy), &state);
+  const auto declaration = DeclareState(config, max_context, policy);
+  const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  CheckedAdd(declaration.ContextBytes(count), &state);
+  CheckedAdd(declaration.Bytes(LoraScratchId(config), count), &scratch);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;
@@ -602,9 +604,12 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   gufo::mem::StateDeclaration state(kKvTileRows);
   const std::size_t planes =
       CheckedMultiply(2, config.FullAttentionLayerCount());
-  // A purely recurrent model has no K/V plane to declare.
-  if (planes == 0)
+  // A purely recurrent model has no K/V plane to declare: its first buffer
+  // is the fixed LoRA scratch.
+  if (planes == 0) {
+    (void)state.Fixed(kLoraScratchBytes);
     return state;
+  }
   // The canonical FP16 and q8_0 planes are token-major: one segment per
   // plane, and a row holds the whole K/V width in its storage format. The
   // FP32 reference plane is head-major.
@@ -625,6 +630,7 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   const auto& shape = state.buffer(0).shape;
   (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
                         shape.row_bytes);
+  (void)state.Fixed(kLoraScratchBytes);
   return state;
 }
 
@@ -1085,16 +1091,19 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (!state_)
       throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
     account_ = state_->account();
-    // A purely recurrent model declares no K/V plane, so there is no region
-    // to own and nothing to grow. Its cache pointer stays null.
+    // A purely recurrent model declares no K/V plane: its first buffer is
+    // fixed scratch, which has no region and no account, so the cache
+    // pointers stay null and there is nothing to grow.
     if (account_ != nullptr) {
       kv_region_ = state_->region(0);
-      if (policy_.UsesFp16AttentionKv())
-        d_attention_kv_f16 = kv_region_->data();
-      else if (policy_.UsesQ8AttentionKv())
-        d_attention_kv_q8 = kv_region_->data();
-      else
-        d_kv_cache = static_cast<float*>(kv_region_->data());
+      if (kv_region_ != nullptr) {
+        if (policy_.UsesFp16AttentionKv())
+          d_attention_kv_f16 = kv_region_->data();
+        else if (policy_.UsesQ8AttentionKv())
+          d_attention_kv_q8 = kv_region_->data();
+        else
+          d_kv_cache = static_cast<float*>(kv_region_->data());
+      }
     }
 
     const std::size_t total_conv =

@@ -162,6 +162,10 @@ public:
     std::size_t processed_prompt_tokens{0};
     std::size_t generated_tokens{0};
     std::size_t remaining_tokens{0};
+    /// Timed prefill and decode work of the current request so far, as
+    /// counted by the session's `/metrics` series.
+    double prefill_ms{0.0};
+    double decode_ms{0.0};
   };
 
   enum class FinishReason : std::uint8_t {
@@ -303,6 +307,10 @@ public:
         return std::nullopt;
       return std::string(ext::BuiltinToolDialectId(*format));
     }
+    /// The model writes Qwen tool values without framing newlines (its
+    /// runner's ToolGrammarSyntax spells `<parameter=K>V</parameter>`), so
+    /// the response parsers keep every byte of a value.
+    [[nodiscard]] virtual bool QwenVerbatimValues() const { return false; }
     /// Reasoning delimiters the response parsers use for this admitted
     /// request. Backends without this metadata retain `<think>`/`</think>`.
     [[nodiscard]] virtual ReasoningMarkup ReasoningDelimiters() const {

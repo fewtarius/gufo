@@ -845,10 +845,12 @@ int Check(std::string_view name, const fs::path& base) {
   return Compare(name, before.transcript, after.transcript);
 }
 
-#define SCENARIO(Name)                                  \
-  template<class Api>                                   \
-  struct Name##Scenario {                               \
-    void operator()(Run<Api>& run) const { Name(run); } \
+#define SCENARIO(Name)                     \
+  template<class Api>                      \
+  struct Name##Scenario {                  \
+    void operator()(Run<Api>& run) const { \
+      Name(run);                           \
+    }                                      \
   };
 SCENARIO(Admission)
 SCENARIO(Lifecycle)

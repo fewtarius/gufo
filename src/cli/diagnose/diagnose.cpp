@@ -1,5 +1,6 @@
 #include "src/cli/diagnose/diagnose.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -13,6 +14,7 @@
 
 #include "src/cli/extension_diagnostics.hpp"
 #include "src/platform/npu/npu.hpp"
+#include "src/platform/os/rdma.hpp"
 #include "src/runtime/diagnostics/allocation_benchmark.hpp"
 #include "src/runtime/diagnostics/artifact_validator.hpp"
 #include "src/runtime/diagnostics/bandwidth.hpp"
@@ -64,6 +66,79 @@ std::string FormatGib(std::uint64_t bytes) {
   out << std::fixed << std::setprecision(1)
       << static_cast<double>(bytes) / static_cast<double>(1ull << 30);
   return out.str();
+}
+
+std::string_view LinkLayerName(platform::rdma::LinkLayer layer) {
+  switch (layer) {
+    case platform::rdma::LinkLayer::kInfiniBand:
+      return "infiniband";
+    case platform::rdma::LinkLayer::kEthernet:
+      return "ethernet";
+    default:
+      return "unspecified";
+  }
+}
+
+/// One line per port: state, MTU, link layer and GIDs by type.
+std::string DescribePort(const platform::rdma::PortInfo& port) {
+  int roce_v2 = 0;
+  for (const auto& gid : port.gids) {
+    roce_v2 += gid.type == platform::rdma::GidType::kRoceV2 ? 1 : 0;
+  }
+  std::string text =
+      std::string(port.active ? "active" : "down") + ", mtu " +
+      (port.mtu >= 1 && port.mtu <= 5 ? std::to_string(128U << port.mtu)
+                                      : std::string("unknown")) +
+      ", " + std::string(LinkLayerName(port.link_layer)) + ", " +
+      std::to_string(port.gids.size()) + " GIDs";
+  if (roce_v2 != 0) {
+    text += " (" + std::to_string(roce_v2) + " RoCE v2)";
+  }
+  return text;
+}
+
+void AddRdmaCheck(diagnostics::DiagnosticReport& report) {
+  diagnostics::DiagnosticCheck check;
+  check.name = "rdma";
+  std::string error;
+  std::vector<platform::rdma::DeviceInfo> devices;
+  if (!platform::rdma::Available(&error)) {
+    check.status = diagnostics::DiagnosticStatus::kWarn;
+    // The leaf's reason names what is missing (rdma-core on Linux).
+    check.message = "TP=2 cannot use RDMA: " + error;
+  } else if (!platform::rdma::ListDevices(&devices, &error)) {
+    check.status = diagnostics::DiagnosticStatus::kWarn;
+    check.message =
+        "libibverbs loads, but the RDMA device list cannot be read: " + error;
+  } else {
+    check.status = diagnostics::DiagnosticStatus::kPass;
+    check.details["devices"] = std::to_string(devices.size());
+    std::size_t active = 0;
+    std::size_t failed = 0;
+    for (const auto& device : devices) {
+      if (!device.error.empty()) {
+        ++failed;
+        check.details[device.name] = device.error;
+      }
+      for (const auto& port : device.ports) {
+        active += port.active ? 1 : 0;
+        check.details[device.name + ":" + std::to_string(port.number)] =
+            DescribePort(port);
+      }
+    }
+    check.message =
+        devices.empty()
+            ? "libibverbs loads; no RDMA device (only TP=2 over RDMA needs one)"
+            : "libibverbs loads; " + std::to_string(devices.size()) +
+                  " RDMA device(s), " + std::to_string(active) +
+                  " active port(s)";
+    if (failed != 0) {
+      check.status = diagnostics::DiagnosticStatus::kWarn;
+      check.message += "; " + std::to_string(failed) +
+                       " cannot be opened (check /dev/infiniband permissions)";
+    }
+  }
+  report.AddCheck(std::move(check));
 }
 
 }  // namespace
@@ -130,6 +205,12 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     mem_check.details["availableBytes"] =
         std::to_string(inventory.memory.available_bytes);
     mem_check.details["memoryType"] = inventory.memory.memory_type;
+    // Under a container limit the host's RAM and the limit differ; both
+    // matter: the GTT limit is the host's, the RAM cache's room the limit's.
+    if (inventory.memory.cgroup_limit_bytes != 0) {
+      mem_check.details["cgroupLimitBytes"] =
+          std::to_string(inventory.memory.cgroup_limit_bytes);
+    }
     report.AddCheck(std::move(mem_check));
   }
 
@@ -197,8 +278,25 @@ diagnostics::DiagnosticReport CollectDiagnostics(
       gtt_check.details["totalBytes"] = std::to_string(gtt.total_bytes);
       gtt_check.details["usedBytes"] = std::to_string(gtt.used_bytes);
       gtt_check.details["recommendedBytes"] = std::to_string(recommended);
-      if (diagnostics::GttBelowRecommended(gtt.total_bytes,
-                                           inventory.memory.total_bytes)) {
+      if (gtt.vram_total_bytes != 0)
+        gtt_check.details["vramBytes"] = std::to_string(gtt.vram_total_bytes);
+      // A BIOS reserve is missing from RAM, so a GTT derived from RAM would
+      // stay small: the reserve is the setting to change first (#2105). Only
+      // an RDNA 3.5 APU's VRAM is such a reserve; a discrete card's is its
+      // own memory.
+      if (gufo::hip::IsRdna35(inventory.gpu.architecture) &&
+          diagnostics::CarveOutAboveMinimum(gtt.vram_total_bytes)) {
+        gtt_check.status = diagnostics::DiagnosticStatus::kWarn;
+        gtt_check.message =
+            "The BIOS reserves " + FormatGib(gtt.vram_total_bytes) +
+            " GiB as GPU memory, leaving " +
+            FormatGib(inventory.memory.total_bytes) +
+            " GiB of RAM and a GTT limit of " + FormatGib(gtt.total_bytes) +
+            " GiB; set the UMA frame buffer to its 512 MiB minimum, then "
+            "rerun gufo diagnose for the amdgpu.gttsize to boot with (see "
+            "docs/install.md)";
+      } else if (diagnostics::GttBelowRecommended(
+                     gtt.total_bytes, inventory.memory.total_bytes)) {
         const auto recommended_mib = recommended >> 20;
         gtt_check.status = diagnostics::DiagnosticStatus::kWarn;
         gtt_check.message =
@@ -248,7 +346,14 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     report.AddCheck(std::move(check));
   }
 
-  // 5. Toolchain Check
+  // 5. RDMA Check: libibverbs and the verbs devices a TP=2 link over RDMA
+  // uses. Only that link needs them; a library that cannot load is a
+  // warning, so a TP=2 user learns why before the pair fails to connect.
+  if (section == "all" || section == "rdma" || section == "inventory") {
+    AddRdmaCheck(report);
+  }
+
+  // 6. Toolchain Check
   if (section == "all" || section == "inventory") {
     diagnostics::DiagnosticCheck check;
     check.name = "toolchain";
@@ -277,7 +382,8 @@ int RunDiagnose(const DiagnoseOptions& options) {
   const std::string& section = options.section;
 
   if (section != "all" && section != "inventory" && section != "platform" &&
-      section != "gpu" && section != "npu" && section != "extensions") {
+      section != "gpu" && section != "npu" && section != "rdma" &&
+      section != "extensions") {
     std::cerr << "Error: unknown diagnostic section '" << section << "'\n";
     return 2;
   }

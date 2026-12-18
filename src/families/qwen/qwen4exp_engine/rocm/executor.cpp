@@ -306,6 +306,8 @@ Session::~Session() {
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
+  lora_.reset();
+  retired_lora_.reset();
   state_.reset();
 }
 
@@ -618,6 +620,10 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(attn_batch_table_);
+  (void)hipFree(attn_batch_partials_);
+  (void)hipFree(attn_batch_lists_);
+  (void)hipFree(attn_batch_counts_);
   (void)hipFree(hook_park_);
   (void)hipFree(wide_controls_);
   for (float* p : wide_allocations_)
@@ -636,7 +642,7 @@ Executor::~Executor() {
     (void)hipEventDestroy(counts_ready_);
   }
   for (hipEvent_t event :
-       {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
+       {side_start_, side_done_, prefetch_fork_, prefetch_done_, step_fork_}) {
     if (event != nullptr)
       (void)hipEventDestroy(event);
   }
@@ -644,6 +650,8 @@ Executor::~Executor() {
     (void)hipStreamDestroy(side_stream_);
   if (prefetch_stream_ != nullptr)
     (void)hipStreamDestroy(prefetch_stream_);
+  if (step_stream_ != nullptr)
+    (void)hipStreamDestroy(step_stream_);
   if (beside_stream_ != nullptr)
     (void)hipStreamDestroy(beside_stream_);
   if (stream_ != nullptr) {
@@ -659,6 +667,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "executor needs an operator table");
     return nullptr;
   }
+  if (model.tp_world_size() > 1 &&
+      (!options.all_reduce || !options.start_reduce || !options.finish_reduce ||
+       !options.reduce_status)) {
+    AssignError(error_msg, "a split model needs a TP all-reduce");
+    return nullptr;
+  }
+  if (model.tp_world_size() > 1 && options.dflash2_layers[0] != 0) {
+    AssignError(error_msg, "TP=2 runs without a DFlash2 drafter");
+    return nullptr;
+  }
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
   e->ngram_ = ngram;
@@ -668,7 +686,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.narrow_batch == 0
           ? e->options_.max_batch
           : std::min(options.narrow_batch, e->options_.max_batch);
-  if (e->narrow_batch_ < e->options_.max_batch) {
+  if (model.tp_world_size() > 1) {
+    e->options_.max_batch =
+        std::min(e->options_.max_batch, 2 * e->narrow_batch_);
+  } else if (e->narrow_batch_ < e->options_.max_batch) {
     // Wide passes run on their own scratch, mapped only while they run
     // (#952), at the narrowest of several widths that fits. Without demand
     // mapping, every pass is narrow.
@@ -732,6 +753,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
              "prefetch fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
              "prefetch join event", error_msg) ||
+      !Check(hipStreamCreate(&e->step_stream_), "step prefetch stream",
+             error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->step_fork_, hipEventDisableTiming),
+             "step prefetch event", error_msg) ||
       !Check(hipStreamCreateWithFlags(&e->beside_stream_, hipStreamNonBlocking),
              "parked session stream", error_msg)) {
     return nullptr;
@@ -794,6 +819,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                 static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
+  s.head_q8 = Alloc<std::uint8_t>(
+      a,
+      qwen4exp_mmq_q8_1_bytes(qwen4exp_mmq_q6_K_head_rows(),
+                              static_cast<int>(model.max_q8_cols())),
+      error_msg);
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
         a,
@@ -801,16 +831,43 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                 static_cast<int>(k)),
         error_msg);
   };
-  s.xn_q8_1 = q8_1(hc_dim);
-  s.lo_q8_1 = q8_1(c.hc_low_rank);
+  // The fused mixer's rows (kFusedMixerRows).
+  const auto mixer_q8_1 = [&](std::size_t k) {
+    return Alloc<std::uint8_t>(
+        a,
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kFusedMixerRows),
+                                static_cast<int>(k)),
+        error_msg);
+  };
+  s.xn_q8_1 = mixer_q8_1(hc_dim);
+  s.lo_q8_1 = mixer_q8_1(c.hc_low_rank);
   s.mixed_q8_1 = q8_1(hidden);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
   e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
+  // One per request of a decode batch (GatedDeltaNetBatch, up to eight).
+  e->gdn_batch_fused_state_ =
+      Alloc<std::uint8_t>(a, 8 * GdnFusedStateBytes(), error_msg);
   e->router_fused_state_ =
       Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
+  e->router_batch_state_ =
+      Alloc<std::uint8_t>(a, RouterBatchStateBytes(), error_msg);
+  {
+    // moe_route.hpp: two counters and two lists of MoeBatchGroup (18 ints)
+    // per slot; the order is sorted ids, slot of rank, and the runs.
+    const std::size_t slots = std::size_t{kRouteRows} * c.num_experts_used;
+    e->route_groups_ = Alloc<std::int32_t>(a, 2 + 2 * slots * 18, error_msg);
+    e->route_order_ = Alloc<std::int32_t>(a, 3 * slots + 1, error_msg);
+    e->moe_side_q8_bytes_ =
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kRouteRows + kVecBatch),
+                                static_cast<int>(model.max_q8_cols()));
+    e->moe_side_q8_ = Alloc<std::uint8_t>(a, e->moe_side_q8_bytes_, error_msg);
+  }
+  if (c.ple_layer >= 0)
+    e->ple_emb_dev_ = Alloc<float>(
+        a, std::size_t{kRouteRows} * c.PleEmbeddingDim(), error_msg);
   e->moe_down_q8_state_ = Alloc<std::uint32_t>(
       a, std::size_t{32} * (kMoeDownQ8Rows / 32), error_msg);
   e->indexer_fused_state_ =
@@ -862,6 +919,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
+  // Hooks and DFlash2 captures read every layer of one batch: such a model
+  // keeps passes of one narrow batch.
+  namespace qwen4exp_ext = ext::qwen::qwen4exp;
+  const bool whole_passes =
+      e->dflash2() ||
+      (options.stage_hooks &
+       (qwen4exp_ext::kPromptLayers | qwen4exp_ext::kReduceOutputs)) != 0;
+  if (model.tp_world_size() > 1 && !whole_passes) {
+    Scratch& pair = e->pair_.scratch;
+    pair.tokens = Alloc<std::int32_t>(a, Tn, error_msg);
+    pair.res = f32(Tn * hc_dim);
+    if (s.res16 != nullptr)
+      pair.res16 = Alloc<std::uint16_t>(a, Tn * hc_dim, error_msg);
+    pair.inject = f32(Tn * c.hc_count * HcInjectParts(hidden));
+    pair.block_out = f32(Tn * hidden);
+    e->pair_.control = Alloc<Session::Control>(a, 1, error_msg);
+  }
   // A prefill pass's head also takes its checkpoints' last rows.
   s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
   {
@@ -869,7 +943,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     void* tokens = nullptr;
     void* logits = nullptr;
     if (!Check(
-            e->host_allocations_.Allocate(&control, sizeof(Session::Control)),
+            // The second one is for the second batch of ForwardPair.
+            e->host_allocations_.Allocate(&control,
+                                          2 * sizeof(Session::Control)),
             "pinned control buffer", error_msg) ||
         !Check(e->host_allocations_.Allocate(&tokens, T * sizeof(std::int32_t)),
                "pinned token buffer", error_msg) ||
@@ -987,8 +1063,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     static fn::Stages gguf_stages;
     e->stages_ = options.stages != nullptr ? options.stages : &gguf_stages;
     // An extension's stages may read the recurrent state themselves.
-    e->lazy_rollback_ = options.stages == nullptr ||
-                        typeid(*options.stages) == typeid(fn::Stages);
+    e->default_stages_ = options.stages == nullptr ||
+                         typeid(*options.stages) == typeid(fn::Stages);
+    e->lazy_rollback_ = e->default_stages_;
     e->stage_impl_.executor = e.get();
     const auto& layers = model.layers();
     e->stage_layers_.reserve(layers.size());
@@ -1013,13 +1090,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (!e->stages_->Attach({e->stage_scratch_, bytes, e->stream_, limits},
                             error_msg))
       return nullptr;
-    const std::uint32_t hooks = e->stages_->Hooks();
+    const std::uint32_t hooks = options.stage_hooks;
     e->prompt_layer_hook_ = (hooks & fn::kPromptLayers) != 0;
     e->allow_decode_graphs_ = (hooks & fn::kNoDecodeGraphs) == 0;
     e->allow_decode_overlap_ = (hooks & fn::kNoDecodeOverlap) == 0;
     e->reduce_output_hook_ = (hooks & fn::kReduceOutputs) != 0;
     if (e->prompt_layer_hook_)
       e->prompt_layers_ = layers;
+  }
+  // A TP pass queues host work for every exchange (QueuePartial), which a
+  // replayed graph would skip, and the two ranks would time their own
+  // decode layouts; TP=2 keeps the serial, eager dispatch.
+  if (model.tp_world_size() > 1) {
+    e->allow_decode_graphs_ = false;
+    e->allow_decode_overlap_ = false;
   }
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
@@ -1055,6 +1139,24 @@ std::optional<std::uint32_t> Executor::LoraAt(const DeviceLayer& l,
   if (pass_lora_->sites[site].empty())
     return std::nullopt;
   return site;
+}
+
+void Executor::SteerOutput(const DeviceLayer& l, float* out, std::uint32_t rows,
+                           bool moe) const {
+  if (pass_lora_ == nullptr || !pass_lora_->Steering())
+    return;
+  const auto layer = LayerHandle(l).index();
+  const bool draft = layer == ext::qwen::qwen4exp::Layer::kMtp;
+  if (fuse_steer_ && out == s_.block_out) {
+    // The combine that reads this write applies its term.
+    steer_ = draft ? hip::SteeringTerm{}
+                   : pass_lora_->SoleSteer(SteerSite(layer, moe));
+    return;
+  }
+  if (draft)
+    return;
+  pass_lora_->Steer(SteerSite(layer, moe), out, {rows, 0, config().hidden_size},
+                    stream_);
 }
 
 ext::qwen::qwen4exp::StageContext Executor::StageCtx(
@@ -1118,7 +1220,9 @@ bool Executor::CarveRowScratch(
     return static_cast<std::int32_t*>(bytes(n * sizeof(std::int32_t)));
   };
   s.tokens = i32(T);
-  s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
+  // Room for rows padded by kHalfRowPad (HalfRowsGemm).
+  s.x_half =
+      bytes(T * (model.max_half_cols() + kHalfRowPad) * sizeof(std::uint16_t));
   s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
   s.res = f32(T * hc_dim);
   s.res16 = options_.bf16_prefill_residual
@@ -1225,7 +1329,7 @@ bool Executor::CarveRowScratch(
 
 bool Executor::AcquireWidePasses(std::size_t rows) const {
   if (!scratch_arena_)
-    return false;
+    return pair_.scratch.res != nullptr;
   const auto fits =
       std::lower_bound(wide_set_rows_.begin(), wide_set_rows_.end(),
                        std::min<std::size_t>(rows, options_.max_batch));
@@ -1277,11 +1381,9 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
-  // Only Q8_0 shared experts overlap (see Moe).
-  if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
-        return l.shexp_gate.type == GgmlType::kQ8_0 &&
-               l.shexp_up.type == GgmlType::kQ8_0 &&
-               l.shexp_down.type == GgmlType::kQ8_0;
+  // Only some shared experts overlap (SharedExpertOverlaps).
+  if (std::none_of(layers.begin(), layers.end(), [this](const DeviceLayer& l) {
+        return SharedExpertOverlaps(l, 1);
       }))
     return true;
   // One decode row through every layer: the weights stream from memory as
@@ -1389,6 +1491,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   if (layout.ple_history)
     s->ple_history_ = state.data<float>(*layout.ple_history);
   s->control_ = state.data<Session::Control>(layout.control);
+  if (layout.lora_scratch)
+    s->lora_scratch_ = {state.data<float>(*layout.lora_scratch),
+                        hip::kLoraScratchFloats};
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
@@ -1548,6 +1653,9 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   DeviceTensor table = model_->draft_source();
   table.data = session.mtp_.draft_rows;
   table.rows = model_->draft_table_rows();
+  // Other rows than the source's: never its 12.25-bit copy.
+  table.c12 = nullptr;
+  table.c12_side = nullptr;
   return table;
 }
 
@@ -1566,6 +1674,8 @@ bool Executor::DraftTableLogits(const Session& session, const float* x,
         rows.data = extension.rows + std::size_t{first} * extension.row_bytes;
         rows.type = extension.type;
         rows.rows = count;
+        rows.c12 = nullptr;
+        rows.c12_side = nullptr;
         if (!Dense(rows, x, out, 1, error_msg))
           return false;
         out += count;
@@ -1598,6 +1708,32 @@ bool Executor::DraftLogits(const Session& session, const float* x,
     return false;
   }
   return DraftTableLogits(session, x, logits + prefix.rows, error_msg);
+}
+
+bool Executor::DraftSketchLogits(const float* x, std::uint32_t rows,
+                                 float* logits, bool* sketched,
+                                 std::string* error_msg) const {
+  *sketched = false;
+  const auto& prefix = model_->draft_output();
+  const auto& sketch = model_->draft_sketch();
+  if (sketch.codes == nullptr || prefix.type != GgmlType::kQ4_K ||
+      prefix.format_state != nullptr || prefix.cols != 2048 || rows == 0 ||
+      rows + 2 >
+          static_cast<std::uint32_t>(qwen4exp_mmq_q4_K_sketch_counters()))
+    return true;
+  Q8Input q;
+  if (!Quantize(x, rows, prefix.cols, &q, error_msg))
+    return false;
+  if (qwen4exp_mmq_q4_K_sketch_rows_preq(
+          sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
+          logits, sketch.counters, static_cast<int>(prefix.rows),
+          static_cast<int>(rows), static_cast<int>(prefix.cols),
+          static_cast<int>(prefix.rows), kDraftSketchMargin, stream_) != 0) {
+    AssignError(error_msg, "Q4_K draft head sketch failed");
+    return false;
+  }
+  *sketched = true;
+  return true;
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
@@ -1867,6 +2003,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.ple_history = state.Fixed(std::size_t{c.PleConvHistory()} *
                                      c.HcDim() * sizeof(float));
   layout.control = state.Fixed(sizeof(Session::Control));
+  if (options_.text_lora)
+    layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
   if (mode == core::SessionMode::kSpeculative) {
     // Wide copy verification keeps every verified trunk hidden row for the
     // draft catch-up (target_hidden); h is the draft block's own row.

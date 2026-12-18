@@ -32,6 +32,7 @@
 
 namespace {
 
+using gufo::crypto::Sha256FileHex;
 using gufo::minimax_h3::AudioVaeDecoder;
 using gufo::minimax_h3::AudioVaeTelemetry;
 using gufo::minimax_h3::AudioWaveform;
@@ -439,7 +440,7 @@ int RealTest() {
         Required(entry, "bytes").AsUint64()) {
       Fail("AudioVAE oracle size differs for " + std::string(name));
     }
-    if (gufo::crypto::Sha256FileHex(golden / name) != Required(entry, "sha256").AsString()) {
+    if (Sha256FileHex(golden / name) != Required(entry, "sha256").AsString()) {
       Fail("AudioVAE oracle hash differs for " + std::string(name));
     }
   }

@@ -4,8 +4,8 @@
 // and (x/255 - 0.5)/0.5 normalization) against the shipped processor.
 // Skips with 77 when the external checkpoint or fixture is absent.
 
-#include <cmath>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -21,8 +21,8 @@
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/platform/crypto/sha256.hpp"
 #include "src/models/minimax_h3/vision_tower.hpp"
+#include "src/platform/crypto/sha256.hpp"
 
 namespace {
 
@@ -154,7 +154,8 @@ int main() {
     const h3::json::Value image = RequireField(fixture, "image");
     width = static_cast<int>(image.Find("width")->AsInt64());
     height = static_cast<int>(image.Find("height")->AsInt64());
-    CHECK(gufo::crypto::Sha256FileHex(directory / RequireField(image, "path").AsString()) ==
+    CHECK(gufo::crypto::Sha256FileHex(directory /
+                                      RequireField(image, "path").AsString()) ==
           RequireField(image, "sha256").AsString());
     rgb = [&] {
       const std::vector<std::uint8_t> bytes =

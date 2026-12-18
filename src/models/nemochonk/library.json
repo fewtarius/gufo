@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "target": "gufo_nemochonk",
+  "kind": "static",
+  "purpose": "NemoChonk Nano (Mistral 5 Nano) host tier: tekken tokenizer, V15 chat format and tool dialect under its gfx1151 runtime gufo_nemochonk_text.",
+  "consumers": [],
+  "checks": []
+}

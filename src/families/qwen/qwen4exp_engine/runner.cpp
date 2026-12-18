@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,10 +26,12 @@
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
 #include "gufo/ext/sha256.hpp"
+#include "src/ext/text_tp.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_adapter.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
+#include "src/families/qwen/qwen4exp_engine/image_context.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
@@ -42,6 +46,9 @@
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/image_cache.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/runtime/constraint/constraint_error.hpp"
+#include "src/runtime/distributed/pair_communicator.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -50,6 +57,19 @@ using namespace gufo::ext;
 
 using Qwen4expModel = models::qwen4exp::Model;
 using Qwen4expSession = models::qwen4exp::Session;
+
+/// A constraint's runtime failure (`sampling::ConstraintRuntimeError`).
+bool IsConstraintFailure(const std::exception_ptr& failure) {
+  if (!failure)
+    return false;
+  try {
+    std::rethrow_exception(failure);
+  } catch (const sampling::ConstraintRuntimeError&) {
+    return true;
+  } catch (...) {
+  }
+  return false;
+}
 
 std::vector<std::int32_t> Qwen4expEngineTokens(
     std::span<const TextRunnerToken> tokens) {
@@ -75,31 +95,6 @@ bool EndsTurn(const State& state, const Tokens& tokens, int token) {
       [](std::string_view message) { server::Logger::Warn("cache", message); },
       [](std::string_view message) { server::Logger::Info("cache", message); }};
 }
-
-struct QwenImageContext final : TextPromptContext {
-  explicit QwenImageContext(
-      std::shared_ptr<const models::qwen::vision::Prompt> image_prompt)
-      : prompt(std::move(image_prompt)) {
-    cache_identity = prompt->cache_identity;
-    for (const auto& image : prompt->images) {
-      const auto identity = prompt->IdentityForPrefix(image.grid.offset);
-      cache_prefixes.push_back(
-          {image.grid.offset, {identity.begin(), identity.end()}});
-    }
-  }
-  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
-      std::span<const TextRunnerToken> tokens, std::size_t common,
-      std::size_t seam, std::size_t aligned_seam) const override {
-    auto moved = models::qwen::vision::Realign(*prompt, tokens, common, seam,
-                                               aligned_seam);
-    if (!moved)
-      return nullptr;
-    return std::make_shared<QwenImageContext>(
-        std::make_shared<const models::qwen::vision::Prompt>(
-            std::move(*moved)));
-  }
-  std::shared_ptr<const models::qwen::vision::Prompt> prompt;
-};
 
 tokenization::ChatTemplateOptions QwenChatOptions(
     const ChatRequest& request, std::uint32_t max_context,
@@ -174,14 +169,15 @@ TextPreparedPrompt PrepareQwenPrompt(
           encoder && has_images ? encoder->identity() : std::string_view{},
           max_context, request.cache_prompt ? &image_cache : nullptr));
   const auto cache_prefix = prompt->stable_prefix_tokens;
+  const auto shared_prefix = prompt->shared_prefix_tokens;
   if (prompt->images.empty())
-    return {std::move(prompt->tokens), {}, cache_prefix};
+    return {std::move(prompt->tokens), {}, cache_prefix, shared_prefix};
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
   auto tokens = prompt->tokens;
   return {std::move(tokens), std::make_shared<QwenImageContext>(prompt),
-          cache_prefix};
+          cache_prefix, shared_prefix};
 }
 
 std::shared_ptr<const models::qwen::vision::Prompt> QwenPrompt(
@@ -283,7 +279,8 @@ constexpr std::size_t kMaxPrefillLayerGroups = 8;
 constexpr std::size_t kMaxBatchWidth = 8;
 
 class Qwen4expTextRunner final : public HipTextModelRunner,
-                                 public TextLoraCapability {
+                                 public TextLoraCapability,
+                                 public ext::experimental::TpTextRunner {
 public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
@@ -377,7 +374,9 @@ public:
                 .batched_multi_token_decode_max_width =
                     speculative_ ? kMaxBatchWidth : 0u,
                 .prefix_reuse = true,
-                .in_pass_checkpoint = true,
+                // Under TP=2, both ranks would have to capture the same
+                // points (Session::PrefillCheckpointBytes).
+                .in_pass_checkpoint = model_->TpCommunicator() == nullptr,
                 .partial_prefill_retention = true,
                 // Sparse prefill tiles group four queries from each pass
                 // start: one selection block (compress ratio).
@@ -401,6 +400,10 @@ public:
   }
   TextLoraRegistration Register(const std::string& path) override {
     return factors_.Track([&] { return model_->RegisterLora(path); });
+  }
+  TextLoraRegistration RegisterSteering(const std::string& path,
+                                        TextAdapterKind kind) override {
+    return factors_.Track([&] { return model_->RegisterSteering(path, kind); });
   }
   void Install(
       TextRunnerState& state,
@@ -459,8 +462,8 @@ public:
         .resident_weights_bytes = model_->ResidentBytes() + factors_.Bytes(),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = session_bytes,
-        // Runtime scratch is shared and already allocated at model load;
-        // reserve its remaining lazy buffers once from aggregate capacity.
+        // SessionBytes includes the slot's fixed LoRA scratch. Only shared
+        // deferred buffers need a separate reservation from capacity.
         .temporary_scratch_bytes = 0,
         .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
         .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
@@ -759,9 +762,111 @@ public:
     return SelectNext(state, sampler);
   }
 
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    return EncodeQwenImageContext(context);
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (model_->VisionEncoder() == nullptr)
+      throw std::invalid_argument("image input requires --mmproj");
+    return DecodeQwenImageContext(bytes, max_context_);
+  }
+
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
+                                      std::string* error) const override {
+    const auto& communicator = model_->TpCommunicator();
+    return communicator == nullptr ||
+           communicator->BeginOperation(index, error);
+  }
+
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
+                                    std::string* error) const override {
+    const auto& communicator = model_->TpCommunicator();
+    return communicator == nullptr || communicator->EndOperation(index, error);
+  }
+
+  [[nodiscard]] std::string TpModelIdentity() const override {
+    return tp_model_identity_;
+  }
+  // FitCopyRows fitted this rank's width when the runner was made.
+  [[nodiscard]] std::uint32_t TpDecodeRows() const override {
+    return model_->MaxCopyRows();
+  }
+  void LimitTpDecodeRows(std::uint32_t rows) const override {
+    model_->LimitCopyRows(rows);
+  }
+  void SetTpModelIdentity(std::string identity) {
+    tp_model_identity_ = std::move(identity);
+  }
+
+  void AbortTpOperation(std::string_view reason) const noexcept override {
+    const auto& communicator = model_->TpCommunicator();
+    if (communicator == nullptr)
+      return;
+    try {
+      communicator->Abort(std::string(reason));
+    } catch (...) {
+      // Out of memory for the reason: abort without one.
+      communicator->Abort({});
+    }
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      const sampling::SamplerState& sampler,
+      std::size_t occupancy) const override {
+    if (!use_mtp_ || max_tokens <= 1)
+      return std::nullopt;
+    return RequireQwen4expState(state).session().PlanDecode(
+        max_tokens, sampler,
+        static_cast<std::uint32_t>(std::clamp<std::size_t>(occupancy, 1, 8)));
+  }
+
+  [[nodiscard]] TextDecodeStep DecodeStepPlanned(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler, std::uint32_t plan) const override {
+    return RunDecodeStep(state, max_tokens, sampler, plan);
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2 || !use_mtp_)
+      return std::nullopt;
+    std::vector<Qwen4expSession::DecodeRequest> requests;
+    requests.reserve(decodes.size());
+    for (const auto& decode : decodes)
+      requests.push_back(
+          {.session = &RequireQwen4expState(decode.state.get()).session(),
+           .max_tokens = decode.max_tokens,
+           .sampler = &decode.sampler.get(),
+           .result = nullptr});
+    return Qwen4expSession::PlanBatch(requests);
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchPlanned(
+      std::span<const TextRunnerDecode> decodes,
+      std::optional<std::uint32_t> plan,
+      std::span<const std::uint32_t> member_plans) const override {
+    if (plan.has_value() == !member_plans.empty() ||
+        (!member_plans.empty() && member_plans.size() != decodes.size()))
+      throw std::invalid_argument(
+          Named(*model_, "decode batch needs one plan or one per member"));
+    return RunDecodeBatch(decodes, &plan, member_plans);
+  }
+
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
+    return RunDecodeStep(state, max_tokens, sampler, std::nullopt);
+  }
+
+  /// `plan`, when given, fixes the step's draft count (PlanDecodeStep's).
+  [[nodiscard]] TextDecodeStep RunDecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler,
+      std::optional<std::uint32_t> plan) const {
     // Without a drafter, a greedy constrained step still verifies the
     // grammar's forced tokens in one pass (Session::PrepareDecode).
     if ((!speculative_ && !(sampler.HasConstraint() &&
@@ -786,7 +891,7 @@ public:
     // The engine bounds the physical block and stops at EOS. Preserve the
     // remaining request budget so its policy can recognize a short tail.
     if (!qfn.session().DecodeStep(max_tokens, working_sampler, &decoded, &error,
-                                  qfn.stop_at_eos())) {
+                                  qfn.stop_at_eos(), 1, plan)) {
       throw std::runtime_error(Named(*model_, speculative_
                                                   ? "MTP decode failed: "
                                                   : "decode failed: ") +
@@ -844,8 +949,33 @@ public:
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
+    return RunDecodeBatch(decodes, nullptr, {});
+  }
+
+  /// `plan`, when given, replaces the batch's timing-based plan; members then
+  /// run `member_plans` when it has none.
+  [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      const std::optional<std::uint32_t>* plan,
+      std::span<const std::uint32_t> member_plans) const {
     if (decodes.size() < 2 || !speculative_) {
-      return TextModelRunner::DecodeBatch(decodes);
+      if (plan == nullptr)
+        return TextModelRunner::DecodeBatch(decodes);
+      std::vector<TextDecodeStep> steps;
+      steps.reserve(decodes.size());
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        try {
+          steps.push_back(
+              member_plans.empty()
+                  ? DecodeStep(decodes[i].state.get(), decodes[i].max_tokens,
+                               decodes[i].sampler.get())
+                  : RunDecodeStep(decodes[i].state.get(), decodes[i].max_tokens,
+                                  decodes[i].sampler.get(), member_plans[i]));
+        } catch (...) {
+          steps.emplace_back().failure = std::current_exception();
+        }
+      }
+      return steps;
     }
     const auto count = decodes.size();
     std::vector<sampling::SamplerState> samplers;
@@ -861,19 +991,38 @@ public:
       auto& session = state.session();
       auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
       before.push_back(session.Statistics());
-      requests.push_back({&session, decodes[i].max_tokens, &sampler,
-                          &results[i], state.stop_at_eos(), &outcomes[i]});
+      requests.push_back(
+          {.session = &session,
+           .max_tokens = decodes[i].max_tokens,
+           .sampler = &sampler,
+           .result = &results[i],
+           .stop_at_eos = state.stop_at_eos(),
+           .outcome = &outcomes[i],
+           .drafts = member_plans.empty()
+                         ? std::nullopt
+                         : std::optional<std::uint32_t>(member_plans[i])});
     }
     std::string error;
-    (void)Qwen4expSession::DecodeBatch(requests, &error);
+    if (plan != nullptr)
+      (void)Qwen4expSession::DecodeBatchPlanned(requests, *plan, &error);
+    else
+      (void)Qwen4expSession::DecodeBatch(requests, &error);
     const auto active_count = static_cast<std::size_t>(std::count_if(
         results.begin(), results.end(),
         [](const auto& result) { return !result.tokens.empty(); }));
     std::vector<TextDecodeStep> steps(count);
     for (std::size_t i = 0; i < count; ++i) {
       if (!outcomes[i].completed) {
-        steps[i].failure = std::make_exception_ptr(std::runtime_error(
-            Named(*model_, "MTP failed: ") + outcomes[i].error));
+        // Every failure reads as before, on one host too; a constraint's
+        // runtime failure also keeps its type, since under TP=2 it fails the
+        // member alone, where any other failure breaks the pair.
+        auto message = Named(*model_, "MTP failed: ") + outcomes[i].error;
+        steps[i].failure =
+            IsConstraintFailure(outcomes[i].exception)
+                ? std::make_exception_ptr(
+                      sampling::ConstraintRuntimeError(std::move(message)))
+                : std::make_exception_ptr(
+                      std::runtime_error(std::move(message)));
         continue;
       }
       auto& state = RequireQwen4expState(decodes[i].state.get());
@@ -914,6 +1063,12 @@ public:
 
   [[nodiscard]] TextRunnerNgramRows NgramRows(
       const TextRunnerState& state) const override {
+    if (model_->NgramResident()) {
+      // A resident table serves every gather from memory, so the per-request
+      // accounting would only report memory hits; leave it out of the
+      // request metrics.
+      return {};
+    }
     const auto totals = RequireQwen4expState(state).session().NgramRowTotals();
     return {totals.rows, totals.dedup_rows, totals.cache_hits,
             totals.disk_reads};
@@ -922,7 +1077,9 @@ public:
   /// Each eight rows of wide copy verification past the first reserve
   /// rollback rows beside the sessions (ResourceClaim). Narrows the width
   /// until `sessions` fit in the free device memory, rather than refusing a
-  /// session count the ordinary verifier width fits.
+  /// session count the ordinary verifier width fits. A TP rank fits its own
+  /// memory; the pair then uses the narrower width (LimitTpDecodeRows), since
+  /// it shapes each decode step's exchanges.
   void FitCopyRows(std::size_t sessions) {
     std::size_t free_bytes = 0, total_bytes = 0;
     if (!speculative_ ||
@@ -930,26 +1087,20 @@ public:
       return;
     sessions = std::max<std::size_t>(sessions, 1);
     const auto mode = gufo::core::SessionMode::kSpeculative;
-    const auto fit = [&](std::uint32_t rows) {
+    const auto fit = [&](std::uint32_t rows) -> CopyRowFit {
       model_->LimitCopyRows(rows);
       const std::size_t deferred = model_->DeferredScratchBytes();
       if (free_bytes <= deferred)
-        return mem::SessionFit::Kind::kRefused;
-      return mem::FitSessions(sessions,
-                              model_->SessionBytes(mode, max_context_),
-                              model_->DemandMappedBytes(mode, max_context_),
-                              free_bytes - deferred)
-          .kind;
+        return {.fit = {.kind = mem::SessionFit::Kind::kRefused}};
+      return FitCopyRowWidth(sessions, model_->SessionBytes(mode, max_context_),
+                             model_->DemandMappedBytes(mode, max_context_),
+                             free_bytes - deferred);
     };
-    std::uint32_t rows = rocm::Executor::kWideRows;
-    while (rows > 8 && fit(rows) != mem::SessionFit::Kind::kFits)
-      rows -= 8;
-    // When no width fits every session at full context, the sessions share
-    // their K/V (mem::FitSessions): keep the widest width that allows it.
-    if (fit(rows) != mem::SessionFit::Kind::kFits)
-      for (rows = rocm::Executor::kWideRows;
-           rows > 8 && fit(rows) == mem::SessionFit::Kind::kRefused;)
-        rows -= 8;
+    // Prefer the widest width that fits every session at full context; when
+    // sessions share demand-mapped K/V, keep the widest width that shares from
+    // `full_sessions` alone before falling back to one that dips into the
+    // remainder for a single full context.
+    const std::uint32_t rows = SelectCopyRows(rocm::Executor::kWideRows, fit);
     model_->LimitCopyRows(rows);
   }
 
@@ -980,6 +1131,8 @@ private:
   bool speculative_;
   std::uint32_t max_draft_tokens_;
   cache::Identity component_identity_;
+  /// The model files of a TP2 rank, for the pair's handshake.
+  std::string tp_model_identity_;
 };
 
 }  // namespace
@@ -1012,7 +1165,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     std::unique_ptr<ext::qwen::qwen4exp::WeightSource> weights,
     const std::function<bool(const Model&, bool use_mtp, Fingerprints*,
                              std::string* error)>& fingerprints,
-    std::string* error) {
+    std::string* error,
+    std::shared_ptr<gufo::distributed::TpCommunicator> tp_communicator =
+        nullptr) {
   const std::string name(traits.display_name());
   std::uint32_t max_context = options.max_context;
   if (max_context == 0) {
@@ -1065,6 +1220,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .rope_scaling = rope_scaling,
           .traits = &traits,
           .ops = &ops,
+          .tp_communicator = std::move(tp_communicator),
       },
       std::move(stages), std::move(weights), &load_error);
   if (!model) {
@@ -1089,45 +1245,81 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   }
   Fingerprints ids{options.disk_cache.model_artifact_fingerprint,
                    options.disk_cache.draft_model_artifact_fingerprint};
-  if (!options.disk_cache.directory.empty() &&
-      !fingerprints(*model, use_mtp, &ids, error))
+  const Fingerprints given = ids;
+  const bool disk = !options.disk_cache.directory.empty();
+  // A TP2 rank identifies its files for the pair's handshake, which refuses
+  // ranks that loaded different ones; one host computes nothing more.
+  const bool tp = model->TpCommunicator() != nullptr;
+  if ((disk || tp) && !fingerprints(*model, use_mtp, &ids, error))
     return nullptr;
   // Cached states hold the drafter's context window, which its weights
   // encode: a DFlash2 disk cache is keyed by the drafter artifact too.
-  if (!options.disk_cache.directory.empty() && use_dflash &&
-      ids.draft.empty()) {
+  if ((disk || tp) && use_dflash && ids.draft.empty()) {
     std::string open_error;
     const auto reader = core::GgufReader::OpenFile(
         options.speculative.draft_model_path, &open_error);
     if (!reader) {
       if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + open_error;
+        *error = name + " DFlash2 model identity failed: " + open_error;
       return nullptr;
     }
     try {
       ids.draft = core::GgufIdentityHex(*reader);
     } catch (const std::exception& e) {
       if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + e.what();
+        *error = name + " DFlash2 model identity failed: " + e.what();
       return nullptr;
     }
     ids.draft_scheme = ext::kGgufIdentityScheme;
   }
+  std::string tp_identity;
+  if (tp) {
+    const auto* encoder = model->VisionEncoder().get();
+    tp_identity = "model=" + ids.model + " draft=" + ids.draft +
+                  " vision=" + (encoder != nullptr ? encoder->identity() : "");
+  }
+  {
+    // The n-gram table may take host memory only beyond the free floor and
+    // what every session claims at full context, so residency never costs a
+    // session or a request. Text adapters registered later are not counted:
+    // their factors may narrow wide copy verification (FitCopyRows).
+    const auto mode = use_mtp || use_dflash
+                          ? gufo::core::SessionMode::kSpeculative
+                          : gufo::core::SessionMode::kAutoregressive;
+    const std::uint64_t sessions =
+        std::max<std::size_t>(1, options.session_count);
+    const std::uint64_t per_session = model->SessionBytes(mode, max_context);
+    const std::uint64_t claimed =
+        per_session > std::numeric_limits<std::uint64_t>::max() / sessions
+            ? std::numeric_limits<std::uint64_t>::max()
+            : per_session * sessions;
+    const std::uint64_t fixed =
+        gufo::mem::HostFreeFloorBytes() + model->DeferredScratchBytes();
+    model->PlaceNgramTable(claimed > std::numeric_limits<std::uint64_t>::max() -
+                                         fixed
+                               ? std::numeric_limits<std::uint64_t>::max()
+                               : claimed + fixed);
+  }
+  const auto& runner_ids = disk ? ids : given;
   auto runner = std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,
-      options.speculative.max_draft_tokens, ids.model, ids.draft,
-      ids.model_scheme, ids.draft_scheme);
+      options.speculative.max_draft_tokens, runner_ids.model, runner_ids.draft,
+      runner_ids.model_scheme, runner_ids.draft_scheme);
   runner->FitCopyRows(options.session_count);
+  runner->SetTpModelIdentity(std::move(tp_identity));
   return runner;
 }
 
 }  // namespace
 
-std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
+namespace {
+
+/// The GGUF runner, on one host or (`tp_communicator`) as a TP=2 rank.
+std::shared_ptr<ext::TextModelRunner> CreateGgufRunner(
     const ModelTraits& traits, const rocm::Qwen4expOps& ops,
-    const ext::TextRunnerOptions& options, std::string* error) {
+    const ext::TextRunnerOptions& options,
+    std::shared_ptr<gufo::distributed::TpCommunicator> tp_communicator,
+    std::string* error) {
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   if (!reader) {
     std::string load_error;
@@ -1163,7 +1355,7 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
       } catch (const std::exception& e) {
         if (fingerprint_error)
           *fingerprint_error = std::string(traits.display_name()) +
-                               " disk cache fingerprinting failed: " + e.what();
+                               " model identity failed: " + e.what();
         return false;
       }
     }
@@ -1186,7 +1378,7 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
       } catch (const std::exception& e) {
         if (fingerprint_error)
           *fingerprint_error =
-              std::string("MTP disk cache fingerprinting failed: ") + e.what();
+              std::string("MTP model identity failed: ") + e.what();
         return false;
       }
     }
@@ -1195,7 +1387,37 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
   return CreateRunner(
       traits, ops, options, qwen4exp_native_context,
       "GGUF has no valid native context length; specify --context",
-      gguf_mtp_path, nullptr, nullptr, gguf_fingerprints, error);
+      gguf_mtp_path, nullptr, nullptr, gguf_fingerprints, error,
+      std::move(tp_communicator));
+}
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
+    const ModelTraits& traits, const rocm::Qwen4expOps& ops,
+    const ext::TextRunnerOptions& options, std::string* error) {
+  return CreateGgufRunner(traits, ops, options, nullptr, error);
+}
+
+std::shared_ptr<ext::TextModelRunner> CreateQwen4expTpTextRunner(
+    const ModelTraits& traits, const rocm::Qwen4expOps& ops,
+    const ext::TextRunnerOptions& options,
+    const ext::experimental::TpPair& pair, std::string* error) {
+  const auto fail = [&](std::string message) {
+    if (error)
+      *error = std::move(message);
+    return nullptr;
+  };
+  if (pair.world_size != 2 || pair.rank > 1 || pair.bootstrap == nullptr)
+    return fail(std::string(traits.display_name()) +
+                " runs TP with two ranks over an RDMA communicator");
+  auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
+  if (communicator == nullptr)
+    return nullptr;
+  server::Logger::Info(
+      "tp", "event=tp_communicator rank=" + std::to_string(pair.rank) + " " +
+                communicator->Describe());
+  return CreateGgufRunner(traits, ops, options, std::move(communicator), error);
 }
 
 bool ResolveWeightSourceIdentities(const Model& model, bool use_mtp,
@@ -1230,8 +1452,7 @@ bool ResolveWeightSourceIdentities(const Model& model, bool use_mtp,
       try {
         ids->draft = core::GgufIdentityHex(*reader);
       } catch (const std::exception& e) {
-        return fail(std::string("MTP disk cache fingerprinting failed: ") +
-                    e.what());
+        return fail(std::string("MTP model identity failed: ") + e.what());
       }
       ids->draft_scheme = ext::kGgufIdentityScheme;
     }

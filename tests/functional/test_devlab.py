@@ -115,6 +115,26 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(devlab_models.asset_keys(plan, self.registry),
                          ['loom-qwen35-2b', 'loom-qwen35-2b-gguf'])
 
+    def test_music_runs_its_service_with_the_decoder(self):
+        for path in ('src/models/yue2/provider.cpp', 'src/serving/media/media_jobs.cpp',
+                     'src/ext/audio_generation.hpp'):
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path), {'yue2-3b'})
+        plan = self.plan('src/models/yue2/hip/kernels.hip')
+        self.assertEqual([(group['profile'], group['suites']) for group in plan['groups']],
+                         [('yue2-3b/native', ['music-http'])])
+        self.assertIn('*.semantic_ms', plan['models'][0]['timing_checks'])
+        self.assertEqual(devlab_models.asset_keys(plan, self.registry), ['yue2', 'yue2-vae'])
+        assets = {'yue2': '/weights/yue2', 'yue2-vae': '/weights/vae'}
+        with patch.object(devlab_models, 'registry', return_value=self.registry), \
+                patch.object(devlab_run, 'registry', return_value=self.registry):
+            command = devlab_models.service_command('yue2-3b', Path('/gufo'), assets, Path('/audio'), 'phases')
+            args = devlab_run.service_args('yue2-3b', Path('/gufo'), Path('/main'), assets, Path('/out'))
+        self.assertEqual(command[1:3], ['serve', 'audio-generation'])
+        self.assertEqual(command[command.index('--vae-model') + 1], '/weights/vae')
+        self.assertEqual(args[2:3], ['music'])
+        self.assertEqual(args[args.index('--vae-model') + 1], '/weights/vae')
+
     def test_shared_llm_covers_every_llm(self):
         for path in ('src/runtime/sampling/sampling.cpp', 'src/runtime/cache/cache.cpp',
                      'src/serving/text/text_model_runner.cpp'):
@@ -610,6 +630,21 @@ class ShardTest(unittest.TestCase):
         self.assertEqual(merged['status'], 'passed')
         self.assertEqual(set(merged['shards'].values()), {'passed'})
 
+    def test_a_lone_report_artifact_unpacked_without_its_directory_is_collected(self):
+        # download-artifact v8 (#1951) unpacks a pattern matching one artifact
+        # straight into its path; PR #1983's single-shard run then read as missing.
+        import devlab_merge
+        plan = self.plan('src/models/embedding_gemma2/model.cpp', tier='pr')
+        plan['shards'] = devlab_plan.shard(plan, self.TABLE)
+        self.assertEqual(len(plan['shards']), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_shard(root / 'artifacts', plan['shards'][0])
+            devlab_merge.collect(plan, root / 'artifacts', root / 'results')
+            merged = devlab_merge.merge(plan, root / 'results', root / 'out')
+        self.assertEqual(merged['status'], 'passed')
+        self.assertEqual(set(merged['shards'].values()), {'passed'})
+
     def test_an_untimed_model_passes_without_speed_evidence(self):
         import devlab_merge
         plan = self.plan('src/models/loom/loom_runner.cpp')
@@ -804,16 +839,21 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(self.confirm(lambda done: 'slower', checked=False)[:2], (2, []))
         self.assertEqual(self.confirm(lambda done: 'faster')[:2], (2, []))
 
-    def test_drafts_are_required_per_arm_not_per_request(self):
-        # A gated DSpark proposed no drafts for one prompt in one arm (PR #1747).
-        def arm(*drafts):
-            return {'requests': {label: {'completion_tokens': phases.GENERATED_TOKENS,
+    def test_drafts_are_required_per_binary_not_per_arm(self):
+        # A gated DSpark proposed no drafts for one prompt in one arm (PR #1747),
+        # and for a whole arm whose first request stalled on streamed experts.
+        def arm(*drafts, revision='head'):
+            return {'revision': revision,
+                    'requests': {label: {'completion_tokens': phases.GENERATED_TOKENS,
                                          'prompt_tokens': 10, 'draft_tokens': count}
                                  for (label, *_), count in zip(phases.REQUESTS, drafts)}}
         phases.check_workload([arm(4, 0, 5), arm(4, 3, 8)], 'dspark')
+        phases.check_workload([arm(4, 3, 8, revision='base'), arm(0, 0, 0),
+                               arm(4, 0, 5)], 'dspark')
         phases.check_workload([arm(0, 0, 0)], 'off')
         with self.assertRaisesRegex(ValueError, 'actual drafts'):
-            phases.check_workload([arm(4, 3, 8), arm(0, 0, 0)], 'mtp')
+            phases.check_workload([arm(4, 3, 8, revision='base'), arm(0, 0, 0),
+                                   arm(0, 0, 0)], 'mtp')
         short = arm(4, 3, 8)
         short['requests']['long']['completion_tokens'] -= 1
         with self.assertRaisesRegex(ValueError, 'token work'):

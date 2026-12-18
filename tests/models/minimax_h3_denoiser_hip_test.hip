@@ -612,8 +612,9 @@ int ProfileFullResolutionForward() {
   CHECK(telemetry.first_non_finite.empty());
   CHECK(telemetry.forward_ms.size() == 1);
   const auto hash = [](const std::vector<float>& values) {
-    return gufo::crypto::Sha256Hex({reinterpret_cast<const unsigned char*>(values.data()),
-                       values.size() * sizeof(float)});
+    return gufo::crypto::Sha256Hex(
+        {reinterpret_cast<const unsigned char*>(values.data()),
+         values.size() * sizeof(float)});
   };
   std::cout << "H3 full-resolution denoiser profile rows="
             << session->layout().rows() << " blocks=" << h3::kDitBlocks

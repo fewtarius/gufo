@@ -8,16 +8,18 @@
                              apply_to = function)
 #endif
 
-/* Batched routed-expert projections for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and IQ2_S
- * weights (and IQ3_XXS and Q2_K down projections) on the FP16 matrix cores. The
- * activations are rounded to FP16 (11-bit mantissa, against the 8-bit block
- * quantization of MMQ's Q8_1 inputs) and each weight decodes to FP16 with its
- * sub-block scale folded in, so the K loop issues no per-block scale arithmetic
- * beside the matrix-core products; the products accumulate in FP32.
+/* Batched routed-expert projections for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+ * IQ3_XXS and MXFP4 weights (and IQ3_S and Q2_K down projections) on the
+ * FP16 matrix cores. The activations are rounded to FP16 (11-bit mantissa,
+ * against the 8-bit block quantization of MMQ's Q8_1 inputs) and each weight
+ * decodes to FP16 with its sub-block scale folded in, so the K loop issues no
+ * per-block scale arithmetic beside the matrix-core products; the products
+ * accumulate in FP32.
  *
  * Work is listed by the host: `rows` holds the slots grouped by expert
  * (expert e owns rows[bounds[e] .. bounds[e + 1])), and each tile entry
- * (expert | index << 16) names 64 of them. A workgroup takes one tile and
+ * (expert | index << 16) names 64 or 128 of them (the tile width, chosen per
+ * call by ds41_v41_routed_tile_slots). A workgroup takes one tile and
  * 128 (gate/up pair) or 256 (single) weight rows; a wave holds 16 rows of
  * each pair projection, or 32 rows, as the B operand (lane = weight row), so
  * one decoded weight fragment feeds every live 16-slot tile and the stores
@@ -31,17 +33,23 @@
 
 namespace {
 
-typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 
-constexpr int kSlots = 64;              // slots per tile
 constexpr int kStageK = 64;             // activation values per LDS stage
 constexpr int kStages = 256 / kStageK;  // stages per weight block
-constexpr int kVec = kStageK / 32;      // 16-byte words staged per thread
 constexpr int kActPitch = kStageK + 8;  // halves; rows land on distinct banks
 
 typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
+
+/* One FP16 matrix-core product on operands held as words. Through the
+ * builtin's half16 type, every word of a freshly built operand passed
+ * through a v_bfi_b32 copy (two per product) without real-true16. */
+__device__ __forceinline__ float8 wmma_f16(u32x8 b, u32x8 a, float8 c) {
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(b), "v"(a));
+  return c;
+}
 
 /* The words of one block from the aligned word at or below it: kWords words,
  * enough for a 2-byte aligned block, the last of which never crosses a page
@@ -206,30 +214,33 @@ struct Format<29> {
 
 /* IQ2_XXS (66 bytes): d, qs[32] as u16. Sub-block ib holds four codebook
  * bytes (group l's eight magnitudes) and a word of four 7-bit sign indices
- * plus a 4-bit scale: weight = d (1/2 + s) / 4 * +-magnitude. The LDS tables
- * hold each codebook entry as eight FP16 magnitudes and each sign index as
- * eight bytes (8 B, half the random-row LDS traffic of FP16 masks; one
- * v_perm per word places them on the sign bits). */
+ * plus a 4-bit scale: weight = d (1/2 + s) / 4 * +-magnitude. Every byte in
+ * iq2xxs/xs/s_grid is one of {0x08, 0x19, 0x2b} (exact FP16 {0x4800, 0x4e40,
+ * 0x5160}), so the LDS codebook stores compact 8-byte {0, 1, 2} indices
+ * (halving random LDS traffic and fitting 4 WGs/WGP on IQ2_S) and signs as
+ * eight 0x00/0x80 bytes. */
 template<>
 struct Format<16> {
   static constexpr int kBytes = 66, kWords = 17;
   static constexpr bool kAligned = false;
-  static constexpr bool kShareActivations = true;
+  static constexpr bool kShareActivations = false;
   struct Tables {
-    uint4 grid[256];
+    uint2 grid[256];
     uint2 signs[128];
   };
-  /* Codebook entries as eight FP16 magnitudes. */
-  static __device__ void fill_grid(uint4* grid, const uint64_t* src, int n,
+  /* Codebook entries as eight {0, 1, 2} magnitude-selector bytes. */
+  static __device__ void fill_grid(uint2* grid, const uint64_t* src, int n,
                                    int tid) {
     for (int i = tid; i < n; i += 256) {
       const uint64_t g = src[i];
-      uint32_t w[4];
+      uint32_t w[2] = {0, 0};
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        w[j] = pack_half2(static_cast<float>((g >> (16 * j)) & 0xffu),
-                          static_cast<float>((g >> (16 * j + 8)) & 0xffu));
-      grid[i] = make_uint4(w[0], w[1], w[2], w[3]);
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t b = static_cast<uint32_t>((g >> (8 * j)) & 0xffu);
+        const uint32_t idx = b == 0x08u ? 0u : (b == 0x19u ? 1u : 2u);
+        w[j / 4] |= idx << (8 * (j % 4));
+      }
+      grid[i] = make_uint2(w[0], w[1]);
     }
   }
   /* Sign indices as eight bytes, 0x80 for a negative weight. */
@@ -247,11 +258,32 @@ struct Format<16> {
     fill_grid(t.grid, iq2xxs_grid, 256, tid);
     fill_signs(t.signs, tid);
   }
-  /* Eight weights: the magnitudes with sign bytes 2 i and 2 i + 1 moved onto
-   * the sign bits of word i's halves, times the half2 scale. */
-  static __device__ __forceinline__ void apply(uint4 g, uint2 sg,
+  /* Eight weights: expand {0, 1, 2} selectors to exact FP16 {8, 25, 43}
+   * ({0x4800, 0x4e40, 0x5160}), XOR sign bytes onto the high bytes, and
+   * multiply by the half2 scale. */
+  static __device__ __forceinline__ void apply(uint2 g, uint2 sg,
                                                uint32_t scale_bits,
                                                uint32_t* out) {
+    constexpr uint32_t kHi = 0x00514e48u;
+    constexpr uint32_t kLo = 0x00604000u;
+    const uint32_t hi0 = __builtin_amdgcn_perm(0u, kHi, g.x) ^ sg.x;
+    const uint32_t hi1 = __builtin_amdgcn_perm(0u, kHi, g.y) ^ sg.y;
+    const uint32_t lo0 = __builtin_amdgcn_perm(0u, kLo, g.x);
+    const uint32_t lo1 = __builtin_amdgcn_perm(0u, kLo, g.y);
+    const half2_t scale = __builtin_bit_cast(half2_t, scale_bits);
+    const uint32_t gw[4] = {__builtin_amdgcn_perm(hi0, lo0, 0x05010400u),
+                            __builtin_amdgcn_perm(hi0, lo0, 0x07030602u),
+                            __builtin_amdgcn_perm(hi1, lo1, 0x05010400u),
+                            __builtin_amdgcn_perm(hi1, lo1, 0x07030602u)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(uint32_t,
+                                  __builtin_bit_cast(half2_t, gw[i]) * scale);
+  }
+  /* Eight weights from pre-expanded FP16 magnitudes (used by IQ3_XXS). */
+  static __device__ __forceinline__ void apply_f16(uint4 g, uint2 sg,
+                                                   uint32_t scale_bits,
+                                                   uint32_t* out) {
     const half2_t scale = __builtin_bit_cast(half2_t, scale_bits);
     const uint32_t gw[4] = {
         g.x ^ __builtin_amdgcn_perm(sg.y, sg.x, 0x010c000cu),
@@ -278,7 +310,7 @@ struct Format<16> {
   static __device__ __forceinline__ void decode(const Sub& s, int l,
                                                 const Tables& t,
                                                 uint32_t* out) {
-    const uint4 g = t.grid[(s.idx >> (8 * l)) & 0xffu];
+    const uint2 g = t.grid[(s.idx >> (8 * l)) & 0xffu];
     apply(g, t.signs[(s.aux >> (7 * l)) & 127u], s.scale, out);
   }
 };
@@ -290,9 +322,9 @@ template<>
 struct Format<17> {
   static constexpr int kBytes = 74, kWords = 19;
   static constexpr bool kAligned = false;
-  static constexpr bool kShareActivations = true;
+  static constexpr bool kShareActivations = false;
   struct Tables {
-    uint4 grid[512];
+    uint2 grid[512];
     uint2 signs[128];
   };
   static __device__ void fill(Tables& t, int tid) {
@@ -315,7 +347,7 @@ struct Format<17> {
                                                 const Tables& t,
                                                 uint32_t* out) {
     const uint32_t q = (s.qs[l / 2] >> (16 * (l % 2))) & 0xffffu;
-    const uint4 g = t.grid[q & 511u];
+    const uint2 g = t.grid[q & 511u];
     Format<16>::apply(g, t.signs[q >> 9], s.scale[l / 2], out);
   }
 };
@@ -328,9 +360,9 @@ template<>
 struct Format<22> {
   static constexpr int kBytes = 82, kWords = 21;
   static constexpr bool kAligned = false;
-  static constexpr bool kShareActivations = true;
+  static constexpr bool kShareActivations = false;
   struct Tables {
-    uint4 grid[1024];
+    uint2 grid[1024];
     uint2 signs[256];
   };
   static __device__ void fill(Tables& t, int tid) {
@@ -406,8 +438,65 @@ struct Format<18> {
                                                 uint32_t* out) {
     const uint32_t q = s.q[l / 2] >> (16 * (l % 2));
     const uint2 g0 = t.grid[q & 0xffu], g1 = t.grid[(q >> 8) & 0xffu];
-    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y),
-                      t.signs[(s.aux >> (7 * l)) & 127u], s.scale, out);
+    Format<16>::apply_f16(make_uint4(g0.x, g0.y, g1.x, g1.y),
+                          t.signs[(s.aux >> (7 * l)) & 127u], s.scale, out);
+  }
+};
+
+/* IQ3_S (110 bytes): d, qs[64], qh[8], signs[32], scales[4]. Sub-block ib
+ * has eight codebook bytes, a qh byte whose bit 2 l and 2 l + 1 extend the
+ * two entries of group l to nine bits, four sign bytes (a bit mask per group)
+ * and the scale nibble ib % 2 of scales[ib / 2]: weight = d (1 + 2 s) *
+ * +-magnitude. */
+template<>
+struct Format<21> {
+  static constexpr int kBytes = 110, kWords = 28;
+  static constexpr bool kAligned = false;
+  static constexpr bool kShareActivations = true;
+  struct Tables {
+    uint2 grid[512];
+    uint2 signs[256];
+  };
+  static __device__ void fill(Tables& t, int tid) {
+    for (int i = tid; i < 512; i += 256) {
+      const uint32_t g = iq3s_grid[i];
+      t.grid[i] = make_uint2(pack_half2(static_cast<float>(g & 0xffu),
+                                        static_cast<float>((g >> 8) & 0xffu)),
+                             pack_half2(static_cast<float>((g >> 16) & 0xffu),
+                                        static_cast<float>(g >> 24)));
+    }
+    uint32_t w[2] = {0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      w[j / 4] |= ((uint32_t)(tid >> j) & 1u) << (8 * (j % 4) + 7);
+    t.signs[tid] = make_uint2(w[0], w[1]);
+  }
+  struct Sub {
+    uint32_t q[2], qh, signs;
+    uint32_t scale;  // half2 (s, s)
+  };
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const uint32_t qh = (b.w[(66 + ib) / 4] >> (8 * ((66 + ib) % 4))) & 0xffu;
+    const uint32_t sc =
+        (b.w[(106 + ib / 2) / 4] >> (8 * ((106 + ib / 2) % 4))) >>
+        (4 * (ib % 2));
+    const float scale =
+        half_bits(b.w[0]) * static_cast<float>(1 + 2 * (sc & 15u));
+    return {{__builtin_amdgcn_alignbyte(b.w[2 * ib + 1], b.w[2 * ib], 2),
+             __builtin_amdgcn_alignbyte(b.w[2 * ib + 2], b.w[2 * ib + 1], 2)},
+            qh,
+            __builtin_amdgcn_alignbyte(b.w[19 + ib], b.w[18 + ib], 2),
+            pack_half2(scale, scale)};
+  }
+  static __device__ __forceinline__ void decode(const Sub& s, int l,
+                                                const Tables& t,
+                                                uint32_t* out) {
+    const uint32_t q = s.q[l / 2] >> (16 * (l % 2));
+    const uint2 g0 = t.grid[(q & 0xffu) | ((s.qh << (8 - 2 * l)) & 0x100u)];
+    const uint2 g1 =
+        t.grid[((q >> 8) & 0xffu) | ((s.qh << (7 - 2 * l)) & 0x100u)];
+    Format<16>::apply_f16(make_uint4(g0.x, g0.y, g1.x, g1.y),
+                          t.signs[(s.signs >> (8 * l)) & 0xffu], s.scale, out);
   }
 };
 
@@ -464,6 +553,63 @@ struct Format<10> {
   }
 };
 
+/* MXFP4 (17-byte blocks of 32: an E8M0 exponent, then 16 qs bytes with value
+ * j in the low nibble of byte j and value j + 16 in its high nibble), eight
+ * blocks per 136-byte, word-aligned 256-value block. Sub-block ib is MXFP4
+ * block ib. Every E2M1 magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6} is an FP16
+ * value with a zero low byte, so one byte permute gives four high bytes and
+ * the code's top bit is the FP16 sign; the power-of-two scale 2^(e - 127)
+ * multiplies them exactly while it stays within FP16 (2^-24 .. 2^13). */
+template<>
+struct Format<39> {
+  static constexpr int kBytes = 136, kWords = 34;
+  static constexpr bool kAligned = true;
+  static constexpr bool kShareActivations = false;
+  struct Tables {
+    uint32_t unused;
+  };
+  static __device__ void fill(Tables&, int) {}
+  struct Sub {
+    uint32_t q0, q1, q2, q3, affine;
+  };
+  static __device__ __forceinline__ uint32_t word_at(const Raw<kWords>& b,
+                                                     int q) {
+    return q % 4 == 0
+               ? b.w[q / 4]
+               : __builtin_amdgcn_alignbyte(b.w[q / 4 + 1], b.w[q / 4], q % 4);
+  }
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const int off = 17 * ib;  // ib is unrolled: every shift is a constant
+    const uint32_t e = (b.w[off / 4] >> (8 * (off % 4))) & 0xffu;
+    const float scale =
+        __builtin_bit_cast(float, e ? e << 23 : 0x00400000u);  // 2^(e - 127)
+    return {word_at(b, off + 1), word_at(b, off + 5), word_at(b, off + 9),
+            word_at(b, off + 13), pack_half2(scale, 0.0f)};
+  }
+  /* FP16 high bytes of the eight codes in a word's low nibbles: the E2M1
+   * magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6} with the code's top bit as sign.
+   * Each magnitude is exact in FP16 with a zero low byte. */
+  static __device__ __forceinline__ uint32_t high_bytes(uint32_t nibbles) {
+    return __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u,
+                                 nibbles & 0x07070707u) |
+           ((nibbles & 0x08080808u) << 4);
+  }
+  /* Group l: values 8 l .. 8 l + 7, the low nibbles of qs bytes 0-7 (l 0)
+   * and 8-15 (l 1), then their high nibbles (l 2, 3). */
+  static __device__ __forceinline__ void decode(const Sub& s, int l,
+                                                const Tables&, uint32_t* out) {
+    /* A mask select (v_bfi_b32): a conditional pick became a load from a
+     * picked address, which moved the shared sub-blocks to scratch. */
+    const uint32_t odd = 0u - (uint32_t)(l & 1);
+    const uint32_t a = (s.q2 & odd) | (s.q0 & ~odd);
+    const uint32_t b = (s.q3 & odd) | (s.q1 & ~odd);
+    const uint32_t shift = l >= 2 ? 4u : 0u;
+    const uint2 bytes =
+        make_uint2(high_bytes(a >> shift), high_bytes(b >> shift));
+    iq1_decode8(bytes, s.affine, out);
+  }
+};
+
 /* Lane L's word from lane L ^ 16, without the destination's old value
  * (fetch-inactive and bound-control set; every lane is active here), so no
  * register is copied for it before each permute. */
@@ -472,11 +618,36 @@ __device__ __forceinline__ uint32_t other_half(uint32_t v) {
                                       true);
 }
 
+__device__ __forceinline__ void lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+template<typename Sub>
+__device__ __forceinline__ void share_sub(const Sub& mine, int h,
+                                          Sub (&sub)[2]) {
+  constexpr int kWords = sizeof(Sub) / 4;
+  struct Words {
+    uint32_t w[kWords];
+  };
+  const Words mw = __builtin_bit_cast(Words, mine);
+  Words w0, w1;
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) {
+    const uint32_t o = other_half(mw.w[i]);
+    w0.w[i] = h ? o : mw.w[i];
+    w1.w[i] = h ? mw.w[i] : o;
+  }
+  sub[0] = __builtin_bit_cast(Sub, w0);
+  sub[1] = __builtin_bit_cast(Sub, w1);
+}
+
 __device__ __forceinline__ float finite_or_zero(float v) {
   return __builtin_isfinite(v) ? v : 0.0f;
 }
 
-template<int kType, bool kPair, bool kHalfOut>
+/* kRanged builds the ranged, sorted variant (TP2 prefill); the full-range
+ * build is the one-host kernel as it was. */
+template<int kType, int kSlots, bool kPair, bool kHalfOut, bool kRanged>
 __global__ __launch_bounds__(256) void routed_f16_kernel(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
     const uint8_t* const* __restrict__ w0_table,
@@ -484,9 +655,13 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
     const uint16_t* __restrict__ x, uint32_t x_div,
     const int32_t* __restrict__ rows, const int32_t* __restrict__ bounds,
     const int32_t* __restrict__ tiles, const float* __restrict__ route_w,
-    float limit, void* __restrict__ y, uint32_t m, uint32_t k) {
+    float limit, void* __restrict__ y, uint32_t m, uint32_t k, int32_t lo,
+    int32_t hi, int sorted) {
   using F = Format<kType>;
   using Block = Raw<F::kWords>;
+  constexpr int kTiles = kSlots / 16;         // 16-slot product tiles per tile
+  constexpr int kParts = 256 / kSlots;        // threads staging one slot
+  constexpr int kVec = kStageK / kParts / 8;  // 16-byte words per thread
   __shared__ typename F::Tables tables;
   __shared__ __attribute__((aligned(16))) _Float16 act[2][kSlots * kActPitch];
   __shared__ int32_t slot_of[kSlots];
@@ -498,6 +673,11 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
   const int begin = bounds[expert] + t0;
   const int count =
       kSlots < bounds[expert + 1] - begin ? kSlots : bounds[expert + 1] - begin;
+  /* A ranged call takes the tiles that hold positions [lo, hi) of `rows`
+   * and stores only those; a tile across a range end is computed by both
+   * calls, with the same products. */
+  if (kRanged && (begin + count <= lo || begin >= hi))
+    return;
   const int live = (count + 15) / 16;
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
   F::fill(tables, tid);
@@ -520,11 +700,11 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
     wp[p] = base + (uint64_t)(row[p] < m ? row[p] : m - 1) * row_bytes;
   }
 
-  float8 acc[2][4];
+  float8 acc[2][kTiles];
 #pragma unroll
   for (int p = 0; p < 2; ++p)
 #pragma unroll
-    for (int t = 0; t < 4; ++t)
+    for (int t = 0; t < kTiles; ++t)
       acc[p][t] = float8{};
 
   /* Activation staging: a quarter of the stage (32 values) of one slot per
@@ -535,10 +715,14 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
   const int st = tid % kSlots, sq = tid / kSlots;
   __syncthreads();
   const int32_t s_slot = slot_of[st];
+  /* Sorted single projections read activation rows by position in `rows`
+   * (the sorted gate/up output) instead of by slot. */
+  const int64_t x_row = kRanged && !kPair && sorted
+                            ? (int64_t)begin + st
+                            : (int64_t)(s_slot / (int)x_div);
   const uint16_t* xs =
-      s_slot >= 0 ? x + (uint64_t)(s_slot / (int)x_div) * k + kStageK / 4 * sq
-                  : nullptr;
-  const int as = st * kActPitch + kStageK / 4 * sq;
+      s_slot >= 0 ? x + (uint64_t)x_row * k + kStageK / kParts * sq : nullptr;
+  const int as = st * kActPitch + kStageK / kParts * sq;
   u32x4 next[kVec];
   if (xs) {
 #pragma unroll
@@ -549,36 +733,21 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
   __syncthreads();
 
   /* Weights: half-wave h loads the blocks of projection h (gate or up, or
-   * the second 16 rows) two blocks ahead; the halves swap their words across
-   * lanes. Ordinary loads: the 50-byte blocks share cache lines with the
-   * next block, which nontemporal loads fetched again from DRAM. */
+   * the second 16 rows) one block ahead, realigns its own block once, and
+   * swaps only the compact 3-5 word Sub across halves. Ordinary loads: the
+   * 50-byte blocks share cache lines with the next block, which nontemporal
+   * loads fetched again from DRAM. */
   const int h = lane / 16;
   const uint8_t* own = h ? wp[1] : wp[0];
   const uint32_t blocks = k / 256;
-  Block ring[2];
-  ring[0] = load_raw<F::kWords>(own);
-  if (blocks > 1)
-    ring[1] = load_raw<F::kWords>(own + F::kBytes);
-  /* One copy of the block body (the kernel's code stays within the
-   * instruction cache); the ring shifts by register moves. */
+  Block next_blk = load_raw<F::kWords>(own);
   for (uint32_t sb = 0; sb < blocks; ++sb) {
-    const Block mine = ring[0];
-    ring[0] = ring[1];
-    if (sb + 2 < blocks)
-      ring[1] = load_raw<F::kWords>(own + (uint64_t)(sb + 2) * F::kBytes);
-    Block blk[2];
-#pragma unroll
-    for (int i = 0; i < F::kWords; ++i) {
-      const uint32_t other = other_half(mine.w[i]);
-      blk[0].w[i] = h ? other : mine.w[i];
-      blk[1].w[i] = h ? mine.w[i] : other;
-    }
-    if constexpr (!F::kAligned) {
-#pragma unroll
-      for (int p = 0; p < 2; ++p)
-        blk[p] = realign(
-            blk[p], (reinterpret_cast<uintptr_t>(wp[p]) + sb * F::kBytes) & 3);
-    }
+    Block mine = next_blk;
+    if (sb + 1 < blocks)
+      next_blk = load_raw<F::kWords>(own + (uint64_t)(sb + 1) * F::kBytes);
+    if constexpr (!F::kAligned)
+      mine = realign(mine,
+                     (reinterpret_cast<uintptr_t>(own) + sb * F::kBytes) & 3);
 #pragma unroll
     for (int stage = 0; stage < kStages; ++stage) {
       const uint32_t k_next = sb * 256 + (stage + 1) * kStageK;
@@ -593,31 +762,32 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
       for (int jj = 0; jj < kStageK / 32; ++jj) {
         const int ib = stage * (kStageK / 32) + jj;
         typename F::Sub sub[2];
-#pragma unroll
-        for (int p = 0; p < 2; ++p)
-          sub[p] = F::sub(blk[p], ib);
+        share_sub(F::sub(mine, ib), h, sub);
 #pragma unroll
         for (int e2 = 0; e2 < 2; ++e2) {
           /* Each half-wave decodes one of the two groups (half h group
            * 2 e2 + h) and takes the other from the opposite half, so
            * half 1 holds the K16 step with its two groups swapped; its
            * activation fragment is read swapped to match. */
-          half16 b[2];
+          u32x8 b[2];
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
-            uint32_t words[8];
+            uint32_t words[4];
             F::decode(sub[p], 2 * e2 + h, tables, words);
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-              words[4 + i] = other_half(words[i]);
-            b[p] = __builtin_bit_cast(half16, words);
+            b[p] = u32x8{words[0],
+                         words[1],
+                         words[2],
+                         words[3],
+                         other_half(words[0]),
+                         other_half(words[1]),
+                         other_half(words[2]),
+                         other_half(words[3])};
           }
           const int kk = jj * 32 + e2 * 16;
 #pragma unroll
-          for (int t = 0; t < 4; ++t) {
+          for (int t = 0; t < kTiles; ++t) {
             if (t < live) {
               const _Float16* ar = cur + (t * 16 + lane % 16) * kActPitch + kk;
-              typedef _Float16 half8 __attribute__((ext_vector_type(8)));
               const u32x4 a0 = *reinterpret_cast<const u32x4*>(ar + 8 * h);
               u32x4 a1;
               if constexpr (F::kShareActivations)
@@ -625,13 +795,11 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
                            other_half(a0.w)};
               else
                 a1 = *reinterpret_cast<const u32x4*>(ar + 8 - 8 * h);
-              const half16 a = __builtin_bit_cast(
-                  half16,
-                  __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7));
+              const u32x8 a =
+                  __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7);
 #pragma unroll
               for (int p = 0; p < 2; ++p)
-                acc[p][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    b[p], a, acc[p][t]);
+                acc[p][t] = wmma_f16(b[p], a, acc[p][t]);
             }
           }
         }
@@ -641,7 +809,7 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
         for (int c = 0; c < kVec; ++c)
           reinterpret_cast<u32x4*>(act[1 - stage % 2] + as)[c] = next[c];
       }
-      __syncthreads();
+      lds_barrier();
     }
   }
 
@@ -651,12 +819,16 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
    * parity of its weight row; with the slots there it followed the route's
    * place in its expert's list, which changes with the batch (E114). */
 #pragma unroll
-  for (int t = 0; t < 4; ++t) {
+  for (int t = 0; t < kTiles; ++t) {
     if (t >= live)
       continue;
     const int32_t slot = slot_of[t * 16 + lane % 16];
-    if (slot < 0)
+    const int32_t pos = begin + t * 16 + lane % 16;
+    if (slot < 0 || (kRanged && (pos < lo || pos >= hi)))
       continue;
+    /* Sorted gate/up pairs store each row at its position in `rows`. */
+    const uint64_t y_row =
+        kRanged && kPair && sorted ? (uint64_t)pos : (uint64_t)slot;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const uint32_t r = r_wave + 2 * e + lane / 16;
@@ -673,10 +845,9 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
                         (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) *
                         u * route_w[slot];
         if constexpr (kHalfOut)
-          static_cast<_Float16*>(y)[(uint64_t)slot * m + r] =
-              static_cast<_Float16>(v);
+          static_cast<_Float16*>(y)[y_row * m + r] = static_cast<_Float16>(v);
         else
-          static_cast<float*>(y)[(uint64_t)slot * m + r] = v;
+          static_cast<float*>(y)[y_row * m + r] = v;
       } else {
 #pragma unroll
         for (int p = 0; p < 2; ++p)
@@ -688,48 +859,78 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
   }
 }
 
-template<int kType>
+template<int kType, int kSlots>
 void launch_routed(const uint8_t* w, const uint8_t* w_up,
                    const uint8_t* const* w_table,
                    const uint8_t* const* w_up_table, uint64_t expert_bytes,
                    const uint16_t* x, uint32_t x_div, const int32_t* rows,
                    const int32_t* bounds, const int32_t* tiles,
                    uint32_t n_tiles, const float* route_w, float limit, void* y,
-                   int y_half, uint32_t m, uint32_t k) {
-  /* IQ3_XXS and Q2_K serve down projections only: no pair kernels. */
-  if constexpr (kType == 18 || kType == 10)
-    routed_f16_kernel<kType, false, false>
-        <<<dim3((m + 255) / 256, n_tiles), 256>>>(
-            w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
-            bounds, tiles, nullptr, 0.0f, y, m, k);
+                   int y_half, uint32_t m, uint32_t k, int32_t lo, int32_t hi,
+                   int sorted) {
+  /* IQ3_S serves down projections only: ds41_v41_routed_f16 refuses it a
+   * w_up. A full-range, unsorted call runs the one-host build. */
+  const bool ranged = lo > 0 || hi < INT32_MAX || sorted;
+  if (w_up && y_half && ranged)
+    routed_f16_kernel<kType, kSlots, true, true, true>
+        <<<dim3((m + 127) / 128, n_tiles), 256>>>(
+            w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
+            tiles, route_w, limit, y, m, k, lo, hi, sorted);
   else if (w_up && y_half)
-    routed_f16_kernel<kType, true, true>
+    routed_f16_kernel<kType, kSlots, true, true, false>
         <<<dim3((m + 127) / 128, n_tiles), 256>>>(
             w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
-            tiles, route_w, limit, y, m, k);
+            tiles, route_w, limit, y, m, k, lo, hi, sorted);
   else if (w_up)
-    routed_f16_kernel<kType, true, false>
+    routed_f16_kernel<kType, kSlots, true, false, false>
         <<<dim3((m + 127) / 128, n_tiles), 256>>>(
             w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
-            tiles, route_w, limit, y, m, k);
-  else
-    routed_f16_kernel<kType, false, false>
+            tiles, route_w, limit, y, m, k, lo, hi, sorted);
+  else if (ranged)
+    routed_f16_kernel<kType, kSlots, false, false, true>
         <<<dim3((m + 255) / 256, n_tiles), 256>>>(
             w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
-            bounds, tiles, nullptr, 0.0f, y, m, k);
+            bounds, tiles, nullptr, 0.0f, y, m, k, lo, hi, sorted);
+  else
+    routed_f16_kernel<kType, kSlots, false, false, false>
+        <<<dim3((m + 255) / 256, n_tiles), 256>>>(
+            w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
+            bounds, tiles, nullptr, 0.0f, y, m, k, lo, hi, sorted);
+}
+
+template<int kType>
+void launch_routed(uint32_t tile_slots, const uint8_t* w, const uint8_t* w_up,
+                   const uint8_t* const* w_table,
+                   const uint8_t* const* w_up_table, uint64_t expert_bytes,
+                   const uint16_t* x, uint32_t x_div, const int32_t* rows,
+                   const int32_t* bounds, const int32_t* tiles,
+                   uint32_t n_tiles, const float* route_w, float limit, void* y,
+                   int y_half, uint32_t m, uint32_t k, int32_t lo, int32_t hi,
+                   int sorted) {
+  if (tile_slots == 128)
+    launch_routed<kType, 128>(w, w_up, w_table, w_up_table, expert_bytes, x,
+                              x_div, rows, bounds, tiles, n_tiles, route_w,
+                              limit, y, y_half, m, k, lo, hi, sorted);
+  else
+    launch_routed<kType, 64>(w, w_up, w_table, w_up_table, expert_bytes, x,
+                             x_div, rows, bounds, tiles, n_tiles, route_w,
+                             limit, y, y_half, m, k, lo, hi, sorted);
 }
 
 }  // namespace
 
-extern "C" int ds41_v41_routed_f16(int type, const void* w, const void* w_up,
-                                   uint64_t expert_bytes, const uint16_t* x,
-                                   uint32_t x_div, const int32_t* rows,
-                                   const int32_t* bounds, const int32_t* tiles,
-                                   uint32_t n_tiles, const float* route_w,
-                                   float limit, void* y, int y_half, uint32_t m,
-                                   uint32_t k, const void* const* w_table,
-                                   const void* const* w_up_table) {
-  if (k % 256 != 0 || n_tiles == 0 || x_div == 0)
+extern "C" int ds41_v41_routed_f16_range(
+    int type, const void* w, const void* w_up, uint64_t expert_bytes,
+    const uint16_t* x, uint32_t x_div, const int32_t* rows,
+    const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
+    uint32_t tile_slots, const float* route_w, float limit, void* y, int y_half,
+    uint32_t m, uint32_t k, const void* const* w_table,
+    const void* const* w_up_table, int32_t lo, int32_t hi, int sorted) {
+  /* A gate/up pair with FP32 output has no ranged build. */
+  const bool ranged = lo > 0 || hi < INT32_MAX || sorted;
+  if (k % 256 != 0 || n_tiles == 0 || x_div == 0 || lo >= hi ||
+      (ranged && w_up != nullptr && !y_half) ||
+      (tile_slots != 64 && tile_slots != 128))
     return 1;
   const auto* a = static_cast<const uint8_t*>(w);
   const auto* b = static_cast<const uint8_t*>(w_up);
@@ -737,42 +938,71 @@ extern "C" int ds41_v41_routed_f16(int type, const void* w, const void* w_up,
   const auto* tb = reinterpret_cast<const uint8_t* const*>(w_up_table);
   switch (type) {
     case 19:
-      launch_routed<19>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<19>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     case 29:
-      launch_routed<29>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<29>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     case 16:
-      launch_routed<16>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<16>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     case 17:
-      launch_routed<17>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<17>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     case 22:
-      launch_routed<22>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<22>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
-    /* Down projections only (the Unsloth Dynamic builds' IQ3_XXS and Q2_K). */
     case 18:
+      launch_routed<18>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
+      break;
+    case 21:
       if (b)
         return 1;
-      launch_routed<18>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<21>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     case 10:
-      if (b)
-        return 1;
-      launch_routed<10>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds,
-                        tiles, n_tiles, route_w, limit, y, y_half, m, k);
+      launch_routed<10>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
+      break;
+    case 39:
+      launch_routed<39>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                        lo, hi, sorted);
       break;
     default:
       return 1;
   }
   return hipGetLastError() == hipSuccess ? 0 : 1;
+}
+
+extern "C" int ds41_v41_routed_f16(int type, const void* w, const void* w_up,
+                                   uint64_t expert_bytes, const uint16_t* x,
+                                   uint32_t x_div, const int32_t* rows,
+                                   const int32_t* bounds, const int32_t* tiles,
+                                   uint32_t n_tiles, uint32_t tile_slots,
+                                   const float* route_w, float limit, void* y,
+                                   int y_half, uint32_t m, uint32_t k,
+                                   const void* const* w_table,
+                                   const void* const* w_up_table) {
+  return ds41_v41_routed_f16_range(type, w, w_up, expert_bytes, x, x_div, rows,
+                                   bounds, tiles, n_tiles, tile_slots, route_w,
+                                   limit, y, y_half, m, k, w_table, w_up_table,
+                                   0, INT32_MAX, 0);
 }
 
 namespace {
@@ -799,9 +1029,10 @@ __global__ void routed_counts_kernel(const int32_t* ids, uint32_t slots,
   }
 }
 
-// One thread per expert; preserve the host plan's expert/64-slot tile order.
+// One thread per expert; preserve the host plan's expert/tile order.
 __global__ void routed_bounds_kernel(int32_t* bounds, int32_t* tiles,
-                                     uint32_t experts, uint32_t tile_cap) {
+                                     uint32_t experts, uint32_t tile_cap,
+                                     uint32_t tile_slots) {
   __shared__ uint32_t counts[512];
   const uint32_t tid = threadIdx.x;
   counts[tid] = tid < experts ? (uint32_t)bounds[tid + 1] : 0;
@@ -813,12 +1044,12 @@ __global__ void routed_bounds_kernel(int32_t* bounds, int32_t* tiles,
   uint32_t first = 0, tile = 0;
   for (uint32_t e = 0; e < tid; e++) {
     first += counts[e];
-    tile += (counts[e] + kSlots - 1) / kSlots;
+    tile += (counts[e] + tile_slots - 1) / tile_slots;
   }
   bounds[tid] = (int32_t)first;
   if (tid + 1 == experts)
     bounds[experts] = (int32_t)(first + counts[tid]);
-  for (uint32_t t = 0; t * kSlots < counts[tid]; t++)
+  for (uint32_t t = 0; t * tile_slots < counts[tid]; t++)
     tiles[tile + t] = (int32_t)(tid | (t << 16));
 }
 
@@ -878,7 +1109,8 @@ extern "C" int ds41_v41_to_half(const float* x, uint16_t* y, uint64_t n) {
 
 extern "C" uint32_t ds41_v41_routed_plan(const int32_t* ids, uint32_t slots,
                                          uint32_t n_experts, int32_t* rows,
-                                         int32_t* bounds, int32_t* tiles) {
+                                         int32_t* bounds, int32_t* tiles,
+                                         uint32_t tile_slots) {
   for (uint32_t e = 0; e <= n_experts; ++e)
     bounds[e] = 0;
   for (uint32_t s = 0; s < slots; ++s)
@@ -888,7 +1120,8 @@ extern "C" uint32_t ds41_v41_routed_plan(const int32_t* ids, uint32_t slots,
     bounds[e + 1] += bounds[e];
   uint32_t n_tiles = 0;
   for (uint32_t e = 0; e < n_experts; ++e)
-    for (int32_t t = 0; t * kSlots < bounds[e + 1] - bounds[e]; ++t)
+    for (int32_t t = 0; t * (int32_t)tile_slots < bounds[e + 1] - bounds[e];
+         ++t)
       tiles[n_tiles++] = (int32_t)(e | (uint32_t)t << 16);
   /* Fill each bucket in slot order, using the next bucket's start as a cursor.
    */
@@ -903,12 +1136,13 @@ extern "C" uint32_t ds41_v41_routed_plan(const int32_t* ids, uint32_t slots,
 
 extern "C" int ds41_v41_routed_plan_device(const int32_t* ids, uint32_t slots,
                                            uint32_t n_experts, int32_t* rows,
-                                           int32_t* bounds, int32_t* tiles) {
-  if (slots == 0 || n_experts == 0 || n_experts > 512)
+                                           int32_t* bounds, int32_t* tiles,
+                                           uint32_t tile_slots) {
+  if (slots == 0 || n_experts == 0 || n_experts > 512 || tile_slots == 0)
     return 1;
   routed_counts_kernel<<<n_experts, 256>>>(ids, slots, bounds);
   routed_bounds_kernel<<<1, 512>>>(bounds, tiles, n_experts,
-                                   slots / kSlots + n_experts);
+                                   slots / tile_slots + n_experts, tile_slots);
   routed_rows_kernel<<<n_experts, 256>>>(ids, slots, bounds, rows);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }

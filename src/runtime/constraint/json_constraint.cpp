@@ -16,7 +16,9 @@
 #include <tuple>
 
 #include "src/formats/json/cpp/json_number_limits.hpp"
+#include "src/runtime/constraint/constraint_error.hpp"
 #include "src/runtime/constraint/json_constraint_describe.hpp"
+#include "src/runtime/constraint/json_schema_grammar_cache.hpp"
 #include "src/runtime/constraint/json_schema_regex_cache.hpp"
 
 namespace gufo::sampling {
@@ -161,10 +163,13 @@ public:
         open_response_objects_(open_response_objects),
         values_(std::move(values)),
         regex_cache_(regex_cache ? regex_cache : &owned_regex_cache_) {
-    // Literal bytes occupy the first 256 terminal classes.
+    // Every schema starts with the same JSON rules. Leave room for the
+    // character classes that immediately follow the 256 literal bytes.
+    grammar_->classes_.reserve(256 + 32);
     grammar_->classes_.resize(256);
     for (unsigned i = 0; i < 256; ++i)
       grammar_->classes_[i].set(i);
+    grammar_->rules_.reserve(128);
     ws_ = Optional(Lexeme(JsonSchemaLexeme::Whitespace()));
     const auto digits = Class("0123456789");
     const auto hex = Class("0123456789abcdefABCDEF");
@@ -418,7 +423,7 @@ public:
                            std::string_view(" \t\f\v").find(name.back()) !=
                                std::string_view::npos))
         return {};
-      const std::string& close = tags.value_close;
+      const std::string close = tags.Close(name);
       // A typeless const/enum takes the types of its values, as in Visit.
       const auto* native = NativeSchema(original);
       const auto* schema = native ? &ValueTyped(*native) : nullptr;
@@ -540,7 +545,6 @@ public:
       const JsonConstraint::TaggedArguments& tags) {
     ignore_unknown_keys_ = true;
     const bool qwen = tags.raw_value_open == tags.typed_value_open;
-    const std::string& close = tags.value_close;
     const std::string key_end =
         tags.raw_value_open.substr(0, 1) + std::string("\r\n");
     // A root reference is followed as ToolParameters does; other roots that
@@ -585,6 +589,7 @@ public:
         required.erase(name);
         continue;
       }
+      const std::string close = tags.Close(name);
       auto types = ValueTypes(original);
       if (types.none())
         types.set();
@@ -797,15 +802,26 @@ private:
     }
     const auto name = Lexeme(JsonSchemaLexeme::RawString(
         name_schema, tags.raw_value_open.substr(0, 1)));
-    const std::string& close = tags.value_close;
+    // A per-key closer cannot be tied to a name the grammar does not know:
+    // raw text ends at its prefix and the closer admits any such name.
+    const bool keyed = !tags.value_close_prefix.empty();
+    const std::string& close =
+        keyed ? tags.value_close_prefix : tags.value_close;
     const auto raw = Optional(
         Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
     const auto value = qwen ? Seq({Literal(tags.raw_value_open), raw})
                             : Alt({Seq({Literal(tags.raw_value_open), raw}),
                                    Seq({Literal(tags.typed_value_open),
                                         GenericValue(kMaxDepth)})});
-    return Seq({Literal(tags.parameter_open), name, value,
-                Literal(close + tags.parameter_separator)});
+    const auto& suffix = tags.value_close_suffix;
+    const auto parameter = Literal(tags.parameter_open);
+    const auto closer = keyed
+                            ? Seq({Literal(close),
+                                   Lexeme(JsonSchemaLexeme::RawString(
+                                       name_schema, suffix.substr(0, 1))),
+                                   Literal(suffix + tags.parameter_separator)})
+                            : Literal(close + tags.parameter_separator);
+    return Seq({parameter, name, value, closer});
   }
 
   // JSON value kinds a parameter admits, as llama.cpp common/json-schema.cpp
@@ -955,37 +971,48 @@ private:
     grammar_->rules_.push_back(std::move(rule));
     return static_cast<std::uint32_t>(grammar_->rules_.size() - 1);
   }
-  std::uint32_t Seq(Sequence sequence) { return New({std::move(sequence)}); }
+  std::uint32_t Seq(Sequence sequence) {
+    // An initializer list would copy the sequence even with std::move.
+    Rule rule;
+    rule.push_back(std::move(sequence));
+    return New(std::move(rule));
+  }
   std::uint32_t Alt(const Sequence& alternatives) {
     Rule rule;
+    rule.reserve(alternatives.size());
     for (auto id : alternatives)
       rule.push_back({id});
     return New(std::move(rule));
   }
   std::uint32_t Class(std::string_view characters) {
-    std::bitset<256> bits;
+    auto& bits = grammar_->classes_.emplace_back();
     for (unsigned char byte : characters)
       bits.set(byte);
-    grammar_->classes_.push_back(bits);
     return kTerminal | (grammar_->classes_.size() - 1);
   }
   std::uint32_t Range(unsigned first, unsigned last) {
-    std::string bytes;
+    auto& bits = grammar_->classes_.emplace_back();
     for (unsigned c = first; c <= last; ++c)
-      bytes.push_back(static_cast<char>(c));
-    return Class(bytes);
+      bits.set(c);
+    return kTerminal | (grammar_->classes_.size() - 1);
   }
   std::uint32_t Literal(std::string_view value) {
     Sequence chunks;
     for (std::size_t offset = 0; offset < value.size(); offset += 64) {
+      const auto chunk = value.substr(offset, 64);
       Sequence bytes;
-      for (unsigned char byte : value.substr(offset, 64))
+      bytes.reserve(chunk.size());
+      for (unsigned char byte : chunk)
         bytes.push_back(Byte(byte));
       chunks.push_back(Seq(std::move(bytes)));
     }
     return Seq(std::move(chunks));
   }
-  std::uint32_t Optional(std::uint32_t rule) { return New({{}, {rule}}); }
+  std::uint32_t Optional(std::uint32_t rule) {
+    Rule alternatives(2);
+    alternatives.back().push_back(rule);
+    return New(std::move(alternatives));
+  }
   std::uint32_t Repeat(std::uint32_t rule) {
     const auto id = New();
     grammar_->rules_[id] = {{}, {rule, id}};
@@ -2316,19 +2343,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::Compile(
     Invalid("maximum schema size is 2 MiB");
   std::tuple key{std::move(serialized), strict, open_objects};
   // Bounded cache; compile outside the lock so unrelated HTTP requests proceed.
-  static std::mutex mutex;
-  static std::map<decltype(key), std::shared_ptr<const JsonConstraint>> cache;
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  static JsonSchemaGrammarCache<decltype(key)> cache;
+  if (auto cached = cache.Lookup(key))
+    return cached;
   auto grammar = JsonConstraintCompiler(schema, strict, false, open_objects)
                      .Compile(false);
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+  return cache.Insert(std::move(key), std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::Object() {
@@ -2418,26 +2438,19 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // Ordinary agent tools may explicitly allow extra nested properties. Keep
   // their requirements/types without relaxing strict output schemas.
   using Key = std::tuple<std::string, bool>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
-  const Key key{schema.dump(), strict};
+  static JsonSchemaGrammarCache<Key> cache;
+  Key key{schema.dump(), strict};
   if (std::get<0>(key).size() > kMaxSchemaBytes)
     Invalid("maximum schema size is 2 MiB");
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto cached = cache.Lookup(key))
+    return cached;
   auto validation = ValidateToolSchema(schema, strict);
   auto& grammar = validation.grammar;
   if (validation.open_untyped)
     grammar = Object();
   if (!grammar && !strict)
     grammar = Object();
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  return cache.Insert(std::move(key), std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
@@ -2450,12 +2463,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
 namespace {
 
 void CheckTaggedArguments(const JsonConstraint::TaggedArguments& tags) {
+  // A closer is value_close or, instead, both per-key parts.
+  const bool keyed = !tags.value_close_prefix.empty();
   if (tags.parameter_open.empty() || tags.raw_value_open.empty() ||
-      tags.typed_value_open.empty() || tags.value_close.empty() ||
-      tags.raw_value_open.front() != tags.typed_value_open.front())
+      tags.typed_value_open.empty() ||
+      tags.raw_value_open.front() != tags.typed_value_open.front() ||
+      tags.value_close.empty() != keyed ||
+      keyed == tags.value_close_suffix.empty())
     Invalid(
         "tagged arguments need nonempty tags whose value openers share their "
-        "first byte");
+        "first byte, and value_close or value_close_prefix/_suffix");
 }
 
 }  // namespace
@@ -2467,17 +2484,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // Only the argument spelling decides this grammar.
   using Key = std::tuple<std::string, bool, std::optional<TaggedArguments>,
                          ValueSyntax>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
-  const Key key{schema.dump(), strict, syntax.tagged,
-                syntax.tagged ? ValueSyntax{} : syntax.values};
+  static JsonSchemaGrammarCache<Key> cache;
+  Key key{schema.dump(), strict, syntax.tagged,
+          syntax.tagged ? ValueSyntax{} : syntax.values};
   if (std::get<0>(key).size() > kMaxSchemaBytes)
     Invalid("maximum schema size is 2 MiB");
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto cached = cache.Lookup(key))
+    return cached;
   JsonSchemaRegexCache regex_cache;
   auto validation = ValidateToolSchema(schema, strict, &regex_cache);
   const auto& normalized = validation.normalized;
@@ -2539,10 +2552,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
     if (!grammar && !strict)
       grammar = OpenToolParameters(syntax);
   }
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  return cache.Insert(std::move(key), std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
@@ -2716,7 +2726,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
   static std::mutex mutex;
   static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
   const Key key{answer,
-                tools,
+                std::move(tools),
                 required,
                 parallel,
                 syntax ? std::optional<ToolSyntax>(*syntax) : std::nullopt,
@@ -2918,7 +2928,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
-  for (const auto& [name, arguments] : tools) {
+  for (const auto& [name, arguments] : std::get<std::vector<Tool>>(key)) {
     if (syntax &&
         name.find_first_of(syntax->name_delimiters) != std::string::npos)
       Invalid("function name cannot be written in this tool syntax: " + name);
@@ -3005,7 +3015,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
   std::size_t work = 0;
   while (!pending.empty()) {
     if (++work > kMaxWork || pending.size() + output.size() > kMaxStates)
-      throw std::runtime_error("JSON grammar state limit exceeded");
+      throw ConstraintRuntimeError("JSON grammar state limit exceeded");
     auto stack = std::move(pending.back());
     pending.pop_back();
     if (stack.symbols.empty() || (stack.symbols.back() & kLeaf)) {
@@ -3019,7 +3029,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
       if (stack.used_parameters.empty())
         stack.used_parameters.resize(arguments.required.size());
       if (stack.symbols.size() + 2 > kMaxStack)
-        throw std::runtime_error("JSON grammar stack limit exceeded");
+        throw ConstraintRuntimeError("JSON grammar stack limit exceeded");
       bool complete = true;
       for (std::size_t word = 0; word < arguments.required.size(); ++word)
         complete &= (stack.used_parameters[word] & arguments.required[word]) ==
@@ -3029,7 +3039,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
         if (stack.used_parameters[i / 64] & bit)
           continue;
         if (pending.size() + output.size() >= kMaxStates)
-          throw std::runtime_error("JSON grammar state limit exceeded");
+          throw ConstraintRuntimeError("JSON grammar state limit exceeded");
         auto next = stack;
         next.used_parameters[i / 64] |= bit;
         next.symbols.push_back(rule);
@@ -3045,7 +3055,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
     const auto& choices = rules_.at(rule);
     for (const auto& sequence : choices) {
       if (stack.symbols.size() + sequence.size() > kMaxStack)
-        throw std::runtime_error("JSON grammar stack limit exceeded");
+        throw ConstraintRuntimeError("JSON grammar stack limit exceeded");
       // The final alternative owns the popped stack and its buffers.
       auto next = &sequence == &choices.back() ? std::move(stack) : stack;
       next.symbols.insert(next.symbols.end(), sequence.rbegin(),
@@ -3249,7 +3259,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   auto direct = [&](auto&& self, std::uint32_t node,
                     const JsonConstraint::State& current) -> void {
     if (++work > kMaxWork)
-      throw std::runtime_error("JSON token mask work limit exceeded");
+      throw ConstraintRuntimeError("JSON token mask work limit exceeded");
     for (auto token = trie_[node].token; token != UINT32_MAX;
          token = next_token_[token])
       mask[token] = 1;
@@ -3267,7 +3277,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       return;
     }
     if (++work > kMaxWork)
-      throw std::runtime_error("JSON token mask work limit exceeded");
+      throw ConstraintRuntimeError("JSON token mask work limit exceeded");
     for (auto token = trie_[node].token; token != UINT32_MAX;
          token = next_token_[token])
       mask[token] = 1;
@@ -3299,7 +3309,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   };
   walk(walk, 0, 0);
   if (std::ranges::none_of(mask, [](auto value) { return value != 0; }))
-    throw std::runtime_error("JSON constraint has no valid token");
+    throw ConstraintRuntimeError("JSON constraint has no valid token");
   return mask;
 }
 
@@ -3311,12 +3321,12 @@ JsonConstraint::State ConstraintVocabulary::Accept(
       grammar.Complete(state))
     return state;
   if (piece.stop || piece.text.empty())
-    throw std::runtime_error("invalid token accepted by JSON constraint");
+    throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   auto next = state;
   for (unsigned char byte : piece.text)
     next = grammar.Advance(next, byte);
   if (next.empty())
-    throw std::runtime_error("invalid token accepted by JSON constraint");
+    throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   return next;
 }
 

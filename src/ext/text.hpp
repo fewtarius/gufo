@@ -123,6 +123,10 @@ struct TextPreparedPrompt {
   std::shared_ptr<const TextPromptContext> context;
   /// Snapshot before mutable assistant framing. Zero uses the complete prompt.
   std::size_t cache_prefix_tokens{0};
+  /// End of the prefix new conversations are expected to repeat verbatim,
+  /// such as leading system turns, or zero for none. The prompt cache may
+  /// keep a checkpoint there for them.
+  std::size_t shared_prefix_tokens{0};
 };
 
 /// Optional hidden-state encoding, which lets another model use a text
@@ -133,6 +137,10 @@ struct TextHiddenStateEncoding {
   std::size_t width{0};
   /// Most tokens one `EncodeHiddenStates` call accepts.
   std::size_t max_tokens{0};
+  /// Decoder layers `TextHiddenStateRequest::layers` may select, numbered
+  /// from zero at the input; the last is `layer_count - 1`. Zero when the
+  /// runner returns only the last layer and rejects any selection.
+  std::size_t layer_count{0};
 };
 
 /// One complete prompt, framed and tokenized by the caller.
@@ -142,15 +150,30 @@ struct TextHiddenStateRequest {
   /// Polled during execution; returning true stops the call with
   /// `TextHiddenStateStatus::kCancelled`.
   std::function<bool()> is_cancelled;
+  /// Decoder layers to return, strictly ascending, each below
+  /// `TextHiddenStateEncoding::layer_count`. Empty returns the last layer
+  /// alone in the single-layer layout. Any other list is
+  /// `TextHiddenStateStatus::kInvalidInput` and nothing is executed.
+  std::span<const std::uint32_t> layers{};
 };
 
-/// Hidden states of one request. `values` holds `rows * width` FP32 scalars
-/// in row-major order; row `i` belongs to request token `i`, so rows follow
-/// token order and `rows` equals the request's token count.
+/// Hidden states of one request. Row `i` belongs to request token `i`, so
+/// rows follow token order and `rows` equals the request's token count.
 ///
-/// Each row is the residual stream after the last decoder layer, before the
-/// model's final output norm. Runners apply no normalization: a consumer that
-/// conditions on normalized states applies that final norm exactly once.
+/// With empty `layers`, `values` holds `rows * width` FP32 scalars in
+/// row-major order, and each row is the residual stream after the last
+/// decoder layer, before the model's final output norm.
+///
+/// With `layers` (the request's selection, echoed), `values` holds
+/// `rows * layers.size() * width` FP32 scalars ordered
+/// `[token][layer][width]`: row `i` holds one `width` block per selected
+/// layer, in `layers` order, and block `j` is the residual stream after
+/// decoder layer `layers[j]`, which the next layer or the final output norm
+/// reads. Selecting only the last layer returns the same values as an empty
+/// selection.
+///
+/// Runners apply no normalization: a consumer that conditions on normalized
+/// states applies the final norm exactly once.
 ///
 /// The result owns its storage; it never aliases runner memory and remains
 /// valid after the runner is destroyed.
@@ -158,14 +181,16 @@ struct TextHiddenStates {
   std::size_t rows{0};
   std::size_t width{0};
   std::vector<float> values;
+  std::vector<std::uint32_t> layers{};
 };
 
 enum class TextHiddenStateStatus : std::uint8_t {
   kOk,
   /// `is_cancelled` returned true; no states are returned.
   kCancelled,
-  /// Empty prompt, more than `max_tokens` tokens, or a token outside the
-  /// model's vocabulary. Nothing was executed.
+  /// Empty prompt, more than `max_tokens` tokens, a token outside the
+  /// model's vocabulary, or an invalid `layers` selection. Nothing was
+  /// executed.
   kInvalidInput,
   /// Execution failed. A later call may succeed.
   kFailed,
@@ -189,6 +214,9 @@ struct TextRunnerDiskCacheOptions {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// Retire a checkpoint whose last store or restore is older than this, at
+  /// startup and while idle. Zero keeps it until its space is needed.
+  std::chrono::seconds max_age{0};
 };
 
 enum class TextExecutionPlanKind : std::uint8_t {
@@ -555,9 +583,21 @@ struct TextLoraScale {
   float scale;
 };
 
+/// What a registered request adapter does. Steering vectors are llama.cpp
+/// control-vector GGUFs applied to the selected layers' residual writes:
+/// ablation removes the component along each layer's unit direction,
+/// w <- w - s*(w.v)*v, and addition adds the scaled vector to the layer's
+/// output write, w <- w + s*v.
+enum class TextAdapterKind : std::uint8_t {
+  kLora,
+  kSteeringAblation,
+  kSteeringAddition,
+};
+
 struct TextLoraFile {
   std::string path;
   float scale{1};
+  TextAdapterKind kind{TextAdapterKind::kLora};
 };
 
 struct TextLoraOptions {
@@ -578,13 +618,19 @@ struct TextLoraRegistration {
   /// Lowercase GgufIdentityHex of the mapped file, stable across path changes.
   std::string fingerprint, task_name, prompt_prefix;
   float alpha{};
+  /// LoRA ranks in pair order; empty for a steering vector.
   std::vector<std::uint32_t> ranks;
+  TextAdapterKind kind{TextAdapterKind::kLora};
+  /// Nonfatal registration findings for the host log, such as a steering
+  /// vector's mismatched model hint.
+  std::vector<std::string> warnings;
 };
 
 struct TextLoraTerm {
   std::shared_ptr<const TextLoraHandle> handle;
+  /// A steering vector's coefficient s.
   float scale;
-  // In the registration's pair order.
+  // In the registration's pair order; empty for a steering vector.
   std::vector<float> multipliers;
 };
 using TextLoraSelection = std::vector<TextLoraTerm>;
@@ -594,6 +640,14 @@ public:
   virtual ~TextLoraCapability() = default;
   /// Validate, allocate and account for the factors before fitting sessions.
   virtual TextLoraRegistration Register(const std::string& path) = 0;
+  /// Validate and upload a steering vector of a kind other than kLora. Its
+  /// terms join the same selections, install and cache identity as LoRA
+  /// terms. The default rejects steering.
+  virtual TextLoraRegistration RegisterSteering(const std::string& path,
+                                                TextAdapterKind) {
+    throw std::invalid_argument(path +
+                                ": runner does not support steering vectors");
+  }
   /// Null selects stock. Keep the selection alive through executor completion.
   /// A changed selection invalidates a populated continuation. Replay its
   /// prompt before selecting or appending a token. Equivalent ordered factors
@@ -636,6 +690,12 @@ struct ChatRequest {
   std::shared_ptr<const sampling::JsonConstraint> response_format;
   std::string response_format_description;
   std::vector<TextLoraScale> lora{};
+  /// The JSON text `response_format` was parsed from, when the host parsed
+  /// it from a request: OpenAI's `response_format` object, or with
+  /// `response_format_responses` the Responses API's `text.format` object.
+  /// Empty for a `response_format` built otherwise.
+  std::string response_format_json;
+  bool response_format_responses{false};
 };
 
 class TextModelRunner {
@@ -689,6 +749,10 @@ public:
   /// For a runner that publishes ToolDialectId() and ReasoningDelimiters()
   /// markup but whose model writes another spelling: the spelling grammars
   /// must constrain. std::nullopt (the default) uses the published one.
+  /// Parsing follows the published dialect, except that a Qwen spelling
+  /// whose values carry no framing newlines (`parameter_open` "<parameter=",
+  /// `raw_value_open` without a final '\n', `value_close` "</parameter>")
+  /// makes Qwen calls keep every byte of a value up to its "</parameter>".
   [[nodiscard]] virtual std::optional<sampling::JsonConstraint::ToolSyntax>
   ToolGrammarSyntax(const ChatRequest&) const {
     return std::nullopt;
@@ -964,6 +1028,8 @@ struct TextDiskCacheConfig {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// TextRunnerDiskCacheOptions::max_age.
+  std::chrono::seconds max_age{0};
 };
 
 struct TextRunnerOptions {

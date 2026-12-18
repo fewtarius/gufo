@@ -32,11 +32,40 @@ constexpr TypeCase kTypes[] = {
 };
 // The DSpark drafter's dense projections: GEMV cases only.
 constexpr TypeCase kQ4K = {"Q4_K", 12, 144, 256};
-// Routed down projections of the Unsloth Dynamic builds: expert cases only.
+// Routed projections of the Unsloth Dynamic builds: expert cases only.
 constexpr TypeCase kExpertOnlyTypes[] = {
     {"IQ3_XXS", 18, 98, 256},
+    {"IQ3_S", 21, 110, 256},
     {"Q2_K", 10, 84, 256},
 };
+// MXFP4 routed experts (UD-Q4_K_XL's gate, up and down; UD-Q2_K_XL's down in
+// some layers): eight 17-byte blocks of 32 values per 256-value block, as the
+// kernels take them.
+constexpr TypeCase kMxfp4 = {"MXFP4", 39, 136, 256};
+
+// MXFP4 from the OCP Microscaling specification v1.0, independent of the
+// kernels' tables: a block is an E8M0 exponent byte (scale 2^(e - 127)) and
+// 16 bytes of E2M1 codes, element j in the low nibble of byte j and element
+// j + 16 in its high nibble. E2M1: sign, two exponent bits (bias 1), one
+// mantissa bit; exponent 0 is subnormal (0 or 0.5).
+float E2M1(uint8_t code) {
+  const int exponent = (code >> 1) & 3, mantissa = code & 1;
+  const float magnitude =
+      exponent == 0 ? 0.5f * mantissa
+                    : std::ldexp(1.0f + 0.5f * mantissa, exponent - 1);
+  return (code & 8) ? -magnitude : magnitude;
+}
+
+void DequantizeMxfp4(const uint8_t* src, float* dst, int k) {
+  for (int b = 0; b < k / 32; ++b) {
+    const uint8_t* block = src + 17 * b;
+    const float scale = std::ldexp(1.0f, block[0] - 127);
+    for (int j = 0; j < 16; ++j) {
+      dst[32 * b + j] = scale * E2M1(block[1 + j] & 0xF);
+      dst[32 * b + j + 16] = scale * E2M1(block[1 + j] >> 4);
+    }
+  }
+}
 
 uint16_t RandomHalf(std::mt19937& rng) {
   // Normal f16 scales in [2^-8, 2^-5) with a random sign.
@@ -65,6 +94,10 @@ std::vector<uint8_t> RandomBlocks(const TypeCase& t, std::size_t blocks,
                                                            << 12);
         put(48 + 2 * i, word);
       }
+    } else if (t.type == 39) {
+      // MXFP4 scales 2^-7 to 2^0, the routed experts' range.
+      for (int i = 0; i < 8; ++i)
+        block[17 * i] = static_cast<uint8_t>(120 + rng() % 8);
     } else if (t.type == 14) {
       put(208, RandomHalf(rng));  // Q6_K keeps d after its scales
     } else if (t.type == 10) {
@@ -117,6 +150,10 @@ std::vector<float> Host(const float* device, std::size_t n) {
 
 double RelativeError(const std::vector<float>& got,
                      const std::vector<float>& want);
+
+// The doubled E2M1 values of an MXFP4 code: a sign bit and a magnitude index.
+constexpr int kMxfp4Values[16] = {0, 1,  2,  3,  4,  6,  8,  12,
+                                  0, -1, -2, -3, -4, -6, -8, -12};
 
 // IQ2_XS grid entry zero contains eight 8s; sign index zero is all
 // positive and sign index one negates positions 0 and 7. This checks the
@@ -181,6 +218,66 @@ bool Iq2XsKnownCase() {
   return error < 1e-5;
 }
 
+// MXFP4 blocks built from chosen codes and exponents, not the host helper,
+// check the GPU's nibble order, code table, and exponent scale against an
+// analytic dot product.
+bool Mxfp4KnownCase() {
+  constexpr int kExperts = 3, M = 33, K = 512, kSlots = 6;
+  constexpr std::size_t kExpertBytes = std::size_t{M} * (K / 32) * 17;
+  const auto code = [](int e, int r, int i) {
+    return (i * 5 + r + 3 * e) % 16;
+  };
+  const auto exponent = [](int e, int r, int block) {
+    return 121 + (e + r + block) % 7;
+  };
+  std::vector<uint8_t> w(kExperts * kExpertBytes);
+  for (int e = 0; e < kExperts; ++e) {
+    for (int r = 0; r < M; ++r) {
+      for (int block = 0; block < K / 32; ++block) {
+        uint8_t* b = w.data() + e * kExpertBytes + (r * (K / 32) + block) * 17;
+        b[0] = static_cast<uint8_t>(exponent(e, r, block));
+        for (int j = 0; j < 16; ++j)
+          b[1 + j] = static_cast<uint8_t>(code(e, r, 32 * block + j) |
+                                          code(e, r, 32 * block + 16 + j) << 4);
+      }
+    }
+  }
+  std::vector<float> x(kSlots * K);
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x[i] = static_cast<float>(static_cast<int>(i % 23) - 11) / 13.0f;
+  const std::vector<int32_t> ids{2, 0, 1, 2, -1, 1};
+  std::vector<float> want(kSlots * M);
+  for (int s = 0; s < kSlots; ++s) {
+    if (ids[s] < 0)
+      continue;
+    for (int r = 0; r < M; ++r) {
+      double sum = 0;
+      for (int i = 0; i < K; ++i) {
+        const double value = kMxfp4Values[code(ids[s], r, i)] *
+                             std::ldexp(1.0, exponent(ids[s], r, i / 32) - 128);
+        sum += value * x[s * K + i];
+      }
+      want[s * M + r] = static_cast<float>(sum);
+    }
+  }
+  auto* dw = Device(w);
+  auto* dx = Device(x);
+  auto* dids = Device(ids);
+  float* dy = nullptr;
+  bool ok = dw && dx && dids &&
+            Alloc(&dy, want.size() * sizeof(float)) == hipSuccess &&
+            ds41_v41_gemv_experts(39, dw, kExpertBytes, dids, kSlots, dx, K, 1,
+                                  dy, M, K) == 0;
+  const double error =
+      ok ? RelativeError(Host(dy, want.size()), want) : INFINITY;
+  std::printf("MXFP4 analytic expert dot rel_err=%.2e\n", error);
+  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
+                  static_cast<void*>(dids), static_cast<void*>(dy)})
+    if (p)
+      (void)hipFree(p);
+  return error < 1e-5;
+}
+
 /* Relative RMS error of `got` against `want`. */
 double RelativeError(const std::vector<float>& got,
                      const std::vector<float>& want) {
@@ -227,6 +324,12 @@ bool DequantizeRow(int type, const uint8_t* src, float* dst, int k) {
       return true;
     case 22:
       q::DequantizeIQ2_S(src, dst, k);
+      return true;
+    case 21:
+      q::DequantizeIQ3_S(src, dst, k);
+      return true;
+    case 39:
+      DequantizeMxfp4(src, dst, k);
       return true;
     case 29:
       q::DequantizeIQ1_M(src, dst, k);
@@ -561,7 +664,8 @@ bool ExpertTokensCase(const TypeCase& t, int M, int K, int n,
                                single + (std::size_t)c * kSlots * M, M, K) == 0;
   const bool plain = ok && same();
   bool fused = true;
-  if (t.type == 19 || t.type == 29 || t.type == 16 || t.type == 22) {
+  if (t.type == 19 || t.type == 29 || t.type == 16 || t.type == 22 ||
+      t.type == 18) {
     ok = ds41_v41_gemv_experts_swiglu(t.type, dg, du, expert_bytes, dids,
                                       (uint32_t)ids.size(), dx, K, kSlots,
                                       droute, 10.0f, batched, M, K) == 0;
@@ -684,6 +788,59 @@ bool ExpertGemvCase(const TypeCase& t, int M, int K, bool per_slot,
   return e < 2e-2 && dropped_zero;
 }
 
+// The FP32 expert GEMV against the specification's dequantized products in
+// double precision, directly and through the streamed store's pointer
+// table (which must match bit for bit).
+bool ExpertHostCase(const TypeCase& t, int M, int K, bool per_slot,
+                    std::mt19937& rng) {
+  constexpr int kExperts = 12;
+  constexpr int kSlots = 6;
+  const std::size_t expert_bytes =
+      static_cast<std::size_t>(M) * K / t.block_values * t.block_bytes;
+  const auto w = RandomBlocks(
+      t, static_cast<std::size_t>(kExperts) * M * K / t.block_values, rng);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(static_cast<std::size_t>(per_slot ? kSlots : 1) * K);
+  for (auto& v : x)
+    v = normal(rng);
+  const std::vector<int32_t> ids = {3, 11, 0, 7, -1, 5};
+  std::vector<float> slot_x(static_cast<std::size_t>(kSlots) * K);
+  for (int s = 0; s < kSlots; ++s)
+    std::copy_n(x.begin() + (per_slot ? static_cast<std::size_t>(s) * K : 0), K,
+                slot_x.begin() + static_cast<std::size_t>(s) * K);
+  const auto want = HostProducts(t, w, ids, slot_x, M, K);
+  std::vector<const void*> table_host(kExperts);
+  auto* dw = Device(w);
+  for (int e = 0; e < kExperts; ++e)
+    table_host[e] = reinterpret_cast<const uint8_t*>(dw) + e * expert_bytes;
+  auto* dtable = Device(table_host);
+  auto* dx = Device(x);
+  auto* dids = Device(ids);
+  const std::size_t n_out = static_cast<std::size_t>(M) * kSlots;
+  float *got = nullptr, *got_table = nullptr;
+  (void)Alloc(&got, sizeof(float) * n_out);
+  (void)Alloc(&got_table, sizeof(float) * n_out);
+  bool ok = !want.empty() &&
+            ds41_v41_gemv_experts(t.type, dw, expert_bytes, dids, kSlots, dx,
+                                  per_slot ? K : 0, 1, got, M, K) == 0 &&
+            ds41_v41_gemv_experts(t.type, dw, expert_bytes, dids, kSlots, dx,
+                                  per_slot ? K : 0, 1, got_table, M, K,
+                                  reinterpret_cast<const void* const*>(dtable),
+                                  1) == 0;
+  const auto g = ok ? Host(got, n_out) : std::vector<float>();
+  const auto gt = ok ? Host(got_table, n_out) : std::vector<float>();
+  const double e = ok ? RelativeError(g, want) : INFINITY;
+  const bool table_same =
+      ok && std::memcmp(g.data(), gt.data(), n_out * sizeof(float)) == 0;
+  std::printf("experts host %-8s M=%d K=%d per_slot=%d rel_err=%.2e table=%s\n",
+              t.name, M, K, per_slot, e, table_same ? "same" : "DIFFERENT");
+  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dtable),
+                  static_cast<void*>(dx), static_cast<void*>(dids),
+                  static_cast<void*>(got), static_cast<void*>(got_table)})
+    (void)hipFree(p);
+  return e < 1e-5 && table_same;
+}
+
 /* Fused gate/up SwiGLU (dense GEMV for Q5_K/Q8_0, routed experts for the IQ
  * types) against the two unfused matvecs and a host SwiGLU. */
 bool SwigluCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
@@ -802,6 +959,36 @@ bool DenseF16Case(const TypeCase& t, int M, int N, int K, int groups,
                t.type, dw, x16, y16, M, N, K, groups,
                DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_HALF) == 0 &&
            half_out();
+    /* QROPE heads: the first 448 rows of each 512 rounded as above, the
+     * rope rows the floats. */
+    if (same && groups == 1 && M % 512 == 0) {
+      const std::size_t heads = n_out / 512;
+      std::vector<uint8_t> want_mix(heads * DS41_V41_QROPE_HEAD_BYTES);
+      for (std::size_t head = 0; head < heads; ++head)
+        for (int d = 0; d < 512; ++d) {
+          uint8_t* dst = want_mix.data() + head * DS41_V41_QROPE_HEAD_BYTES;
+          if (d < 448)
+            std::memcpy(dst + d * 2, &ref16[head * 512 + d], 2);
+          else
+            std::memcpy(dst + 896 + (d - 448) * 4, &ref[head * 512 + d], 4);
+        }
+      uint8_t* mix = nullptr;
+      (void)Alloc(&mix, want_mix.size());
+      const auto mix_out = [&]() {
+        std::vector<uint8_t> got_mix(want_mix.size());
+        (void)hipMemcpy(got_mix.data(), mix, got_mix.size(),
+                        hipMemcpyDeviceToHost);
+        return got_mix == want_mix;
+      };
+      same = ds41_v41_dense_f16(t.type, dw, dx, mix, M, N, K, groups,
+                                DS41_V41_DENSE_OUT_QROPE) == 0 &&
+             mix_out() &&
+             ds41_v41_dense_f16(
+                 t.type, dw, x16, mix, M, N, K, groups,
+                 DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_QROPE) == 0 &&
+             mix_out();
+      (void)hipFree(mix);
+    }
     (void)hipFree(x16);
     (void)hipFree(y16);
     (void)hipFree(y);
@@ -855,14 +1042,15 @@ bool DenseF16Case(const TypeCase& t, int M, int N, int K, int groups,
 /* The FP16 matrix-core routed kernel against the FP32-activation expert
  * GEMV: the gate/up pair with its SwiGLU store (FP16 or FP32) over
  * per-token inputs, and the single projection over per-slot inputs. */
-bool RoutedPlanCase(const std::vector<int32_t>& ids, uint32_t experts) {
+bool RoutedPlanCase(const std::vector<int32_t>& ids, uint32_t experts,
+                    uint32_t tile_slots) {
   const uint32_t slots = (uint32_t)ids.size();
-  const uint32_t tile_cap = slots / 64 + experts;
+  const uint32_t tile_cap = slots / tile_slots + experts;
   std::vector<int32_t> want(slots + experts + 1 + tile_cap, -9);
   int32_t* bounds = want.data() + slots;
   int32_t* tiles = bounds + experts + 1;
-  const uint32_t live = ds41_v41_routed_plan(ids.data(), slots, experts,
-                                             want.data(), bounds, tiles);
+  const uint32_t live = ds41_v41_routed_plan(
+      ids.data(), slots, experts, want.data(), bounds, tiles, tile_slots);
   std::fill(tiles + live, tiles + tile_cap, -1);
   // Independently check stable grouping against a standard-library sort.
   std::vector<int32_t> sorted;
@@ -876,16 +1064,16 @@ bool RoutedPlanCase(const std::vector<int32_t>& ids, uint32_t experts) {
   auto* dids = Device(ids);
   std::vector<int32_t> got(want.size(), -9);
   auto* dplan = Device(got);
-  bool ok =
-      ds41_v41_routed_plan_device(dids, slots, experts, dplan, dplan + slots,
-                                  dplan + slots + experts + 1) == 0 &&
-      hipMemcpy(got.data(), dplan, got.size() * sizeof(int32_t),
-                hipMemcpyDeviceToHost) == hipSuccess &&
-      got == want;
+  bool ok = ds41_v41_routed_plan_device(
+                dids, slots, experts, dplan, dplan + slots,
+                dplan + slots + experts + 1, tile_slots) == 0 &&
+            hipMemcpy(got.data(), dplan, got.size() * sizeof(int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess &&
+            got == want;
   (void)hipFree(dids);
   (void)hipFree(dplan);
-  std::printf("device plan slots=%u experts=%u tiles=%u/%u %s\n", slots,
-              experts, live, tile_cap, ok ? "PASS" : "FAIL");
+  std::printf("device plan slots=%u experts=%u width=%u tiles=%u/%u %s\n",
+              slots, experts, tile_slots, live, tile_cap, ok ? "PASS" : "FAIL");
   return ok;
 }
 
@@ -896,20 +1084,24 @@ bool RoutedPlanCases(std::mt19937& rng) {
       std::vector<int32_t> ids(slots);
       for (auto& id : ids)
         id = (int32_t)(rng() % experts);
-      ok = RoutedPlanCase(ids, experts) && ok;
+      for (uint32_t width : {64u, 128u})
+        ok = RoutedPlanCase(ids, experts, width) && ok;
     }
   }
   std::vector<int32_t> ids(12288, 3);
   ids[0] = -1;
   ids[31] = 384;
   ids.back() = -1;
-  ok = RoutedPlanCase(ids, 384) && ok;
+  ok = RoutedPlanCase(ids, 384, 64) && ok;
+  ok = RoutedPlanCase(ids, 384, 128) && ok;
   std::fill(ids.begin(), ids.end(), -1);
-  return RoutedPlanCase(ids, 384) && ok;
+  return RoutedPlanCase(ids, 384, 64) && ok;
 }
 
+/* tile_slots 0 takes ds41_v41_routed_tile_slots. */
 bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
-                   int used, bool pair, std::mt19937& rng) {
+                   int used, bool pair, std::mt19937& rng,
+                   uint32_t tile_slots = 0) {
   constexpr float kLimit = 7.0f;
   const std::size_t expert_bytes =
       static_cast<std::size_t>(M) * K / t.block_values * t.block_bytes;
@@ -931,10 +1123,13 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
     for (int s = 0; s < used; ++s)
       ids[token * used + s] =
           (token % 3 + s * 7 + static_cast<int>(rng() % 2) * 31) % n_experts;
+  if (tile_slots == 0)
+    tile_slots = ds41_v41_routed_tile_slots(rows, n_experts);
   std::vector<int32_t> plan(rows + (n_experts + 1) + rows / 64 + n_experts);
   int32_t* bounds = plan.data() + rows;
-  uint32_t n_tiles = ds41_v41_routed_plan(
-      ids.data(), rows, n_experts, plan.data(), bounds, bounds + n_experts + 1);
+  uint32_t n_tiles =
+      ds41_v41_routed_plan(ids.data(), rows, n_experts, plan.data(), bounds,
+                           bounds + n_experts + 1, tile_slots);
   /* The reference reads one FP32 input row per slot. */
   std::vector<float> xs(static_cast<std::size_t>(rows) * K);
   for (int slot = 0; slot < rows; ++slot)
@@ -957,10 +1152,10 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
   (void)Alloc(&y16, sizeof(uint16_t) * n_out);
   (void)Alloc(&x16, sizeof(uint16_t) * x.size());
   const int32_t* dbounds = dplan + rows;
-  const bool planned =
-      ds41_v41_routed_plan_device(dids, rows, n_experts, dplan, dplan + rows,
-                                  dplan + rows + n_experts + 1) == 0;
-  n_tiles = (uint32_t)rows / 64 + (uint32_t)n_experts;
+  const bool planned = ds41_v41_routed_plan_device(
+                           dids, rows, n_experts, dplan, dplan + rows,
+                           dplan + rows + n_experts + 1, tile_slots) == 0;
+  n_tiles = (uint32_t)rows / tile_slots + (uint32_t)n_experts;
   bool ok = planned && n_tiles > 0 &&
             ds41_v41_gemv_experts(t.type, dg, expert_bytes, dids, rows, dxs, K,
                                   1, g, M, K) == 0 &&
@@ -970,15 +1165,75 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
   if (pair)
     ok = ok &&
          ds41_v41_routed_f16(t.type, dg, du, expert_bytes, x16, used, dplan,
-                             dbounds, dbounds + n_experts + 1, n_tiles, droute,
-                             kLimit, y, 0, M, K) == 0 &&
+                             dbounds, dbounds + n_experts + 1, n_tiles,
+                             tile_slots, droute, kLimit, y, 0, M, K) == 0 &&
          ds41_v41_routed_f16(t.type, dg, du, expert_bytes, x16, used, dplan,
-                             dbounds, dbounds + n_experts + 1, n_tiles, droute,
-                             kLimit, y16, 1, M, K) == 0;
+                             dbounds, dbounds + n_experts + 1, n_tiles,
+                             tile_slots, droute, kLimit, y16, 1, M, K) == 0;
   else
-    ok = ok && ds41_v41_routed_f16(t.type, dg, nullptr, expert_bytes, x16, 1,
-                                   dplan, dbounds, dbounds + n_experts + 1,
-                                   n_tiles, nullptr, 0.0f, y, 0, M, K) == 0;
+    ok = ok &&
+         ds41_v41_routed_f16(t.type, dg, nullptr, expert_bytes, x16, 1, dplan,
+                             dbounds, dbounds + n_experts + 1, n_tiles,
+                             tile_slots, nullptr, 0.0f, y, 0, M, K) == 0;
+  /* The same launch in three row ranges of the plan, with the sorted layout
+   * the TP2 prefill pipelines: a gate/up pair stores plan position p at row
+   * p, and a single projection reads position p's activations from row p.
+   * Both must equal the unranged launch bit for bit. */
+  bool ranged = ok;
+  if (ok) {
+    std::vector<int32_t> order(rows);
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(order.data(), dplan, rows * sizeof(int32_t),
+                    hipMemcpyDeviceToHost);
+    const int32_t cut[] = {0, rows / 3, 2 * rows / 3, rows};
+    if (pair) {
+      uint16_t* ys = nullptr;
+      ranged = Alloc(&ys, sizeof(uint16_t) * n_out) == hipSuccess;
+      for (int i = 0; ranged && i < 3; ++i)
+        ranged =
+            ds41_v41_routed_f16_range(
+                t.type, dg, du, expert_bytes, x16, used, dplan, dbounds,
+                dbounds + n_experts + 1, n_tiles, tile_slots, droute, kLimit,
+                ys, 1, M, K, nullptr, nullptr, cut[i], cut[i + 1], 1) == 0;
+      if (ranged) {
+        std::vector<uint16_t> full(n_out), sorted(n_out);
+        (void)hipDeviceSynchronize();
+        (void)hipMemcpy(full.data(), y16, n_out * sizeof(uint16_t),
+                        hipMemcpyDeviceToHost);
+        (void)hipMemcpy(sorted.data(), ys, n_out * sizeof(uint16_t),
+                        hipMemcpyDeviceToHost);
+        for (int pos = 0; ranged && pos < rows; ++pos)
+          ranged = order[pos] >= 0 &&
+                   std::memcmp(&sorted[static_cast<std::size_t>(pos) * M],
+                               &full[static_cast<std::size_t>(order[pos]) * M],
+                               M * sizeof(uint16_t)) == 0;
+      }
+      (void)hipFree(ys);
+    } else {
+      std::vector<float> xo(static_cast<std::size_t>(rows) * K);
+      for (int pos = 0; pos < rows; ++pos)
+        std::memcpy(&xo[static_cast<std::size_t>(pos) * K],
+                    &x[static_cast<std::size_t>(order[pos]) * K],
+                    K * sizeof(float));
+      auto* dxo = Device(xo);
+      uint16_t* xo16 = nullptr;
+      float* ys = nullptr;
+      ranged = dxo &&
+               Alloc(&xo16, sizeof(uint16_t) * xo.size()) == hipSuccess &&
+               Alloc(&ys, sizeof(float) * n_out) == hipSuccess &&
+               ds41_v41_to_half(dxo, xo16, xo.size()) == 0;
+      for (int i = 0; ranged && i < 3; ++i)
+        ranged =
+            ds41_v41_routed_f16_range(
+                t.type, dg, nullptr, expert_bytes, xo16, 1, dplan, dbounds,
+                dbounds + n_experts + 1, n_tiles, tile_slots, nullptr, 0.0f, ys,
+                0, M, K, nullptr, nullptr, cut[i], cut[i + 1], 1) == 0;
+      ranged = ranged && Host(ys, n_out) == Host(y, n_out);
+      for (void* q : {static_cast<void*>(dxo), static_cast<void*>(xo16),
+                      static_cast<void*>(ys)})
+        (void)hipFree(q);
+    }
+  }
   double e = INFINITY, e16 = 0.0;
   if (ok) {
     const auto hg = Host(g, n_out);
@@ -1003,8 +1258,9 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
   }
   std::printf(
       "routed f16 %-8s M=%d K=%d tokens=%d experts=%d pair=%d tiles=%u "
-      "rel_err=%.2e half_out_err=%.2e\n",
-      t.name, M, K, n_tokens, n_experts, pair, n_tiles, e, e16);
+      "rel_err=%.2e half_out_err=%.2e ranged=%s\n",
+      t.name, M, K, n_tokens, n_experts, pair, n_tiles, e, e16,
+      ranged ? "same" : "DIFFERENT");
   for (void* p :
        {static_cast<void*>(dg), static_cast<void*>(du), static_cast<void*>(dx),
         static_cast<void*>(dxs), static_cast<void*>(dids),
@@ -1012,7 +1268,52 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
         static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(y),
         static_cast<void*>(y16), static_cast<void*>(x16)})
     (void)hipFree(p);
-  return e < 2e-3 && e16 < 2e-3;
+  return e < 2e-3 && e16 < 2e-3 && ranged;
+}
+
+/* Every Q2_S64 token width against its single-token columns, bit for bit:
+ * each width's kernel (2, 4, 5, 8, 10, 16, 20 columns, partial or exact)
+ * keeps the n = 1 reduction order. */
+bool Q2S64TokensCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
+  const auto w =
+      RandomBlocks(t, static_cast<std::size_t>(M) * K / t.block_values, rng);
+  constexpr int kMax = static_cast<int>(DS41_V41_Q2S64_MAX_TOKENS);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(static_cast<std::size_t>(kMax) * K);
+  for (auto& v : x)
+    v = normal(rng);
+  auto* dw = Device(w);
+  auto* dx = Device(x);
+  uint8_t* dq2 = nullptr;
+  float *yn = nullptr, *y1 = nullptr;
+  bool ok = dw && dx &&
+            Alloc(&dq2, static_cast<std::size_t>(M) * (K / 256) *
+                            DS41_V41_Q2S64_BLOCK_BYTES) == hipSuccess &&
+            Alloc(&yn, static_cast<std::size_t>(M) * kMax * 4) == hipSuccess &&
+            Alloc(&y1, static_cast<std::size_t>(M) * kMax * 4) == hipSuccess &&
+            ds41_v41_quantize_q2s64(t.type, dw, dq2, M, K) == 0;
+  for (int c = 0; ok && c < kMax; ++c)
+    ok =
+        ds41_v41_gemv_q2s64(dq2, dx + static_cast<std::size_t>(c) * K,
+                            y1 + static_cast<std::size_t>(c) * M, M, K, 1) == 0;
+  const auto one =
+      ok ? Host(y1, static_cast<std::size_t>(M) * kMax) : std::vector<float>{};
+  for (const int n : {2, 3, 4, 5, 7, 8, 10, 13, 16, 17, 20}) {
+    bool same = ok && ds41_v41_gemv_q2s64(dq2, dx, yn, M, K, n) == 0;
+    if (same) {
+      const auto got = Host(yn, static_cast<std::size_t>(M) * n);
+      same = std::memcmp(got.data(), one.data(), got.size() * 4) == 0;
+    }
+    std::printf("q2s64 tokens %-6s M=%d K=%d n=%d %s\n", t.name, M, K, n,
+                same ? "exact" : "DIFF");
+    ok = same && ok;
+  }
+  for (void* p :
+       {static_cast<void*>(dw), static_cast<void*>(dx), static_cast<void*>(dq2),
+        static_cast<void*>(yn), static_cast<void*>(y1)})
+    if (p)
+      (void)hipFree(p);
+  return ok;
 }
 
 // Tests Q2_S64 head quantization, bit-invariance across n = 1..10, Q4_M256
@@ -1150,6 +1451,7 @@ int main(int argc, char** argv) {
   std::mt19937 rng(41);
   bool ok = RoutedPlanCases(rng);
   ok = Iq2XsKnownCase() && ok;
+  ok = Mxfp4KnownCase() && ok;
   ok = SignHelpersCase() && ok;
   if (argc == 2 && std::strcmp(argv[1], "--routed-plan") == 0) {
     for (const auto& t : kTypes) {
@@ -1178,6 +1480,7 @@ int main(int argc, char** argv) {
     if (t.type == 8 || t.type == 13 || t.type == 14) {
       ok = DenseF16Case(t, 256, 37, 1280, 1, rng) && ok;
       ok = DenseF16Case(t, 512, 300, 2304, 1, rng) && ok;
+      ok = DenseF16Case(t, 1024, 37, 512, 1, rng) && ok;
       ok = DenseF16Case(t, 256, 130, 512, 4, rng) && ok;
     }
     if (t.type == 8 || t.type == 13 || t.type == 14) {
@@ -1191,6 +1494,7 @@ int main(int argc, char** argv) {
       }
       ok = SwigluCase(t, 2304, 5120, rng) && ok;
       ok = Q2S64MarkovQ4Case(t, 1024, 5120, rng) && ok;
+      ok = Q2S64TokensCase(t, 300, 1280, rng) && ok;
     }
     if (t.type != 8 && t.type != 13 && t.type != 14) {
       ok = ExpertGemvCase(t, 2304, 5120, false, rng) && ok;
@@ -1214,12 +1518,18 @@ int main(int argc, char** argv) {
         ok = RoutedF16Case(t, 256, 1024, 200, n_experts, 6, true, rng) && ok;
         ok = RoutedF16Case(t, 512, 2304, 200, n_experts, 6, false, rng) && ok;
       }
+      // 128-slot tiles, partly filled (75 slots per expert on average).
+      ok = RoutedF16Case(t, 256, 1024, 200, 16, 6, true, rng, 128) && ok;
+      ok = RoutedF16Case(t, 512, 2304, 200, 16, 6, false, rng, 128) && ok;
       if (t.type == 17) {
         ok = RoutedF16Case(t, 33, 256, 33, 16, 6, true, rng) && ok;
         ok = RoutedF16Case(t, 33, 256, 33, 16, 6, false, rng) && ok;
       }
     }
   }
+  ok = DenseF16Case(kQ4K, 256, 37, 1280, 1, rng) && ok;
+  ok = DenseF16Case(kQ4K, 512, 300, 2304, 1, rng) && ok;
+  ok = DenseF16Case(kQ4K, 256, 130, 512, 4, rng) && ok;
   for (const auto& t : kExpertOnlyTypes) {
     ok = MoeVecCase(t, 256, 1024, 1, 6, rng) && ok;
     ok = MoeVecCase(t, 128, 2304, 6, 1, rng) && ok;
@@ -1230,9 +1540,39 @@ int main(int argc, char** argv) {
       ok = ExpertTokensCase(t, 512, 2304, n, rng) && ok;
     for (const int n_experts : {16, 384})
       ok = RoutedF16Case(t, 512, 2304, 200, n_experts, 6, false, rng) && ok;
+    if (t.type == 10)
+      ok = RoutedF16Case(t, 256, 1024, 40, 64, 8, true, rng) && ok;
+    if (t.type == 18) {
+      // IQ3_XXS also serves gate and up.
+      ok = SwigluCase(t, 2304, 5120, rng) && ok;
+      for (const int n_experts : {16, 384})
+        ok = RoutedF16Case(t, 256, 1024, 200, n_experts, 6, true, rng) && ok;
+      ok = RoutedF16Case(t, 33, 256, 33, 16, 6, true, rng) && ok;
+    }
     ok = RoutedF16Case(t, 5120, 2304, 300, 384, 6, false, rng) && ok;
+    ok = RoutedF16Case(t, 512, 2304, 300, 8, 6, false, rng, 128) && ok;
     ok = RoutedF16Case(t, 33, 256, 33, 16, 6, false, rng) && ok;
   }
+  /* MXFP4: the vendored mmvq against the specification (checks the host
+   * reference too), then the FP32 expert GEMV against both. */
+  ok = MoeVecCase(kMxfp4, 256, 1024, 1, 6, rng) && ok;
+  ok = MoeVecCase(kMxfp4, 128, 2304, 6, 1, rng) && ok;
+  ok = ExpertHostCase(kMxfp4, 2304, 5120, false, rng) && ok;
+  ok = ExpertHostCase(kMxfp4, 5120, 2304, true, rng) && ok;
+  ok = ExpertHostCase(kMxfp4, 96, 256, true, rng) && ok;
+  ok = ExpertGemvCase(kMxfp4, 2304, 5120, false, rng) && ok;
+  ok = ExpertGemvCase(kMxfp4, 512, 2304, true, rng) && ok;
+  ok = ExpertGemvCase(kMxfp4, 5120, 2304, true, rng) && ok;
+  for (const int n : {2, 3, 4, 5, 6, 7, 8, 12, 16})
+    ok = ExpertTokensCase(kMxfp4, 512, 2304, n, rng) && ok;
+  ok = SwigluCase(kMxfp4, 2304, 5120, rng) && ok;
+  for (const int n_experts : {16, 384}) {
+    ok = RoutedF16Case(kMxfp4, 256, 1024, 200, n_experts, 6, true, rng) && ok;
+    ok = RoutedF16Case(kMxfp4, 512, 2304, 200, n_experts, 6, false, rng) && ok;
+  }
+  ok = RoutedF16Case(kMxfp4, 5120, 2304, 300, 384, 6, false, rng) && ok;
+  ok = RoutedF16Case(kMxfp4, 33, 256, 33, 16, 6, true, rng) && ok;
+  ok = RoutedF16Case(kMxfp4, 33, 256, 33, 16, 6, false, rng) && ok;
   ds41_mmq_cleanup();
   if (g_failed_allocations > 0)
     std::printf(

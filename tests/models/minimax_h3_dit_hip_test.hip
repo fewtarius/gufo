@@ -17,12 +17,12 @@
 #include <string_view>
 #include <vector>
 
-#include "src/runtime/hip/arch.hpp"
 #include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
 #include "src/platform/crypto/sha256.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 namespace {
 

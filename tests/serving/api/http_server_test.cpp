@@ -592,6 +592,31 @@ void TestExpectContinue() {
                413);
 }
 
+// The images of a request share 3/4 of the body limit, at least 20 MiB
+// (#1971): two 11 MiB images fit a 32 MiB body in every chat API.
+void TestImageBudgetFollowsBodyLimit() {
+  RunningServer server({.max_request_body_bytes = std::size_t{32} << 20});
+  server.backend->image_support = true;
+  const auto url = "data:image/png;base64," +
+                   std::string((std::size_t{11} << 20) / 3 * 4, 'A');
+  const auto chat_image =
+      R"({"type":"image_url","image_url":{"url":")" + url + R"("}})";
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"model":"test","messages":[{"role":"user",)"
+                           R"("content":[)" +
+                               chat_image + "," + chat_image + "]}]}"),
+               200);
+  assert(server.backend->LastCall().chat.messages.back().images.size() == 2);
+  const auto input_image =
+      R"({"type":"input_image","image_url":")" + url + R"("})";
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"model":"test","input":[{"role":"user",)"
+                           R"("content":[)" +
+                               input_image + "," + input_image + "]}]}"),
+               200);
+  assert(server.backend->LastCall().chat.messages.back().images.size() == 2);
+}
+
 void TestFallbackBackendMetrics() {
   namespace metrics = gufo::server::testing;
   RunningServer server;
@@ -1001,8 +1026,9 @@ void TestLlamaSlotsAndMetrics() {
     assert(slot.find("state")->as_double() == (processing ? 1 : 0));
     assert(slot.find("task_id")->as_double() ==
            slot.find("id_task")->as_double());
-    for (const char* key : {"n_prompt_tokens", "n_prompt_tokens_cache",
-                            "n_prompt_tokens_processed"}) {
+    for (const char* key :
+         {"n_prompt_tokens", "n_prompt_tokens_cache",
+          "n_prompt_tokens_processed", "prompt_ms", "predicted_ms"}) {
       assert(slot.find(key)->is_number());
     }
     assert(slot.find("prompt")->is_string() &&
@@ -1042,6 +1068,8 @@ void TestLlamaSlotsAndMetrics() {
       .processed_prompt_tokens = 2,
       .generated_tokens = 3,
       .remaining_tokens = 5,
+      .prefill_ms = 12.5,
+      .decode_ms = 30.25,
   };
   slots = gufo::json::parse(get("/v1/slots"));
   assert(slots.size() == 2);
@@ -1052,7 +1080,10 @@ void TestLlamaSlotsAndMetrics() {
          busy.member_size("id_task") == 42 &&
          busy.member_size("n_prompt_tokens") == 10 &&
          busy.member_size("n_prompt_tokens_cache") == 8 &&
-         busy.member_size("n_prompt_tokens_processed") == 2);
+         busy.member_size("n_prompt_tokens_processed") == 2 &&
+         busy.find("prompt_ms")->as_double() == 12.5 &&
+         busy.find("predicted_ms")->as_double() == 30.25);
+  assert(slots.items()[0].find("predicted_ms")->as_double() == 0.0);
   const auto& token = busy.find("next_token")->items().front();
   assert(token.member_size("n_remain") == 5 &&
          token.member_size("n_decoded") == 3);
@@ -4798,6 +4829,7 @@ int main() {
   TestCorsPreflight();
   TestFramingAndMetrics();
   TestExpectContinue();
+  TestImageBudgetFollowsBodyLimit();
   TestFallbackBackendMetrics();
   TestLlamaProps();
   TestApplyTemplate();

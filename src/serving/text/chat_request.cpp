@@ -236,10 +236,13 @@ struct Decoder {
       case GUFO_CHAT_FIELD_RESPONSE_FORMAT:
         try {
           chat.response_format = ParseResponseFormat(found);
+          chat.response_format_json.clear();
+          chat.response_format_responses = false;
           if (chat.response_format) {
             if (const auto* specification = found->find("json_schema"))
               chat.response_format_description =
                   specification->member_str("description");
+            chat.response_format_json = text;
           }
         } catch (const std::exception& error) {
           return Reject(
@@ -291,8 +294,13 @@ struct Decoder {
       case GUFO_CHAT_FIELD_TEXT_FORMAT:
         try {
           chat.response_format = ParseResponseFormat(found, true);
-          if (chat.response_format)
+          chat.response_format_json.clear();
+          chat.response_format_responses = false;
+          if (chat.response_format) {
             chat.response_format_description = found->member_str("description");
+            chat.response_format_json = text;
+            chat.response_format_responses = true;
+          }
         } catch (const std::exception& error) {
           return Reject(
               ChatRejection(400, error.what(), "invalid_response_format"));
@@ -637,6 +645,7 @@ std::optional<HttpResponse> DecodeChatRequest(
     const ChatDecodeEnvironment& environment, DecodedChatRequest* output) {
   core::ImageReadBudget budget;
   budget.accepts_images = environment.accepts_images;
+  budget.remaining_bytes = environment.image_budget_bytes;
   Decoder decoder(environment, budget);
   const GufoChatDefaults defaults{
       .model_id = {Bytes(environment.model_id), environment.model_id.size()},

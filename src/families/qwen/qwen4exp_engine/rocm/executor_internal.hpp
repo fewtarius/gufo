@@ -100,6 +100,8 @@ inline WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 inline constexpr std::uint32_t kVecBatch = 8;
+/// Rows of a decode batch's fused HC mixer (HcMixQ8Fused's widest launch).
+inline constexpr std::uint32_t kFusedMixerRows = 12;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 inline constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width: every prefill pass, even
@@ -144,8 +146,16 @@ inline constexpr std::uint32_t kAttnSplits = 8;
 [[nodiscard]] inline bool DenseQ8OrHalf(const DeviceTensor& w) noexcept {
   return w.type == GgmlType::kQ8_0 || w.f16_projection;
 }
+/// A BF16 projection with a 12.25-bit copy (DeviceTensor::c12) is read from
+/// the copy: fewer bytes per tile, the same F16 values and results.
 [[nodiscard]] inline DenseWeights WeightsOf(const DeviceTensor& w) noexcept {
-  return w.f16_projection ? DenseWeights::kF16 : DenseWeights::kQ8_0;
+  if (!w.f16_projection)
+    return DenseWeights::kQ8_0;
+  return w.c12 != nullptr ? DenseWeights::kC12 : DenseWeights::kF16;
+}
+/// The weight rows WeightsOf(w) names.
+[[nodiscard]] inline const void* DenseRowsOf(const DeviceTensor& w) noexcept {
+  return WeightsOf(w) == DenseWeights::kC12 ? w.c12 : w.data;
 }
 
 /// Wide dense Q8_0 projections take the F16 WMMA GEMM (F16 activation
@@ -196,6 +206,9 @@ inline constexpr std::uint32_t kWideSetStep = 1024;
 inline constexpr std::size_t kPrefetchOutputBytes = std::size_t{12} << 20;
 inline constexpr std::size_t kPrefetchMixerBytes = std::size_t{4} << 20;
 inline constexpr std::uint32_t kPrefetchBlocks = 16;
+inline constexpr std::size_t kStepPrefetchMixerBytes = std::size_t{8} << 20;
+inline constexpr std::size_t kStepPrefetchInputBytes = std::size_t{16} << 20;
+inline constexpr std::uint32_t kStepPrefetchBlocks = 80;
 /// Head of the next projection that a fused decode mixer's idle blocks load
 /// into the cache once its down tiles are done (HcFusedMix::next).
 /// 512 KiB and 2 MiB measured the same, 3 MiB slower.

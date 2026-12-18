@@ -74,6 +74,14 @@ void RequestShutdown(int signal) noexcept {
   shutdown_signal.store(signal, std::memory_order_relaxed);
 }
 
+}  // namespace
+
+bool ShutdownRequested() noexcept {
+  return shutdown_signal.load(std::memory_order_relaxed) != 0;
+}
+
+namespace {
+
 class ShutdownSignals {
 public:
   ShutdownSignals() {
@@ -956,6 +964,7 @@ std::optional<HttpResponse> DecodeCompatibilityChat(
     ChatApi api, const HttpRequest& req, TextGenerationBackend& b,
     DecodedChatRequest* decoded) {
   auto environment = ChatEnvironment(b);
+  environment.image_budget_bytes = req.image_budget_bytes;
   environment.compatibility =
       [&b](ChatApi api, const json::Value& body, std::optional<bool> thinking,
            std::size_t* max_tokens, sampling::SamplingConfig* sampling) {
@@ -1283,6 +1292,8 @@ HttpResponse LlamaSlots(const HttpRequest&, TextGenerationBackend& b) {
     slot["n_prompt_tokens"] = session.prompt_tokens;
     slot["n_prompt_tokens_cache"] = session.cached_prompt_tokens;
     slot["n_prompt_tokens_processed"] = session.processed_prompt_tokens;
+    slot["prompt_ms"] = session.prefill_ms;
+    slot["predicted_ms"] = session.decode_ms;
     slot["prompt"] = "";
     slot["next_token"] = json::Value::array();
     slot["next_token"].push_back(std::move(next_token));
@@ -1494,6 +1505,11 @@ void HttpServer::register_routes() {
           item["scale"] = static_cast<double>(entry.scale);
           item["task_name"] = entry.task_name;
           item["prompt_prefix"] = entry.prompt_prefix;
+          if (entry.kind != ext::TextAdapterKind::kLora)
+            item["steering"] =
+                entry.kind == ext::TextAdapterKind::kSteeringAblation
+                    ? "ablation"
+                    : "addition";
           list.push_back(std::move(item));
         }
         return Ok(list);
@@ -1938,6 +1954,8 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
     req.client_id = std::move(client);
   }
   req.request_id = "r" + std::to_string(next_request.fetch_add(1) + 1);
+  req.image_budget_bytes =
+      RequestImageBudgetBytes(options_.max_request_body_bytes);
   bool traced = false;
   std::string traced_stream;
   std::mutex traced_mutex;

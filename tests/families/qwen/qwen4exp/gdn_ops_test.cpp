@@ -1,3 +1,4 @@
+#include <gufo/ext/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -91,6 +93,58 @@ void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
   CheckHip(hipMemcpy(destination->get(), source.data(), destination->bytes(),
                      hipMemcpyHostToDevice),
            "upload");
+}
+
+/// Runs a GatedDeltaNetBatch launch (`launch(fused_state)`) unfused, then
+/// fused from the same starting bytes: every listed buffer must end with
+/// the same bytes, and the fused counters must be zero again.
+template<typename Launch>
+void CheckFusedBatch(
+    const Launch& launch,
+    std::initializer_list<std::pair<void*, std::size_t>> buffers) {
+  std::vector<std::vector<std::uint8_t>> before, unfused;
+  for (const auto& [p, n] : buffers) {
+    before.emplace_back(n);
+    CheckHip(hipMemcpy(before.back().data(), p, n, hipMemcpyDeviceToHost),
+             "fused check save");
+  }
+  launch(nullptr);
+  CheckHip(hipDeviceSynchronize(), "unfused batch");
+  for (const auto& [p, n] : buffers) {
+    unfused.emplace_back(n);
+    CheckHip(hipMemcpy(unfused.back().data(), p, n, hipMemcpyDeviceToHost),
+             "unfused batch result");
+  }
+  std::size_t i = 0;
+  for (const auto& [p, n] : buffers)
+    CheckHip(hipMemcpy(p, before[i++].data(), n, hipMemcpyHostToDevice),
+             "fused check restore");
+  const std::size_t state_bytes = 8 * q::GdnFusedStateBytes();
+  void* state = nullptr;
+  CheckHip(hipMalloc(&state, state_bytes), "fused batch state");
+  CheckHip(hipMemset(state, 0, state_bytes), "fused batch state");
+  launch(state);
+  CheckHip(hipDeviceSynchronize(), "fused batch");
+  i = 0;
+  for (const auto& [p, n] : buffers) {
+    std::vector<std::uint8_t> fused(n);
+    CheckHip(hipMemcpy(fused.data(), p, n, hipMemcpyDeviceToHost),
+             "fused batch result");
+    if (fused != unfused[i++])
+      throw std::runtime_error("fused GDN batch changed a buffer");
+  }
+  for (std::size_t r = 0; r < 8; ++r) {
+    std::array<unsigned, 5> counters{};
+    CheckHip(hipMemcpy(counters.data(),
+                       static_cast<std::uint8_t*>(state) +
+                           r * q::GdnFusedStateBytes(),
+                       sizeof(counters), hipMemcpyDeviceToHost),
+             "fused batch counters");
+    for (const unsigned c : counters)
+      if (c != 0)
+        throw std::runtime_error("fused GDN batch left a counter set");
+  }
+  CheckHip(hipFree(state), "fused batch state");
 }
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
@@ -414,6 +468,11 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       HipBuffer<float> current_state(kStateCount), current_conv(kConvState);
       HipBuffer<float> current_out(kOut);
       HipBuffer<q::GdnBatchItem> batch_items(3);
+      // The batch epilogue's Q8_1 rows, one row of padding in front so the
+      // item's offset from the batch's first row is exercised.
+      const std::size_t q8_bytes = qwen4exp_mmq_q8_1_bytes(kTokens + 1, kZ);
+      const std::size_t q8_row = qwen4exp_mmq_q8_1_bytes(1, kZ);
+      HipBuffer<std::uint8_t> out_q8(q8_bytes), ref_q8(q8_bytes);
       auto forward = [&](std::uint32_t n, float* ss, float* cs,
                          bool batch = false) {
         q::RollbackRows states, convs;
@@ -445,11 +504,24 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           CheckHip(hipMemcpy(batch_items.get(), items.data(),
                              batch_items.bytes(), hipMemcpyHostToDevice),
                    "batch descriptors");
-          if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens,
-                                     2U, kChannels, kZ, d_conv_w.get(),
-                                     d_a.get(), d_dt.get(), d_norm_w.get(),
-                                     kKHeads, kVHeads, kEps, nullptr))
-            throw std::runtime_error("GDN batch launch failed");
+          CheckHip(hipMemset(out_q8.get(), 0x5A, q8_bytes), "clear Q8 rows");
+          // The batch's first row one row before the item's own: only the
+          // pointer difference reaches the kernel.
+          CheckFusedBatch(
+              [&](void* fused) {
+                if (!q::GatedDeltaNetBatch(
+                        batch_items.get(), items.size(), kTokens, 2U, kChannels,
+                        kZ, d_conv_w.get(), d_a.get(), d_dt.get(),
+                        d_norm_w.get(), kKHeads, kVHeads, kEps, nullptr,
+                        current_out.get() - kZ, out_q8.get(), fused))
+                  throw std::runtime_error("GDN batch launch failed");
+              },
+              {{current_state.get(), current_state.bytes()},
+               {current_conv.get(), current_conv.bytes()},
+               {current_out.get(), current_out.bytes()},
+               {state_snaps.get(), state_snaps.bytes()},
+               {conv_snaps.get(), conv_snaps.bytes()},
+               {out_q8.get(), out_q8.bytes()}});
           return;
         }
         q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ,
@@ -482,6 +554,25 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           !exact(Download(&conv_snaps, saved * kConvState + kGuard),
                  saved_convs))
         throw std::runtime_error("GDN batch changed output or rollback state");
+      {
+        // The epilogue's Q8_1 rows (one row in) equal quantize_q8_1 of the
+        // F32 rows it wrote; the padding row in front stays untouched.
+        CheckHip(hipMemset(ref_q8.get(), 0x5A, q8_bytes), "clear reference");
+        if (qwen4exp_mmq_quantize_q8_1(current_out.get(), ref_q8.get() + q8_row,
+                                       static_cast<int>(kTokens),
+                                       static_cast<int>(kZ), nullptr) != 0)
+          throw std::runtime_error("reference quantization failed");
+        CheckHip(hipDeviceSynchronize(), "reference quantization");
+        std::vector<std::uint8_t> got(q8_bytes), want(q8_bytes);
+        CheckHip(hipMemcpy(got.data(), out_q8.get(), q8_bytes,
+                           hipMemcpyDeviceToHost),
+                 "download Q8 rows");
+        CheckHip(hipMemcpy(want.data(), ref_q8.get(), q8_bytes,
+                           hipMemcpyDeviceToHost),
+                 "download reference");
+        if (got != want)
+          throw std::runtime_error("GDN batch Q8_1 rows differ from quantize");
+      }
       for (std::size_t i = 0; i < kGuard; ++i) {
         if (saved_states[i] != kSentinel ||
             saved_convs[saved * kConvState + i] != kSentinel) {
@@ -556,12 +647,20 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           CheckHip(hipMemcpy(batch_items.get(), items.data(),
                              batch_items.bytes(), hipMemcpyHostToDevice),
                    "batch descriptors");
-          if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens,
-                                     2U, kChannels, kZ, d_conv_w.get(),
-                                     d_a.get(), d_dt.get(), d_norm_w.get(),
-                                     kKHeads, kVHeads, kEps, nullptr))
-            throw std::runtime_error("GDN batch launch failed");
-          CheckHip(hipDeviceSynchronize(), "chained batch");
+          CheckFusedBatch(
+              [&](void* fused) {
+                if (!q::GatedDeltaNetBatch(
+                        batch_items.get(), items.size(), kTokens, 2U, kChannels,
+                        kZ, d_conv_w.get(), d_a.get(), d_dt.get(),
+                        d_norm_w.get(), kKHeads, kVHeads, kEps, nullptr,
+                        nullptr, nullptr, fused))
+                  throw std::runtime_error("GDN batch launch failed");
+              },
+              {{current_state.get(), current_state.bytes()},
+               {current_conv.get(), current_conv.bytes()},
+               {current_out.get(), current_out.bytes()},
+               {ring.get(), ring.bytes()},
+               {conv_snaps.get(), conv_snaps.bytes()}});
         };
         const auto item = [&](std::uint32_t n, q::RollbackRows convs,
                               float* ring_rows, const float* history,

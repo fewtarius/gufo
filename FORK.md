@@ -18,6 +18,7 @@ files that Laguna's presence requires.
 | **Native tool calls** | Laguna's `<tool_call>{name}<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` dialect, compiled into the sampler as a grammar and read back by a scanner. |
 | **KV row codec** | A model-agnostic q8_0/q4_0 row codec in `src/runtime/quant/kv_codec/`, with the contract in [docs/kv-codec.md](docs/kv-codec.md). The Laguna engine and the Qwen runner can store their K/V cache as q8_0. See [Laguna](docs/internal/models/laguna/KV-Q8.md) and [Qwen](docs/internal/models/qwen3.8-27b/KV-Q8.md). |
 | **Sampled-request speculation** | The server drafts for sampled requests as well as greedy ones, using the prompt CLI's acceptance rule. |
+| **NemoChonk Nano** | Mistral 5 Nano Preview, 95.2B total and 6.7B active parameters, from Mistral's safetensors checkpoint on gfx1151: 32 Gated DeltaProduct layers, 8 sparse-attention layers with a lightning indexer, 28 latent-MoE layers and the model's MTP layer for drafting. Adopted from [lucasmcoleman/nemochonk-gufo-extension](https://github.com/lucasmcoleman/nemochonk-gufo-extension) (MIT); see [docs/models/nemochonk.md](docs/models/nemochonk.md). |
 
 ## What this fork does not carry
 
@@ -129,6 +130,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | File | Why |
 |---|---|
 | `src/runtime/constraint/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. |
+| `src/runtime/constraint/json_constraint.cpp` | Upstream gufo#2141 (`cea9eab`) cherry-picked: a tool syntax whose arguments are one JSON object after a delimited name needs no closing marker. NemoChonk's `[TOOL_CALLS]name[ARGS]{...}` format has none. Drop this pick when the next upstream merge carries it. |
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
 | `src/cli/main.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
 | `src/serving/text/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. `--cache-ram-bytes` itself is parsed by the Rust command line in `src/cli/dispatch`. |
@@ -246,3 +248,10 @@ was first brought up. The KV row codec's numeric contract was derived from
 the [Gufetto](https://github.com/fewtarius/gufetto) fork's Flash-Next q8 KV
 work; the implementation here is independent. See `NOTICE` and
 `THIRD_PARTY_NOTICES.md`.
+
+NemoChonk Nano support was adopted from
+[lucasmcoleman/nemochonk-gufo-extension](https://github.com/lucasmcoleman/nemochonk-gufo-extension)
+0.1.12 (MIT). Its `src/models/nemochonk/` keeps the original file layout and
+licences, including the inkling2 JSON and pre-tokenizer code under
+`third_party/inkling2/` and the MiMo-V2.6 prompt-cache adapter's licence under
+`third_party/mimo_v26/`.

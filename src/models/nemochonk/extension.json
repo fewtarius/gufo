@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.12",
+  "api_version": ">= 0.3.92",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "nemochonk",
+      "capability": "text_generation",
+      "keys": [
+        "safetensors:nemochonk"
+      ],
+      "model_ids": [
+        "NemoChonk-Nano-95B-A7B"
+      ],
+      "speculative": [
+        "mtp"
+      ],
+      "target": "gufo_nemochonk_text",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_nemochonk": {
+      "requires": []
+    },
+    "gufo_nemochonk_text": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "nemochonk_options_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_text_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_oracle": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": [
+    "LICENSE",
+    "third_party/inkling2/LICENSE",
+    "third_party/mimo_v26/LICENSE"
+  ],
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*",
+      "third_party/**"
+    ],
+    "exclude": [
+      "tests/"
+    ]
+  },
+  "docs": {
+    "title": "NemoChonk Nano",
+    "inputs": "Mistral safetensors checkpoint; text",
+    "guide": "docs/models/nemochonk.md"
+  },
+  "tests": [
+    {
+      "target": "nemochonk_options_test",
+      "ctest": "nemochonk\\.options",
+      "check_pr": true,
+      "windows_build": false
+    }
+  ],
+  "test_labels": [
+    "nemochonk"
+  ],
+  "models": [
+    {
+      "id": "nemochonk",
+      "provider": "nemochonk",
+      "license": "other",
+      "description": "NemoChonk Nano 95B-A7B Preview, Mistral safetensors checkpoint and tekken tokenizer",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
+          },
+          "include": [
+            "consolidated-*.safetensors",
+            "consolidated.safetensors.index.json",
+            "tekken.json",
+            "params.json"
+          ]
+        }
+      ]
+    }
+  ],
+  "vendored_paths": [
+    "src/models/nemochonk/third_party/"
+  ]
+}

@@ -24,6 +24,7 @@ def main() -> int:
         "src/models/deepseek41flash/runtime/sampling.cpp",
         "src/models/deepseek41flash/runtime/tensor_types.h",
         "src/models/deepseek41flash/runtime/tokenizer.cpp",
+        "src/models/nemochonk/third_party/",
     )
     # END GENERATED VENDORED PATHS
     files = sorted(

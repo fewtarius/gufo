@@ -71,29 +71,6 @@ static_assert(kQwenMaxResumeTokens ==
       [](std::string_view message) { server::Logger::Info("cache", message); }};
 }
 
-/// The K/V cache format the operator selected.
-///
-/// `QWEN_KV_CACHE_TYPE` accepts `f16` or `q8_0`. F16 is the default. The
-/// q8_0 format stores the canonical plane as ggml q8_0 blocks; it is a
-/// memory trade, not a speed one.
-[[nodiscard]] hip::QwenExecutionPolicy SelectExecutionPolicy() {
-  auto policy = hip::QwenExecutionPolicy::Production();
-  const char* const value = std::getenv("QWEN_KV_CACHE_TYPE");
-  if (value == nullptr || *value == '\0') {
-    return policy;
-  }
-  const std::string type(value);
-  if (type == "f16") {
-    return policy;
-  }
-  if (type == "q8_0") {
-    policy.kv_cache_storage = hip::QwenKvCacheStorage::kQ8_0;
-    return policy;
-  }
-  throw std::invalid_argument("QWEN_KV_CACHE_TYPE must be f16 or q8_0, got: " +
-                              type);
-}
-
 std::size_t ExtraReplayBytes(const core::ModelConfig& config,
                              std::uint32_t rows) {
   const auto ring = std::bit_ceil(std::size_t{rows});
@@ -729,7 +706,7 @@ public:
         max_context_(max_context),
         speculative_options_(speculative_options),
         dflash_policy_(dflash_policy),
-        execution_policy_(SelectExecutionPolicy()) {
+        execution_policy_(hip::QwenExecutionPolicyFromEnvironment()) {
     // Size the mixture-of-experts prompt chunk against the memory this request
     // will actually leave over.
     //
@@ -1899,7 +1876,7 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(
   // refuse, never to reduce silently.
   if (options.max_context == 0) {
     const std::uint32_t native = max_context;
-    const auto policy = SelectExecutionPolicy();
+    const auto policy = hip::QwenExecutionPolicyFromEnvironment();
     const auto footprint = [&](std::uint32_t context) {
       const auto usage = hip::QwenGpuExecutor::EstimateMemoryUsage(
           model->GetConfig(), context, policy);

@@ -380,8 +380,14 @@ int RunQwenBenchmarkImpl(
   const std::size_t required_context =
       std::max<std::size_t>(4096, max_depth + max_test_tokens);
 
-  auto gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
-      reader, &err, static_cast<std::uint32_t>(required_context));
+  std::unique_ptr<hip::QwenGpuExecutor> gpu_exec;
+  try {
+    gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
+        reader, &err, static_cast<std::uint32_t>(required_context),
+        hip::QwenExecutionPolicyFromEnvironment());
+  } catch (const std::exception& exception) {
+    err = exception.what();
+  }
   if (!gpu_exec) {
     std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
     PrintModelLoadTime(model_load_start, false);
@@ -818,7 +824,13 @@ int RunQwenPromptImpl(const ext::TextPromptOptions& opt,
   int dev_count = 0;
   if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
       dev_count > 0) {
-    auto gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(reader, &err);
+    std::unique_ptr<gufo::hip::QwenGpuExecutor> gpu_exec;
+    try {
+      gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(
+          reader, &err, 4096, gufo::hip::QwenExecutionPolicyFromEnvironment());
+    } catch (const std::exception& exception) {
+      err = exception.what();
+    }
     if (gpu_exec) {
       PrintModelLoadTime(model_load_start);
       auto prompt_tokens = encode_prompt(gpu_exec->GetTokenizer());
@@ -946,7 +958,12 @@ int RunQwenChatImpl(const ext::TextPromptOptions& opt,
     std::string err;
     auto reader_ptr = std::shared_ptr<const core::GgufReader>(
         std::shared_ptr<const core::GgufReader>{}, &reader);
-    gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(reader_ptr, &err);
+    try {
+      gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(
+          reader_ptr, &err, 4096, hip::QwenExecutionPolicyFromEnvironment());
+    } catch (const std::exception& exception) {
+      err = exception.what();
+    }
     if (!gpu_executor) {
       std::cerr << "Error creating Qwen GPU executor: " << err << '\n';
       PrintModelLoadTime(model_load_start, false);

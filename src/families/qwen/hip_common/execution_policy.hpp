@@ -3,7 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 #include "src/runtime/quant/kv_codec/codec.hpp"
 
@@ -121,6 +123,31 @@ struct QwenExecutionPolicy {
            (static_cast<std::uint64_t>(prompt_chunk_rows) << 16U);
   }
 };
+
+/// The K/V cache format the operator selected.
+///
+/// `QWEN_KV_CACHE_TYPE` accepts `f16` or `q8_0`. F16 is the default. The
+/// q8_0 format stores the canonical plane as ggml q8_0 blocks; it is a
+/// memory trade, not a speed one. Every Qwen executor reads the variable
+/// through this one function, so a serve, a prompt and a bench resolve the
+/// same format.
+[[nodiscard]] inline QwenExecutionPolicy QwenExecutionPolicyFromEnvironment() {
+  auto policy = QwenExecutionPolicy::Production();
+  const char* const value = std::getenv("QWEN_KV_CACHE_TYPE");
+  if (value == nullptr || *value == '\0') {
+    return policy;
+  }
+  const std::string type(value);
+  if (type == "f16") {
+    return policy;
+  }
+  if (type == "q8_0") {
+    policy.kv_cache_storage = QwenKvCacheStorage::kQ8_0;
+    return policy;
+  }
+  throw std::invalid_argument("QWEN_KV_CACHE_TYPE must be f16 or q8_0, got: " +
+                              type);
+}
 
 /// Resolved route decisions for one layer invocation. This record is pure data
 /// so policy selection can be tested independently from HIP launches.

@@ -1275,6 +1275,9 @@ struct SnapshotHeader {
   /// KvFormat the K/V rows are stored in. A payload written by a packed
   /// session must not be restored into an f16 one: the bytes differ.
   std::uint32_t kv_format;
+  /// The draft KV row's elements: the trunk's heads on the whole model, the
+  /// unsharded block under TP while the trunk's rows are sharded.
+  std::uint32_t draft_kv_row;
   std::uint32_t indexer_head_dim;
   std::uint32_t compress_ratio;
   std::uint32_t hc_dim;
@@ -1297,13 +1300,13 @@ struct SnapshotHeader {
 };
 static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
 // The four rope fields must not push payload_bytes off its 8-byte alignment.
-static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
+static_assert(offsetof(SnapshotHeader, payload_bytes) == 112);
 
 namespace {
 
 SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
-                                  bool has_mtp, const Session& session,
-                                  KvFormat kv_format) {
+                                  const MixerHeads& draft_heads, bool has_mtp,
+                                  const Session& session, KvFormat kv_format) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
   h.num_layers = c.num_layers;
@@ -1312,6 +1315,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
   h.state_elems = heads.ssm_v * heads.ssm_dim * heads.ssm_dim;
   h.kv_row = heads.AttentionKvDim();
   h.kv_format = static_cast<std::uint32_t>(kv_format);
+  h.draft_kv_row = draft_heads.AttentionKvDim();
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
   h.hc_dim = c.HcDim();
@@ -1341,6 +1345,7 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.full_attention_interval == mine.full_attention_interval &&
          h.conv_elems == mine.conv_elems && h.state_elems == mine.state_elems &&
          h.kv_row == mine.kv_row && h.kv_format == mine.kv_format &&
+         h.draft_kv_row == mine.draft_kv_row &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
@@ -1452,7 +1457,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
     // The drafter keeps its own context in f16 whatever the target rows are.
-    const std::size_t draft_row_bytes = KvRowBytes(h.kv_row, KvFormat::kF16);
+    const std::size_t draft_row_bytes =
+        KvRowBytes(h.draft_kv_row, KvFormat::kF16);
     const std::uint64_t mtp_kv_bytes =
         std::uint64_t{h.mtp_position} * draft_row_bytes;
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
@@ -1476,8 +1482,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
-                         session, kv_format());
+      MakeSnapshotHeader(config(), model_->trunk_heads(), model_->draft_heads(),
+                         session.mtp_enabled_, session, kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1510,8 +1516,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     return false;
   }
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
-                         session, kv_format());
+      MakeSnapshotHeader(config(), model_->trunk_heads(), model_->draft_heads(),
+                         session.mtp_enabled_, session, kv_format());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1645,8 +1651,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
 std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
-  auto h = MakeSnapshotHeader(c, model_->trunk_heads(), session.mtp_enabled_,
-                              session, kv_format());
+  auto h = MakeSnapshotHeader(c, model_->trunk_heads(), model_->draft_heads(),
+                              session.mtp_enabled_, session, kv_format());
   h.position = position;
   h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
                  ? position / c.compress_ratio
@@ -1682,8 +1688,8 @@ bool Executor::RestoreSnapshot(Session& session,
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
   const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
-                         session, kv_format());
+      MakeSnapshotHeader(config(), model_->trunk_heads(), model_->draft_heads(),
+                         session.mtp_enabled_, session, kv_format());
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;

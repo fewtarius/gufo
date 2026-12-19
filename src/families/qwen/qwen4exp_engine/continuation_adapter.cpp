@@ -282,6 +282,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   // written in one format must not be restored into another.
   put(static_cast<std::uint32_t>(model_->kv_format()));
   put(model_->DecodeConcurrency());
+  // A rank caches its share of the trunk heads, so the component descriptors
+  // differ across TP widths; name the width in the identity as well.
+  put(model_->device_->tp_world_size());
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
   if (int device = 0; hipGetDevice(&device) == hipSuccess)

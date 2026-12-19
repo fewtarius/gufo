@@ -461,6 +461,17 @@ public:
     return prepared;
   }
 
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override {
+    // The template leaves the prompt inside the thought block when thinking
+    // is on, and closed after it when it is off. The model's output then
+    // opens with the thought itself, without repeating `<think>`, so the
+    // host has to be told which block the first token lands in.
+    return request.reasoning.enabled.value_or(false)
+               ? ext::InitialOutputState::kReasoning
+               : ext::InitialOutputState::kContent;
+  }
+
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
     return tokenizer_->Decode(tokens);

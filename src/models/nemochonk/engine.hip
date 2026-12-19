@@ -1,10 +1,5 @@
 #include "engine.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -12,16 +7,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <gufo/ext/safetensors.hpp>
 #include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 
 #include "kernels.hpp"
+#include "weights.hpp"
 
 namespace gufo::models::nemochonk {
 namespace {
@@ -38,42 +31,6 @@ void ParallelFor(int n, const std::function<void(int)> &fn) {
   for (int w = 0; w < std::min(n, 12); ++w) pool.emplace_back([&] { for (int i; (i = next++) < n;) fn(i); });
   for (auto &t : pool) t.join();
 }
-
-// The checkpoint's tensors, mapped.
-class Files {
- public:
-  explicit Files(const std::string &dir) {
-    for (const auto &e : std::filesystem::directory_iterator(dir)) if (e.path().extension() == ".safetensors") Open(e.path());
-    if (tensors_.empty()) throw std::runtime_error("nemochonk: no safetensors files in " + dir);
-  }
-  ~Files() { for (const auto &[p, n] : maps_) munmap(p, n); }
-  Files(const Files &) = delete;
-  bool Has(const std::string &name) const { return tensors_.contains(name); }
-  const std::byte *Data(const std::string &name, std::size_t bytes) const {
-    const auto it = tensors_.find(name);
-    if (it == tensors_.end() || it->second.second != bytes) throw std::runtime_error("nemochonk: tensor " + name + " is missing or has another size");
-    return it->second.first;
-  }
-  const u16 *Bf16(const std::string &name, std::size_t n) const { return reinterpret_cast<const u16 *>(Data(name, n * 2)); }
-  std::vector<float> Floats(const std::string &name, std::size_t n) const {
-    const u16 *p = Bf16(name, n); std::vector<float> v(n);
-    for (std::size_t i = 0; i < n; ++i) { const u32 u = (u32)p[i] << 16; std::memcpy(&v[i], &u, 4); }
-    return v;
-  }
-
- private:
-  void Open(const std::filesystem::path &path) {
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); struct stat st{};
-    if (fd < 0 || fstat(fd, &st)) throw std::runtime_error("nemochonk: cannot open " + path.string());
-    void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
-    if (p == MAP_FAILED) throw std::runtime_error("nemochonk: cannot map " + path.string());
-    maps_.emplace_back(p, st.st_size); const auto *base = static_cast<const std::byte *>(p);
-    const auto header = safetensors::Parse({base, static_cast<std::size_t>(st.st_size)});
-    for (const auto &t : header.tensors) tensors_[t.name] = {base + header.payload_offset + t.begin, t.end - t.begin};
-  }
-  std::vector<std::pair<void *, std::size_t>> maps_;
-  std::unordered_map<std::string, std::pair<const std::byte *, std::size_t>> tensors_;
-};
 
 struct Moe { Lin gate, up, w1, w2; Mx e1, e2; float *bias; };   // gate: router and down projection; w1, w2: shared experts
 struct Mqa { Lin proj, out; u16 *kw, *kb; float *c1, *c2; };
@@ -110,15 +67,16 @@ struct Engine::Impl {
   // ---- Loading ----
   template <class T> T *Upload(const void *src, std::size_t n) { T *p = Device<T>(n); Check(hipMemcpy(p, src, n * sizeof(T), hipMemcpyHostToDevice), "upload"); return p; }
   struct Part { std::string name; int rows; const u16 *col{nullptr}; };   // an empty name gives zero rows
-  Lin Load(const Files &f, int K, const std::vector<Part> &parts) {
+  Lin Load(const WeightSource &f, int K, const std::vector<Part> &parts) {
     int N = 0; for (const auto &p : parts) N += p.rows; const int stride = K + ROW_GAP; const std::size_t nw = (std::size_t)N * stride, ns = (std::size_t)(N + 31) / 32 * K;
     u8 *w = Device<u8>(nw); u16 *sc = Device<u16>(ns); Check(hipMemset(w, 0, nw), "memset"); Check(hipMemset(sc, 0, ns * 2), "memset");
     int row0 = 0;
     for (const auto &p : parts) {
       if (!p.name.empty()) {
-        const u16 *src = f.Bf16(p.name + ".weight", (std::size_t)p.rows * K); const int step = STAGING / (2 * K);
+        const int step = STAGING / (2 * K);
         for (int i = 0; i < p.rows; i += step) {
-          const int n = std::min(step, p.rows - i), slice = 256; ParallelFor((n + slice - 1) / slice, [&](int j) { const int a = j * slice, m = std::min(slice, n - a); std::memcpy(staging + (std::size_t)a * K * 2, src + (std::size_t)(i + a) * K, (std::size_t)m * K * 2); });
+          const int n = std::min(step, p.rows - i);
+          f.Bf16Rows(p.name + ".weight", i, n, K, reinterpret_cast<u16 *>(staging));
           k_quant_rows<<<dim3(K / 256, n), 256, 0, q>>>(reinterpret_cast<const u16 *>(staging), p.col, w, sc, row0 + i, K, stride); Sync();
         }
       }
@@ -137,7 +95,7 @@ struct Engine::Impl {
     }
     return m;
   }
-  void LoadExperts(const Files &f, const std::string &l, Moe &m) {
+  void LoadExperts(const WeightSource &f, const std::string &l, Moe &m) {
     constexpr int G = 64;   // experts per staging round
     const std::size_t w1 = (std::size_t)EH * LAT / 2, s1 = EH * LAT / 32, st2 = EH / 2 + ROW_GAP, w2 = LAT * st2, s2 = LAT * EH / 32, all = w1 + s1 + w2 + s2;
     u8 *d[4] = {Device<u8>(NE * w1), Device<u8>(NE * s1), Device<u8>(NE * w2), Device<u8>(NE * s2)}; const std::size_t size[4] = {w1, s1, w2, s2}; static_assert(G * (EH * LAT / 2 + EH * LAT / 32 + LAT * (EH / 2 + ROW_GAP) + LAT * EH / 32) <= STAGING);
@@ -147,42 +105,40 @@ struct Engine::Impl {
       u8 *at[4]; std::size_t off = 0; for (int i = 0; i < 4; ++i) { at[i] = reinterpret_cast<u8 *>(staging) + off; off += G * size[i]; }
       ParallelFor(G, [&](int i) {
         const std::string e = l + "experts." + std::to_string(g + i) + ".";
-        std::memcpy(at[0] + i * w1, f.Data(e + "w1.weight", w1), w1); group(at[1] + i * s1, reinterpret_cast<const u8 *>(f.Data(e + "w1.weight_scale", s1)), EH, LAT / 32);
-        const auto *src = f.Data(e + "w2.weight", (std::size_t)LAT * EH / 2); for (int r = 0; r < LAT; ++r) std::memcpy(at[2] + i * w2 + r * st2, src + (std::size_t)r * EH / 2, EH / 2);
-        group(at[3] + i * s2, reinterpret_cast<const u8 *>(f.Data(e + "w2.weight_scale", s2)), LAT, EH / 32);
+        const auto w1b = f.Expert(e + "w1.weight", w1); std::memcpy(at[0] + i * w1, w1b.data(), w1);
+        const auto s1b = f.Expert(e + "w1.weight_scale", s1); group(at[1] + i * s1, s1b.data(), EH, LAT / 32);
+        const auto src = f.Expert(e + "w2.weight", (std::size_t)LAT * EH / 2); for (int r = 0; r < LAT; ++r) std::memcpy(at[2] + i * w2 + r * st2, src.data() + (std::size_t)r * EH / 2, EH / 2);
+        const auto s2b = f.Expert(e + "w2.weight_scale", s2); group(at[3] + i * s2, s2b.data(), LAT, EH / 32);
       });
       for (int i = 0; i < 4; ++i) Check(hipMemcpyAsync(d[i] + g * size[i], at[i], G * size[i], hipMemcpyHostToDevice, q), "expert upload");
       Sync();
     }
     m.e1 = {d[0], d[1], EH, LAT, LAT / 2}; m.e2 = {d[2], d[3], LAT, EH, (int)st2};
   }
-  Moe LoadMoe(const Files &f, const std::string &l) {
-    Moe m; m.gate = Load(f, D, {{l + "gate", NE}, {l + "routed_expert_down_proj", LAT}}); m.bias = Upload<float>(f.Data(l + "router_biases", NE * 4), NE);
-    m.up = Load(f, LAT, {{l + "routed_expert_up_proj", D, Upload<u16>(f.Bf16(l + "routed_expert_norm.weight", LAT), LAT)}});
+  Moe LoadMoe(const WeightSource &f, const std::string &l) {
+    Moe m; m.gate = Load(f, D, {{l + "gate", NE}, {l + "routed_expert_down_proj", LAT}}); m.bias = Upload<float>(f.Floats(l + "router_biases", NE).data(), NE);
+    m.up = Load(f, LAT, {{l + "routed_expert_up_proj", D, Upload<u16>(f.Bf16(l + "routed_expert_norm.weight", LAT).data(), LAT)}});
     m.w1 = Load(f, D, {{l + "shared_experts.w1", 4096}}); m.w2 = Load(f, 4096, {{l + "shared_experts.w2", D}}); LoadExperts(f, l, m); return m;
   }
-  Mqa LoadMqa(const Files &f, const std::string &a) {
+  Mqa LoadMqa(const WeightSource &f, const std::string &a) {
     Mqa m; const std::string i = a + "indexer."; const auto w = f.Floats(i + "q_input_norm.weight", D), b = f.Floats(i + "q_input_norm.bias", D), m2 = f.Floats(i + "wq_b.weight", (std::size_t)IH * ID * D);
     std::vector<float> c1(IH * ID), c2(IH * ID); for (int r = 0; r < IH * ID; ++r) { double x = 0, y = 0; for (int k = 0; k < D; ++k) { x += (double)m2[(std::size_t)r * D + k] * w[k]; y += (double)m2[(std::size_t)r * D + k] * b[k]; } c1[r] = x; c2[r] = y; }
-    m.c1 = Upload<float>(c1.data(), IH * ID); m.c2 = Upload<float>(c2.data(), IH * ID); m.kw = Upload<u16>(f.Bf16(i + "k_norm.weight", ID), ID); m.kb = Upload<u16>(f.Bf16(i + "k_norm.bias", ID), ID);
-    m.proj = Load(f, D, {{a + "wq", QH * HD}, {a + "wk", HD}, {a + "wv", HD}, {i + "wk", ID}, {i + "weights_proj", IH}, {"", 32 - IH}, {i + "wq_b", IH * ID, Upload<u16>(f.Bf16(i + "q_input_norm.weight", D), D)}});
+    m.c1 = Upload<float>(c1.data(), IH * ID); m.c2 = Upload<float>(c2.data(), IH * ID); m.kw = Upload<u16>(f.Bf16(i + "k_norm.weight", ID).data(), ID); m.kb = Upload<u16>(f.Bf16(i + "k_norm.bias", ID).data(), ID);
+    m.proj = Load(f, D, {{a + "wq", QH * HD}, {a + "wk", HD}, {a + "wv", HD}, {i + "wk", ID}, {i + "weights_proj", IH}, {"", 32 - IH}, {i + "wq_b", IH * ID, Upload<u16>(f.Bf16(i + "q_input_norm.weight", D).data(), D)}});
     m.out = Load(f, QH * HD, {{a + "wo", D}}); return m;
   }
-  Gdp LoadGdp(const Files &f, const std::string &a) {
+  Gdp LoadGdp(const WeightSource &f, const std::string &a) {
     Gdp g; g.proj = Load(f, D, {{a + "wq", GH * KD}, {a + "wk", GH * KD * HP}, {a + "wv", GH * VD * HP}, {a + "wo_gate", GOUT}, {a + "w_decay", GH}, {a + "w_beta", GH * HP}});
-    g.out = Load(f, GOUT, {{a + "wo", D, Upload<u16>(f.Bf16(a + "o_norm.weight", GOUT), GOUT)}});
-    std::vector<u16> c((std::size_t)QKV * 4); u16 *p = c.data(); for (const auto &[n, rows] : {std::pair{"q", GH * KD}, {"k", GH * KD * HP}, {"v", GH * VD * HP}}) { std::memcpy(p, f.Bf16(a + n + "_conv1d.weight", (std::size_t)rows * 4), (std::size_t)rows * 8); p += (std::size_t)rows * 4; }
+    g.out = Load(f, GOUT, {{a + "wo", D, Upload<u16>(f.Bf16(a + "o_norm.weight", GOUT).data(), GOUT)}});
+    std::vector<u16> c((std::size_t)QKV * 4); u16 *p = c.data(); for (const auto &[n, rows] : {std::pair{"q", GH * KD}, {"k", GH * KD * HP}, {"v", GH * VD * HP}}) { f.Bf16Rows(a + n + "_conv1d.weight", 0, rows, 4, p); p += (std::size_t)rows * 4; }
     g.conv = Upload<u16>(c.data(), c.size()); g.a_log = Upload<float>(f.Floats(a + "decay.A_log", GH).data(), GH); g.dt_bias = Upload<float>(f.Floats(a + "decay.dt_bias", GH).data(), GH); return g;
   }
-  Read LoadRead(const Files &f, const std::string &norm, const std::string &logit) {
-    Read r{Upload<u16>(f.Bf16(norm, D), D), nullptr, {1.f, 0.f, 0.f}}; if (!logit.empty()) { const auto v = f.Floats(logit, 3); for (int i = 0; i < 3; ++i) r.mix[i] = 1.f / (1.f + std::exp(-v[i])); } return r;
+  Read LoadRead(const WeightSource &f, const std::string &norm, const std::string &logit) {
+    Read r{Upload<u16>(f.Bf16(norm, D).data(), D), nullptr, {1.f, 0.f, 0.f}}; if (!logit.empty()) f.ReadWeights(logit, r.mix); return r;
   }
-  Write LoadWrite(const Files &f, const std::string &c) {
-    const auto keep = f.Floats(c + ".writer.discount.retention_logit", 3), gain = f.Floats(c + ".writer.write_logit", 3); Write w{};
-    for (int i = 0; i < 3; ++i) { w.keep[i] = 1.f - .1f / (1.f + std::exp(keep[i])); w.gain[i] = 2.f / (1.f + std::exp(-gain[i])); } return w;
-  }
-  void LoadModel(const std::string &dir) {
-    const Files f(dir); staging = Pinned<std::byte>(STAGING);
+  Write LoadWrite(const WeightSource &f, const std::string &c) { Write w; f.WriteWeights(c, w.keep, w.gain); return w; }
+  void LoadModel(const std::string &path, const std::string &mtp) {
+    const auto source = OpenCheckpoint(path, mtp); const WeightSource &f = *source; staging = Pinned<std::byte>(STAGING);
     const std::string_view pattern = kLayerPattern;
     for (int i = 0; i < (int)pattern.size(); ++i) {
       if (pattern[i] != 'M' && pattern[i] != '*') continue;
@@ -201,10 +157,12 @@ struct Engine::Impl {
     { const int stride = D / 2 + ROW_GAP; u8 *w = Device<u8>((std::size_t)VOCAB * stride); u16 *sc = Device<u16>((std::size_t)VOCAB / 32 * D);
       k_requant4<<<dim3(VOCAB, D / 256), 256, 0, q>>>(head, w, sc, stride); Sync(); head4 = {w, sc, VOCAB, D, stride}; }
     const std::string l = "mtp_layers.0."; mqa.push_back(LoadMqa(f, l + "attention.")); moe.push_back(LoadMoe(f, l)); eagle = Load(f, 2 * D, {{"mtp_linear", D}});
-    we = Upload<u16>(f.Bf16("mtp_norm_e.weight", D), D); wh = Upload<u16>(f.Bf16("mtp_norm_h.weight", D), D);
+    we = Upload<u16>(f.Bf16("mtp_norm_e.weight", D).data(), D); wh = Upload<u16>(f.Bf16("mtp_norm_h.weight", D).data(), D);
     mtp_mix = LoadRead(f, l + "attention_norm.weight", ""); mtp_mix.out = A; mtp_shortcut = LoadRead(f, l + "shortcut_moe_pre_norm.weight", ""); mtp_shortcut.out = B;
     mtp_pre = LoadRead(f, l + "ffn_norm.weight", ""); mtp_pre.out = F; mtp_out = LoadRead(f, "mtp_norm.weight", ""); mtp_out.out = MH;
-    embed = Upload<u16>(f.Bf16("tok_embeddings.weight", (std::size_t)VOCAB * D), (std::size_t)VOCAB * D);
+    embed = Device<u16>((std::size_t)VOCAB * D);
+    { const int step = STAGING / (2 * D);
+      for (int r = 0; r < VOCAB; r += step) { const int n = std::min(step, VOCAB - r); f.Bf16Rows("tok_embeddings.weight", r, n, D, reinterpret_cast<u16 *>(staging)); Check(hipMemcpy(embed + (std::size_t)r * D, staging, (std::size_t)n * D * 2, hipMemcpyHostToDevice), "embedding upload"); } }
     Check(hipHostFree(staging), "free"); std::erase(pinned, static_cast<void *>(staging)); staging = nullptr;
   }
   void Scratch() {
@@ -294,9 +252,9 @@ struct Engine::Impl {
   const u16 *HiddenAt(const Session &s, int p) const { return s.hid + (i64)(p - s.hid_base) * D; }
 };
 
-Engine::Engine(const std::string &dir, int context, int chunk) : impl_(std::make_unique<Impl>()) {
+Engine::Engine(const std::string &path, int context, int chunk, const std::string &mtp) : impl_(std::make_unique<Impl>()) {
   auto &m = *impl_; m.ctx = (context + KEYS - 1) / KEYS * KEYS; m.chunk = std::max(chunk, MAXROWS + 1); Check(hipStreamCreate(&m.q), "stream");
-  m.Scratch(); const std::size_t scratch = m.bytes; m.LoadModel(dir); m.weights = m.bytes - scratch;
+  m.Scratch(); const std::size_t scratch = m.bytes; m.LoadModel(path, mtp); m.weights = m.bytes - scratch;
 }
 Engine::~Engine() {
   auto &m = *impl_; if (m.q) { (void)hipStreamSynchronize(m.q); (void)hipStreamDestroy(m.q); }

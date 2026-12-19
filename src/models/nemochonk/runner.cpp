@@ -27,6 +27,7 @@
 #include "engine.hpp"
 #include "text.hpp"
 #include "third_party/inkling2/json.hpp"
+#include "weights.hpp"
 
 namespace gufo::models::nemochonk {
 namespace {
@@ -887,6 +888,11 @@ bool Probe(std::string_view model_root) {
          is("vocab_size", "262144");
 }
 
+bool ProbeGguf(const core::GgufReader& reader) {
+  const auto architecture = reader.GetMetadataString("general.architecture");
+  return architecture && *architecture == "nemochonk";
+}
+
 std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const ext::TextRunnerOptions& options, std::string* error) {
   try {
@@ -897,17 +903,35 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           "it drafts only with its MTP layer (--speculative mtp or off)");
     if (options.session_count == 0)
       throw std::invalid_argument("at least one session is needed");
+    const bool gguf = IsGgufCheckpoint(options.model_path);
+    auto reader = options.reader;
+    if (gguf && reader == nullptr) {
+      std::string why;
+      reader = core::GgufReader::OpenFile(options.model_path, &why,
+                                          {.allow_unsized_tensors = true});
+      if (reader == nullptr)
+        throw std::runtime_error("cannot open " + options.model_path + ": " +
+                                 why);
+    }
     const int drafts =
         spec.backend == ext::TextSpeculativeBackend::kMtp
             ? std::clamp(static_cast<int>(spec.max_draft_tokens), 1, kMaxDrafts)
             : 0;
     auto tokenizer = std::make_unique<Tokenizer>(
-        (std::filesystem::path(options.model_path) / "tekken.json").string());
+        gguf ? Tokenizer::FromGguf(*reader)
+             : Tokenizer(
+                   (std::filesystem::path(options.model_path) / "tekken.json")
+                       .string()));
+    // An unspecified context is the checkpoint's native one: params.json's
+    // max_position_embeddings or the GGUF's context_length.
+    const std::uint32_t requested =
+        options.max_context != 0 ? options.max_context
+        : gguf                   ? GgufContext(*reader)
+                                 : CheckpointContext(options.model_path);
     auto engine = std::make_unique<Engine>(
         options.model_path,
-        static_cast<int>(options.max_context ? options.max_context
-                                             : kDefaultContext),
-        kChunk);
+        static_cast<int>(requested != 0 ? requested : kDefaultContext), kChunk,
+        gguf ? spec.draft_model_path : std::string());
     if (static_cast<std::size_t>(engine->vocab()) != tokenizer->size())
       throw std::runtime_error("the tokenizer and the model differ in size");
     return std::make_shared<Runner>(

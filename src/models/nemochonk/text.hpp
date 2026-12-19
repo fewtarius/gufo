@@ -2,6 +2,7 @@
 // tool-call dialect.
 #pragma once
 #include <cstdint>
+#include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/text.hpp>
 #include <string>
 #include <string_view>
@@ -41,6 +42,10 @@ class Tokenizer {
 public:
   explicit Tokenizer(
       const std::string& tekken_json);  // throws std::runtime_error
+  /// The tokenizer of a GGUF: `tokenizer.ggml.tokens` and
+  /// `tokenizer.ggml.token_type`, whose regular pieces are spelled as GPT-2's
+  /// byte table writes them. Throws std::runtime_error.
+  [[nodiscard]] static Tokenizer FromGguf(const core::GgufReader& reader);
   // Plain text: spellings of control tokens stay text.
   void Encode(std::string_view text, std::vector<std::int32_t>* out) const;
   // Raw prompts: spellings of control tokens become those tokens.
@@ -50,6 +55,7 @@ public:
   bool IsSpecial(std::int32_t id) const { return id < specials_; }
 
 private:
+  Tokenizer() = default;
   std::vector<std::string> pieces_;
   std::unordered_map<std::string_view, std::int32_t> ids_;
   std::unordered_map<std::string_view, std::int32_t> special_ids_;

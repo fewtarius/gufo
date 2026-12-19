@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "nemochonk",
-  "version": "0.1.12",
+  "version": "0.2.0",
   "api_version": ">= 0.3.92",
   "entry": "nemochonk_register",
   "registration_target": "gufo_nemochonk",
@@ -14,7 +14,8 @@
       "id": "nemochonk",
       "capability": "text_generation",
       "keys": [
-        "safetensors:nemochonk"
+        "safetensors:nemochonk",
+        "gguf:nemochonk"
       ],
       "model_ids": [
         "NemoChonk-Nano-95B-A7B"
@@ -48,6 +49,12 @@
       ],
       "role": "test"
     },
+    "nemochonk_weights_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_oracle": {
       "requires": [
         "hip",
@@ -75,7 +82,7 @@
   },
   "docs": {
     "title": "NemoChonk Nano",
-    "inputs": "Mistral safetensors checkpoint; text",
+    "inputs": "Mistral safetensors checkpoint or llama.cpp GGUF; text",
     "guide": "docs/models/nemochonk.md"
   },
   "tests": [

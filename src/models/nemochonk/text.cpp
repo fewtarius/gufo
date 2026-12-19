@@ -149,6 +149,112 @@ void Tokenizer::Encode(std::string_view text,
   }
 }
 
+namespace {
+
+// The code point of the UTF-8 sequence at *at.
+std::uint32_t NextUtf8(std::string_view s, std::size_t* at) {
+  const auto c = static_cast<std::uint8_t>(s[*at]);
+  std::uint32_t cp = c;
+  std::size_t extra = 0;
+  if (c >= 0xf0) {
+    cp = c & 0x07u;
+    extra = 3;
+  } else if (c >= 0xe0) {
+    cp = c & 0x0fu;
+    extra = 2;
+  } else if (c >= 0xc0) {
+    cp = c & 0x1fu;
+    extra = 1;
+  }
+  for (std::size_t k = 1; k <= extra && *at + k < s.size(); ++k)
+    cp = cp << 6 | (static_cast<std::uint8_t>(s[*at + k]) & 0x3fu);
+  *at += extra + 1;
+  return cp;
+}
+
+// GPT-2's byte-to-unicode table inverted: the code point its vocabulary
+// spells, back to the byte. bytes_to_unicode() keeps the printable Latin-1
+// range and gives every other byte the next code point from 256 up.
+const std::unordered_map<std::uint32_t, std::uint8_t>& Gpt2Bytes() {
+  static const auto table = [] {
+    std::unordered_map<std::uint32_t, std::uint8_t> out;
+    const auto printable = [](int b) {
+      return (b >= '!' && b <= '~') || (b >= 0xa1 && b <= 0xac) ||
+             (b >= 0xae && b <= 0xff);
+    };
+    std::uint32_t next = 256;
+    for (int b = 0; b < 256; ++b)
+      out.emplace(printable(b) ? static_cast<std::uint32_t>(b) : next++,
+                  static_cast<std::uint8_t>(b));
+    return out;
+  }();
+  return table;
+}
+
+}  // namespace
+
+Tokenizer Tokenizer::FromGguf(const core::GgufReader& reader) {
+  const auto* tokens = reader.FindMetadata("tokenizer.ggml.tokens");
+  const auto* token_type = reader.FindMetadata("tokenizer.ggml.token_type");
+  if (tokens == nullptr || tokens->type != core::GgufValueType::kArray)
+    throw std::runtime_error(
+        "nemochonk: the GGUF has no tokenizer.ggml.tokens");
+  const auto* list = std::get_if<std::vector<std::string_view>>(&tokens->value);
+  if (list == nullptr || list->empty())
+    throw std::runtime_error("nemochonk: the GGUF tokenizer has no tokens");
+  const std::vector<std::int64_t>* types = nullptr;
+  if (token_type != nullptr && token_type->type == core::GgufValueType::kArray)
+    types = std::get_if<std::vector<std::int64_t>>(&token_type->value);
+  if (types == nullptr || types->size() != list->size())
+    throw std::runtime_error(
+        "nemochonk: the GGUF has no token type for every token");
+  const auto n = static_cast<std::int32_t>(list->size());
+  // CONTROL tokens lead the vocabulary; the rest are the pieces.
+  std::int32_t specials = 0;
+  while (specials < n && (*types)[specials] == 3)
+    ++specials;
+  if (specials == 0)
+    throw std::runtime_error(
+        "nemochonk: the GGUF tokenizer has no control "
+        "tokens");
+  Tokenizer t;
+  t.pieces_.resize(n);
+  t.specials_ = specials;
+  const auto& decoder = Gpt2Bytes();
+  for (std::int32_t i = 0; i < n; ++i) {
+    const std::string_view text = (*list)[i];
+    std::string& piece = t.pieces_[i];
+    if (i < specials) {
+      piece.assign(text);
+      continue;
+    }
+    piece.reserve(text.size());
+    for (std::size_t at = 0; at < text.size();) {
+      const std::uint32_t cp = NextUtf8(text, &at);
+      const auto it = decoder.find(cp);
+      if (it == decoder.end())
+        throw std::runtime_error("nemochonk: token " + std::to_string(i) +
+                                 " has a character the vocabulary spelling "
+                                 "does not use");
+      piece.push_back(static_cast<char>(it->second));
+    }
+  }
+  t.ids_.reserve(static_cast<std::size_t>(n) * 2);
+  for (std::int32_t i = 0; i < n; ++i) {
+    if (t.pieces_[i].empty())
+      continue;
+    (i < specials ? t.special_ids_ : t.ids_).emplace(t.pieces_[i], i);
+    if (i < specials)
+      t.longest_special_ = std::max(t.longest_special_, t.pieces_[i].size());
+  }
+  for (int b = 0; b < 256; ++b) {
+    const char c = static_cast<char>(b);
+    if (!t.ids_.contains(std::string_view(&c, 1)))
+      throw std::runtime_error("nemochonk: tokenizer lacks a byte");
+  }
+  return t;
+}
+
 std::vector<std::int32_t> Tokenizer::EncodeRaw(std::string_view text) const {
   std::vector<std::int32_t> out;
   std::size_t from = 0;

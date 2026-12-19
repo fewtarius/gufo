@@ -46,8 +46,11 @@ struct Memory {
 
 class Engine {
 public:
-  Engine(const std::string& dir, int context,
-         int chunk);  // throws std::runtime_error
+  /// `path` is a safetensors checkpoint directory or a GGUF file; `mtp` is the
+  /// MTP head's GGUF when `path` is a GGUF (empty for a directory, whose MTP
+  /// layer is inside it).
+  Engine(const std::string& path, int context, int chunk,
+         const std::string& mtp = {});  // throws std::runtime_error
   ~Engine();
   Engine(const Engine&) = delete;
 

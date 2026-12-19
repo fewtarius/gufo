@@ -8,6 +8,7 @@ gufo_extension_target(
   SOURCES
     extension.cpp
     text.cpp
+    weights.cpp
     third_party/inkling2/json.cpp
     third_party/inkling2/pretokenizer.cpp
     third_party/inkling2/unicode.cpp
@@ -73,6 +74,15 @@ gufo_extension_target(
     tests/text_test.cpp
   LINK_LIBRARIES
     gufo_nemochonk
+)
+
+gufo_extension_target(
+  NAME nemochonk_weights_test
+  SOURCES
+    tests/weights_test.cpp
+  LINK_LIBRARIES
+    gufo_nemochonk
+    gufo_core
 )
 
 gufo_extension_target(

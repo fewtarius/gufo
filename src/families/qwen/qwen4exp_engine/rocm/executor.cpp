@@ -2209,19 +2209,22 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   return true;
 }
 
-void Executor::CopyNativeKeys(const Session& s, const __half* rows,
+void Executor::CopyNativeKeys(const Session& s, const void* rows,
                               std::uint32_t first, std::uint32_t count,
                               bool pooled, const qwen::vision::DeviceRope* rope,
-                              __half* destination, hipStream_t stream,
+                              void* destination, hipStream_t stream,
                               bool draft) const {
   const Config& c = config();
   const auto heads = pooled  ? 1U
                      : draft ? model_->draft_heads().attn_kv
                              : model_->trunk_heads().attn_kv;
   const auto dim = pooled ? c.indexer_head_dim : c.head_dim;
-  RerotateKeys(rows + std::size_t{first} * heads * dim, destination, first,
-               count, heads, dim, c.rotary_dim, pooled ? c.compress_ratio : 1,
-               c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
+  const KvFormat format = pooled || draft ? KvFormat::kF16 : kv_format();
+  const auto* source = static_cast<const std::uint8_t*>(rows) +
+                       std::size_t{first} * KvRowBytes(heads * dim, format);
+  RerotateKeys(source, destination, first, count, heads, dim, c.rotary_dim,
+               pooled ? c.compress_ratio : 1, c.rope_theta, rope, s.yarn_rope_,
+               YarnRope{}, stream, format);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {

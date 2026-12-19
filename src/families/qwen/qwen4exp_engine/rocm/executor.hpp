@@ -352,10 +352,12 @@ public:
   void AdoptYarnFactor(Session& s, float factor);
   /// Writes `count` key rows from `first` as the native rotation would have
   /// written them, for a session whose factor is not 1. `pooled` selects the
-  /// indexer block layout; `destination` holds only the requested rows.
-  void CopyNativeKeys(const Session& s, const __half* rows, std::uint32_t first,
+  /// indexer block layout; `destination` holds only the requested rows. The
+  /// trunk rows follow the executor's K/V format; the draft and pooled rows
+  /// stay f16.
+  void CopyNativeKeys(const Session& s, const void* rows, std::uint32_t first,
                       std::uint32_t count, bool pooled,
-                      const qwen::vision::DeviceRope* rope, __half* destination,
+                      const qwen::vision::DeviceRope* rope, void* destination,
                       hipStream_t stream, bool draft = false) const;
 
   struct Options {

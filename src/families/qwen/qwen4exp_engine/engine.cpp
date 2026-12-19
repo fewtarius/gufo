@@ -403,6 +403,9 @@ std::shared_ptr<Model> Model::Load(
     exec.max_verify = exec.max_logit_rows;
   }
   exec.max_context = options.max_context;
+  // The session state rows follow the model's K/V format, so the executor,
+  // the continuation layout and the cache identity all name the same row.
+  exec.kv_format = m->options_.kv_format;
   exec.stages = m->stages_.get();
   exec.stage_hooks = exec.stages->Hooks();
   m->text_lora_traversal_ =
@@ -428,6 +431,10 @@ std::shared_ptr<Model> Model::Load(
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
+    return nullptr;
+  }
+  if (m->executor_->kv_format() != *m->options_.kv_format) {
+    AssignError(error_msg, "executor K/V format differs from the model's");
     return nullptr;
   }
   return m;

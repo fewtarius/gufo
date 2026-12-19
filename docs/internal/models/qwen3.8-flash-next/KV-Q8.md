@@ -103,12 +103,18 @@ number as an offset into a buffer the caller had already offset. The
 production callers offset the plane and pass the absolute row, which is what
 `CopyNativeKeys` always did; the test now does the same.
 
-**Not yet run against a real Flash-Next checkpoint.** The target model is on
-the Nimo Axis N161, not on the deck this was written on. The unit and device
-tests use the model's declared geometry, and the production engine builds with
-the switch, but the first real serve is still owed. `llm serve --kv-cache
-q8_0` is the check: the engine parses `QWEN_KV_CACHE_TYPE`, a deep prompt
-returns coherent output, and `/proc/<pid>/environ` carries the variable.
+**Run against the real checkpoint.** On 2026-12-19 `gufo serve` loaded
+UD-Q4_K_XL at 262,144 context with `QWEN_KV_CACHE_TYPE=q8_0` and reported
+`state_mib=6941` against `9821` at f16, the 2,880 MiB the table above predicts.
+Cached prefixes restored and the server generated coherent output.
+
+That first serve also exposed a wiring defect: `Model::Load` selected the
+format for the model, the continuation layout and the cache identity, but never
+passed it to `rocm::Executor::Options`, so the executor declared f16 rows. The
+layout priced rows at 544 bytes while the state held 1024, which restored only
+the first 53.125% of the K/V byte range and left the rest of the slot's
+previous contents in place. `Model::Load` now passes the format to the executor
+and refuses a load whose executor reports a different one.
 
 ## How a serve proves which row it got
 

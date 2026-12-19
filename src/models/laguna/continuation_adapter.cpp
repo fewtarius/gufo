@@ -256,8 +256,9 @@ std::vector<cache::Rows> LagunaComponentAdapter::PlanPrefill(
   if (!state.IsValid() || first > end || end > max_context_)
     throw std::invalid_argument("invalid Laguna prefill plan");
   std::vector<cache::Rows> passes;
+  const std::size_t pass_rows = model_->PrefillTile();
   while (first < end) {
-    first += std::min<cache::Rows>(end - first, PrefillPassRows());
+    first += std::min<cache::Rows>(end - first, pass_rows);
     passes.push_back(first);
   }
   return passes;

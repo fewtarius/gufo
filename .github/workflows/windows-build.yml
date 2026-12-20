@@ -49,7 +49,11 @@ jobs:
   build:
     name: ${{ inputs.part == 'checks' && 'Windows CPU checks' || 'Windows package' }}
     runs-on: windows-latest
-    timeout-minutes: 120
+    # A release build of a tag restores no cache: Actions caches belong to the
+    # ref that saved them, and the fork's are saved on unstable. The cold path
+    # is configure 30, build 67 and checks 20 minutes, so the job outlasts the
+    # step limits below it.
+    timeout-minutes: 180
     outputs:
       bundle-id: ${{ steps.bundle.outputs.artifact-id }}
       bundle-digest: ${{ steps.bundle.outputs.artifact-digest }}
@@ -529,7 +533,7 @@ jobs:
       # caches it) takes about 50 minutes on its own.
       - name: Build application and test binaries
         id: build
-        timeout-minutes: 75
+        timeout-minutes: 90
         run: |
           $targets = @('gufo', 'gufo-server', 'component_text_cache_test', 'qwen4exp_ngram_test', 'gpu_queues_test', 'bandwidth_test', 'allocation_benchmark_test')
           # Release tags from before the in-tree NPU designs have no such target.
@@ -582,7 +586,7 @@ jobs:
 
       - name: Run CPU and application checks
         if: inputs.part != 'bundle'
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           $gufo = 'build\windows-release\gufo.exe'
           if (-not (Test-Path $gufo)) { throw "$gufo was not built" }

@@ -2,10 +2,11 @@
 // defaults to, and the row size each format declares.
 #include "src/families/qwen/qwen4exp_model/kv_format.hpp"
 
-#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+
+#include "src/platform/os/env.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 
@@ -78,13 +79,14 @@ void CheckNames() {
 }
 
 void CheckEnvironment() {
-  Require(setenv(qfn::kKvCacheTypeEnv, "q8_0", 1) == 0, "setenv failed");
+  Require(gufo::platform::SetEnv(qfn::kKvCacheTypeEnv, "q8_0"),
+          "setenv failed");
   Require(qfn::KvFormatFromEnvironment() == qfn::KvFormat::kQ8_0,
           "the variable must select q8_0");
-  Require(setenv(qfn::kKvCacheTypeEnv, "f16", 1) == 0, "setenv failed");
+  Require(gufo::platform::SetEnv(qfn::kKvCacheTypeEnv, "f16"), "setenv failed");
   Require(qfn::KvFormatFromEnvironment() == qfn::KvFormat::kF16,
           "the variable must select f16");
-  unsetenv(qfn::kKvCacheTypeEnv);
+  Require(gufo::platform::UnsetEnv(qfn::kKvCacheTypeEnv), "unsetenv failed");
   Require(qfn::KvFormatFromEnvironment() == qfn::KvFormat::kF16,
           "an unset variable must select f16");
 }

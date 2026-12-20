@@ -156,7 +156,11 @@ function(gufo_discover_extensions)
     _gufo_strings(platforms "${json}" platforms)
     get_property(has_cmake GLOBAL PROPERTY "GUFO_EXT_${name}_HAS_CMAKE")
     if(NOT system IN_LIST platforms)
-      if(name IN_LIST selected AND NOT mode STREQUAL discovery)
+      # A lock names the release's extensions for every platform it has a
+      # manifest for, so on this platform it selects the ones that exclude
+      # it no more than discovery does. Only an explicit selector names an
+      # extension its platform cannot build.
+      if(name IN_LIST selected AND mode STREQUAL explicit)
         message(FATAL_ERROR "extension ${name} is unavailable on ${system}")
       endif()
       list(REMOVE_ITEM selected "${name}")

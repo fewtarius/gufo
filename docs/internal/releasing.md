@@ -9,8 +9,8 @@ The container image and the Debian package belong to upstream
 automation was removed because it drove upstream's release pull requests,
 Toolboxes' publishing and the website sync, none of which exist here. A fork
 tag publishes its own release instead: both source archives with a
-`SHA256SUMS` file, and the Windows release ZIP built from the same tag, by
-`fork-release.yml` ([ci](ci.md)).
+`SHA256SUMS` file, and the Linux and Windows release packages built from the
+same tag, by `fork-release.yml` ([ci](ci.md)).
 
 ## Pull request titles
 
@@ -85,7 +85,8 @@ Ordinary pull requests never edit `version.txt` or `CHANGELOG.md`.
    `git fetch upstream` would refuse to clobber it. The earlier `laguna-v0.37.0`
    was cut under the old prefix, before the fork carried models beyond Laguna.
    The tag push runs `fork-release.yml`, which publishes the GitHub Release:
-   the tag's source archives, their checksums, and the Windows release ZIP.
+   the tag's source archives, their checksums, the Linux release package and
+   the Windows release ZIP.
 
 A tag is created once and never moves. If a tag turns out to be wrong, delete it
 before anyone fetches it and cut it again from a corrected `stable`.

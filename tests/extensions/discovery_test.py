@@ -339,7 +339,12 @@ void {name}_provide(gufo::ext::Registry& r) {{ r.AddProvider(gufo::ext::generate
         self.assertIn(f"unsupported platform {host}", self.run_fixture()["excludedExtensions"][0]["reason"])
         self.configure("-DGUFO_EXTENSIONS=beta", error=f"unavailable on {host}")
         self.lock(["beta"])
-        self.configure("-DGUFO_EXTENSIONS=*", "-DGUFO_EXTENSIONS_FROM_LOCK=ON", error=f"unavailable on {host}")
+        # The lock is the release's selection on every platform it has
+        # manifests for: an extension that excludes this platform is excluded,
+        # as in discovery, and the lock's other names build.
+        self.configure("-DGUFO_EXTENSIONS=*", "-DGUFO_EXTENSIONS_FROM_LOCK=ON")
+        reasons = {e["name"]: e["reason"] for e in self.run_fixture()["excludedExtensions"]}
+        self.assertEqual(reasons["beta"], f"unsupported platform {host}")
 
     def test_external_extension_discovery(self):
         external_dir = Path(self.temporary.name) / "external_model"

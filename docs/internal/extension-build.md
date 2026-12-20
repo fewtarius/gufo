@@ -16,13 +16,15 @@ globs, manifests and lock.
 | --- | --- |
 | `GUFO_EXTENSIONS=*` (default) | Every discovered extension the platform supports |
 | `GUFO_EXTENSIONS=a;b` | Exactly those, plus nothing else; list every `depends` |
-| `GUFO_EXTENSIONS_FROM_LOCK=ON` | Exactly `extensions.lock`; conflicts with an explicit list |
+| `GUFO_EXTENSIONS_FROM_LOCK=ON` | `extensions.lock`, less the extensions whose manifest excludes the platform; conflicts with an explicit list |
 
 `extensions.lock` is `{ "schema": 1, "extensions": [...] }` and is validated in
 every mode, so a stale name fails a development configure too. Missing names,
-duplicates, unsupported platforms, omitted dependencies and empty entries are
-configuration errors. Built extensions are ordered dependency-first over
-lexically sorted names; excluded ones are reported lexically.
+duplicates, omitted dependencies and empty entries are configuration errors, and
+so is an explicit selector that names an extension its platform cannot build.
+Discovery and the lock exclude a manifest that excludes the platform. Built
+extensions are ordered dependency-first over lexically sorted names; excluded
+ones are reported lexically.
 
 With `BUILD_TESTING=ON`, a model's tests, and shared tests that use its code,
 are registered only when its extension is selected; `check-pr` builds and runs

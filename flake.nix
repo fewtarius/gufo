@@ -220,8 +220,6 @@
               "Cargo.toml"
               "Cargo.lock"
               "extensions.lock"
-              # The functional runner's provenance records the build inputs.
-              "flake.lock"
               "AGENTS.md"
               "docs/internal/releasing.md"
               "docs/models/README.md"

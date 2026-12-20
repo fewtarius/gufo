@@ -87,7 +87,10 @@ def provenance():
     kernel_command = Path("/proc/cmdline")
     return {
         "harness_sha256": source.hexdigest(),
-        "build_inputs_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
+        # The hosted check builds from a filtered source that carries no lock
+        # file, and records no build inputs there.
+        "build_inputs_sha256": (hashlib.sha256(lock.read_bytes()).hexdigest()
+                                if lock.is_file() else None),
         "environment": {"host": platform.node(), "kernel": platform.release(),
                         "kernel_command_line": (kernel_command.read_text().strip()
                                                 if kernel_command.is_file() else None), **{

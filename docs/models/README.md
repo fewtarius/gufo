@@ -14,7 +14,7 @@ the rest come from upstream.
 | Laguna S 2.1 | Sharded Q4_K_XL GGUF; text | [Usage](laguna.md) |
 | Loom packages | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
 | MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
-| NemoChonk Nano | Mistral safetensors checkpoint; text | [Usage](nemochonk.md) |
+| NemoChonk Nano | Mistral safetensors checkpoint or llama.cpp GGUF; text | [Usage](nemochonk.md) |
 | Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
 | Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
 | Qwen3-Reranker 0.6B | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |

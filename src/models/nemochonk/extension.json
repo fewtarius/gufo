@@ -24,10 +24,29 @@
         "mtp"
       ],
       "target": "gufo_nemochonk_text",
-      "entry": "nemochonk_provider_register"
+      "entry": "nemochonk_provider_register",
+      "serving": {
+        "draft_options": {
+          "mtp": "--mtp-model"
+        }
+      }
     }
   ],
-  "options": [],
+  "options": [
+    {
+      "name": "--mtp-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "MTP draft model path for speculative decoding"
+    }
+  ],
   "targets": {
     "gufo_nemochonk": {
       "requires": []

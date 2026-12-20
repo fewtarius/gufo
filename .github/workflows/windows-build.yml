@@ -117,11 +117,11 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+          if ($env:RELEASE_TAG -cnotmatch '^(fewtarius-)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw "invalid release tag: $env:RELEASE_TAG"
           }
           $version = (Get-Content version.txt -Raw).Trim()
-          if ("v$version" -cne $env:RELEASE_TAG) { throw 'tag and version.txt disagree' }
+          if ("v$version" -cne ($env:RELEASE_TAG -creplace '^fewtarius-', '')) { throw 'tag and version.txt disagree' }
           $revision = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'cannot identify release revision' }
           "GUFO_RELEASE_VERSION=$version" >> $env:GITHUB_ENV

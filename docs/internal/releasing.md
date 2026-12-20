@@ -4,11 +4,13 @@ How this fork relates to upstream's versions, how a pull request title becomes
 a commit, how an upstream release is adopted and how the fork tags one. What a
 version promises to users is in [versions](../versions.md).
 
-This fork publishes no binaries. The container image, the Debian package and the
-Windows ZIP belong to upstream [gufo-org/gufo](https://github.com/gufo-org/gufo);
-the fork ships source. The fork's release automation was removed because it
-drove upstream's release pull requests, Toolboxes' publishing and the website
-sync, none of which exist here.
+The container image and the Debian package belong to upstream
+[gufo-org/gufo](https://github.com/gufo-org/gufo). Upstream's release
+automation was removed because it drove upstream's release pull requests,
+Toolboxes' publishing and the website sync, none of which exist here. A fork
+tag publishes its own release instead: both source archives with a
+`SHA256SUMS` file, and the Windows release ZIP built from the same tag, by
+`fork-release.yml` ([ci](ci.md)).
 
 ## Pull request titles
 
@@ -82,6 +84,8 @@ Ordinary pull requests never edit `version.txt` or `CHANGELOG.md`.
    with upstream's tag for its own release commit, and every later
    `git fetch upstream` would refuse to clobber it. The earlier `laguna-v0.37.0`
    was cut under the old prefix, before the fork carried models beyond Laguna.
+   The tag push runs `fork-release.yml`, which publishes the GitHub Release:
+   the tag's source archives, their checksums, and the Windows release ZIP.
 
 A tag is created once and never moves. If a tag turns out to be wrong, delete it
 before anyone fetches it and cut it again from a corrected `stable`.

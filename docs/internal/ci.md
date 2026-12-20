@@ -20,10 +20,12 @@ names start with a verb; a reusable workflow's jobs appear as
 | `devlab-comment.yml` | Functional reporting | Update PR comment | GitHub Ubuntu | When Linux validation starts or ends. Keeps the PR comment current, also for forks, without running PR code. |
 | `caches.yml` | Actions caches | Prune caches | GitHub Ubuntu | Reusable after each cache-saving workflow, on PR close, nightly and manual. Deletes closed PRs' caches, superseded per-run entries and, over budget, other refs' large idle entries. |
 | `pr-title.yml` | PR title | Validate PR title | GitHub Ubuntu | PR opened, edited, reopened or updated against `unstable`. |
+| `fork-release.yml` | Fork release | Source release, Windows release package, Attach the Windows package | GitHub Ubuntu, then GitHub Windows, via `windows-build.yml` | Pushes of a `fewtarius-v*` tag, manual. Publishes the tag's GitHub Release with both source archives, their checksums and the Windows release ZIP. |
 
 This fork does not run upstream's `release-please.yml` or `docs-website.yml`.
 Both drove upstream's release pull requests and its website, and the fork has
-neither; [releasing](releasing.md) describes what replaces them.
+neither; `fork-release.yml` publishes a fork tag's release and
+[releasing](releasing.md) describes the rest of what replaces them.
 
 The three Devlab jobs are gated on `github.repository == 'gufo-org/gufo'`,
 because they run on upstream's self-hosted Strix Halo runners and fetch a

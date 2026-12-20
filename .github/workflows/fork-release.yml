@@ -1,0 +1,160 @@
+name: Fork release
+
+# A fork tag publishes a GitHub Release: the two source archives with their
+# checksums, and the Windows release ZIP of the same tag. Upstream's tag
+# automation builds nothing for the fork's tags, and windows-release.yml stays
+# dispatch-driven for Toolboxes, so the fork tag drives this instead. The tag
+# is pushed once (docs/internal/releasing.md); a rerun of the workflow or a
+# dispatch with the same tag fills in anything a failed attempt left out.
+run-name: Fork release ${{ github.event.inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags: ["fewtarius-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Fork release tag, for example fewtarius-v0.43.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Source release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Identify the release
+        id: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^fewtarius-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a fork release tag like fewtarius-v0.43.0, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          version="$(tr -d '[:space:]' < version.txt)"
+          if [[ "fewtarius-v$version" != "$RELEASE_TAG" ]]; then
+            echo "tag $RELEASE_TAG and version.txt $version disagree" >&2
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the source archives
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="gufo-$VERSION/" \
+            -o "dist/gufo-$VERSION.tar.gz" "$RELEASE_TAG"
+          git archive --format=zip --prefix="gufo-$VERSION/" \
+            -o "dist/gufo-$VERSION.zip" "$RELEASE_TAG"
+          (cd dist && sha256sum "gufo-$VERSION.tar.gz" "gufo-$VERSION.zip" > SHA256SUMS)
+
+      # The release body opens with what the fork adds and then upstream's
+      # CHANGELOG.md section for the version it adopts.
+      - name: Write the release notes
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" "$RELEASE_TAG" > notes.md <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          version, tag = sys.argv[1], sys.argv[2]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(rf"^## \[{re.escape(version)}\].*?(?=^## \[|\Z)", text, re.M | re.S)
+          if match is None:
+              raise SystemExit(f"CHANGELOG.md has no section for {version}")
+          tags = subprocess.run(["git", "tag", "-l", "fewtarius-v*", "--sort=-v:refname"],
+                                capture_output=True, text=True, check=True).stdout.split()
+          previous = next((name for name in tags if name != tag), None)
+          print(f"Fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) at upstream "
+                f"{version}, with this fork's models and fixes on top.")
+          if previous:
+              print(f"Fork changes since {previous}: "
+                    f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/compare/{previous}...{tag}")
+          else:
+              print(f"Fork commit range: "
+                    f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/commits/{tag}")
+          print()
+          print(match.group(0).rstrip())
+          PY
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --title "$RELEASE_TAG" \
+              --notes-file notes.md --verify-tag
+          fi
+
+  windows:
+    name: Windows release package
+    needs: source
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      release-tag: ${{ needs.source.outputs.tag }}
+      part: all
+
+  windows-asset:
+    name: Attach the Windows package
+    needs: [ source, windows ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download the Windows release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.windows.outputs.artifact-name }}
+          path: windows-release
+
+      - name: Attach it to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+        run: gh release upload "$RELEASE_TAG" windows-release/* --clobber

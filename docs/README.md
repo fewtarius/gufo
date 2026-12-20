@@ -1,8 +1,8 @@
 # Gufo documentation
 
 Gufo is an open-source inference engine for AMD Strix Halo that serves text,
-embedding, speech, image and video models over OpenAI-compatible APIs. These
-pages explain how to install it, run models, and extend it with your own.
+embedding, speech, image, video and music models over OpenAI-compatible APIs.
+These pages explain how to install it, run models, and extend it with your own.
 
 ## Get started
 

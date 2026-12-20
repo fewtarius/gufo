@@ -2,8 +2,8 @@
 
 These are the models this repository builds in and the maintainers test on AMD
 Strix Halo. Each page lists the files to download, how to run the model and what
-speed to expect. Laguna S 2.1 and Qwen3.6 35B-A3B are this fork's own additions;
-the rest come from upstream.
+speed to expect. Laguna S 2.1, NemoChonk Nano and Qwen3.6 35B-A3B are this
+fork's own additions; the rest come from upstream.
 
 <!-- BEGIN GENERATED MODEL TABLE -->
 | Model | Weights / supported inputs | Guide |

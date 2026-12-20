@@ -6,17 +6,22 @@
 
 <p align="center">
   <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Upstream release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=upstream&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="https://github.com/fewtarius/gufo/releases/latest"><img alt="Fork release" src="https://img.shields.io/github/v/release/fewtarius/gufo?label=fork&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffewtarius%2Fgufo%2Fstable%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
 </p>
 
-This is the `fewtarius/gufo` fork, which carries the Laguna S 2.1 and
-Qwen3.6 35B-A3B model families alongside the upstream model set. Development
-happens on `unstable`; `stable` is the default branch and what ships. Upstream
-[gufo-org/gufo](https://github.com/gufo-org/gufo) is tracked through the
-`upstream` remote, and its releases set the version this fork follows. See
-[FORK.md](FORK.md) for the fork's scope, what it adds, and how to keep up with
-upstream.
+This is the `fewtarius/gufo` fork, which carries the Laguna S 2.1, NemoChonk
+Nano and Qwen3.6 35B-A3B model families alongside the upstream model set.
+Development happens on `unstable`; `stable` is the default branch and what
+ships. Upstream [gufo-org/gufo](https://github.com/gufo-org/gufo) is tracked
+through the `upstream` remote, and its releases set the version this fork
+follows. See [FORK.md](FORK.md) for the fork's scope, what it adds, and how to
+keep up with upstream.
+
+Each fork tag publishes the source archives, a portable Linux package and the
+Windows ZIP on the
+[fork's releases](https://github.com/fewtarius/gufo/releases).
 
 <p align="center">
   <a href="https://gufo.blog/blog"><img alt="Blog" src="https://img.shields.io/badge/blog-gufo.blog-2f5d3a?logo=rss&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
@@ -53,9 +58,11 @@ joined by USB4.
 | [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
 | [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
 | [MiniMax H3](docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
+| [YuE2 3B](docs/models/yue2.md) | Songs from a style description and lyrics | [CC BY-NC 4.0](docs/models/yue2.md#licence), non-commercial |
 | [Loom packages](docs/models/loom.md) | Every [loom-fun](https://huggingface.co/loom-fun) text package on AMD Loom kernels | Each model's own |
 | [Laguna S 2.1](docs/models/laguna.md) | Text, fork-only | Not publicly released |
 | [Qwen3.6 35B-A3B](docs/models/qwen3.6-35b-a3b.md) | Text, fork-only | Apache 2.0 |
+| [NemoChonk Nano](docs/models/nemochonk.md) | Text with the model's own MTP drafting, fork-only | [Mistral 5 Ecosystem Open-Weight licence](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
 
 Each model page lists the files to download, the modes and the measured speed.
 Gufo's own code is MIT; the weights keep their publishers' terms.
@@ -133,8 +140,9 @@ publishes upstream's documentation and does not cover the fork's models.
   [writing an extension](docs/writing-extensions.md),
   [extension API](docs/extension-api.md).
 
-The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
-list what changed.
+The [changelog](CHANGELOG.md) lists upstream's changes for the release this
+fork follows; the [fork's releases](https://github.com/fewtarius/gufo/releases)
+carry the fork's own commits and artifacts.
 
 ## Principles
 

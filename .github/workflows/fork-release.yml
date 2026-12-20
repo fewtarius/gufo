@@ -160,7 +160,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
-        run: gh release upload "$RELEASE_TAG" windows-release/* --clobber
+        # The attach jobs check nothing out, so name the repository explicitly.
+        run: gh release upload "$RELEASE_TAG" windows-release/* --clobber -R "$GITHUB_REPOSITORY"
 
   # The lock's official package, packed with tools/ci/linux_artifact.py: the
   # executable, its RDNA 3.5 runtime and its NPU designs, no Nix store.
@@ -213,6 +214,7 @@ jobs:
           mkdir -p dist
           archive="dist/gufo-$VERSION-linux-x86_64.tar.gz"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            --transform "s,^release,gufo-$VERSION," \
             -I 'gzip -1 -n' -cf "$archive" -C linux-artifacts release
           (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
 
@@ -244,4 +246,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
-        run: gh release upload "$RELEASE_TAG" linux-release/* --clobber
+        run: gh release upload "$RELEASE_TAG" linux-release/* --clobber -R "$GITHUB_REPOSITORY"

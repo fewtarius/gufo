@@ -74,13 +74,14 @@ Ordinary pull requests never edit `version.txt` or `CHANGELOG.md`.
 4. Run `nix flake check` and the affected model suites. A shared-infrastructure
    change needs the GPU and functional tiers, not just the hosted CPU gate.
 5. Merge into `unstable`, then fast-forward `stable` to it.
-6. Tag `stable` as `laguna-vX.Y.Z` and push the tag. The tag records which
+6. Tag `stable` as `fewtarius-vX.Y.Z` and push the tag. The tag records which
    upstream release the fork adopted and where its own models stood;
-   `git log --oneline laguna-vPREV..laguna-vX.Y.Z` is the fork's change list for
-   it. The `laguna-` prefix is not decoration: the fork tracks upstream's tags
-   in the same ref namespace, so a plain `vX.Y.Z` would collide with upstream's
-   tag for its own release commit, and every later `git fetch upstream` would
-   refuse to clobber it.
+   `git log --oneline fewtarius-vPREV..fewtarius-vX.Y.Z` is the fork's change
+   list for it. The `fewtarius-` prefix is not decoration: the fork tracks
+   upstream's tags in the same ref namespace, so a plain `vX.Y.Z` would collide
+   with upstream's tag for its own release commit, and every later
+   `git fetch upstream` would refuse to clobber it. The earlier `laguna-v0.37.0`
+   was cut under the old prefix, before the fork carried models beyond Laguna.
 
 A tag is created once and never moves. If a tag turns out to be wrong, delete it
 before anyone fetches it and cut it again from a corrected `stable`.

@@ -5,6 +5,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/runtime/model/reasoning.hpp"
+
 namespace gufo::models::laguna {
 
 inline constexpr std::string_view kBosText = "\u3008|EOS|\u3009";
@@ -49,10 +51,19 @@ struct ChatTool {
   std::string definition_json;
 };
 
+/// The artifact template's two reasoning controls, both defaulting as the
+/// Jinja template defaults them: thinking on, earlier turns' thoughts dropped.
 struct ChatTemplateOptions {
-  bool enable_thinking{false};
+  bool enable_thinking{true};
+  bool preserve_thinking{false};
   std::vector<ChatTool> tools;
 };
+
+/// The chat options a request's reasoning controls select. Laguna's template
+/// carries thinking on/off and preserve_thinking and nothing else: an effort
+/// level has no wire slot, so any non-off effort reads as thinking on.
+[[nodiscard]] ChatTemplateOptions ResolveChatOptions(
+    const ReasoningOptions& reasoning);
 
 // Mirrors the GGUF Jinja template for system/user/assistant turns with
 // add_generation_prompt.

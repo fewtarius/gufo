@@ -84,6 +84,14 @@ void AppendToolCalls(std::string& out, const std::vector<ChatToolCall>& calls) {
 
 }  // namespace
 
+ChatTemplateOptions ResolveChatOptions(const ReasoningOptions& reasoning) {
+  ChatTemplateOptions options;
+  options.enable_thinking = reasoning.enabled.value_or(options.enable_thinking);
+  options.preserve_thinking =
+      reasoning.preserve_thinking.value_or(options.preserve_thinking);
+  return options;
+}
+
 std::string RenderPrompt(const std::vector<ChatMessage>& messages,
                          const ChatTemplateOptions& options) {
   std::string out(kBosText);
@@ -112,7 +120,7 @@ std::string RenderPrompt(const std::vector<ChatMessage>& messages,
       out += "<user>" + m.content + "</user>\n";
     } else if (m.role == "assistant") {
       out += kAssistantOpen;
-      if (options.enable_thinking) {
+      if (options.enable_thinking || options.preserve_thinking) {
         out += kThinkOpen;
         out += m.reasoning_content;
         out += kThinkClose;

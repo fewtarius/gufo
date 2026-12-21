@@ -29,11 +29,16 @@ The model path is one shard of the set; keep all three beside it. Laguna is
 text-only, so an image input is refused. `dflash2` is the only speculative
 backend it accepts, and it takes 1 to 15 draft tokens. The block length is the
 provider's own default, three tokens; `--draft-tokens` is deprecated and
-ignored, because each model declares its own. Three is the measured setting:
-the sweep that chose it is in
-[the port state](../../src/models/laguna/laguna-port-state.md), where the
-shared default of seven decoded 13.7 tok/s against 21.3 at three on the same
-sixty-token output.
+ignored, because each model declares its own. Three is the measured setting;
+the sweep is in [the port state](../../src/models/laguna/laguna-port-state.md).
+
+## Thinking
+
+Thinking is on by default; a request or the server turns it off with
+`--think off`, `reasoning_effort: "none"` or
+`chat_template_kwargs.enable_thinking: false`. Laguna has no effort levels, so
+every other effort selects thinking on. `--preserve-thinking on` keeps earlier
+turns' reasoning in the prompt, as Poolside recommends for agentic use.
 
 ## Speed
 
@@ -58,9 +63,9 @@ do not compare across protocols.
 
 UD-Q5_K_XL at its native 262,144-token context needs the q8_0 cache and holds
 109,195 MiB of the pool. It loads in 93.74 s against the Q4 set's 58.19 s, and
-decodes at 22.25 tok/s at depth 0, 16.66 at 65,536 and 13.25 at 131,072. Both
-weight sets, the load times and the full protocol are in the
-[internal benchmarks](../internal/models/laguna/BENCHMARKS.md).
+decodes at 22.25 tok/s at depth 0, 16.66 at 65,536 and 13.25 at 131,072; both
+sets and the full protocol are in
+[the internal benchmarks](../internal/models/laguna/BENCHMARKS.md).
 
 ## Speculative decoding
 
@@ -78,17 +83,16 @@ prompt accepted 57.4% of drafts with F16 and 41.2% with q8_0.
 
 `LAGUNA_KV_CACHE_TYPE=q8_0` stores a K/V row in 53.125% of its F16 bytes,
 which is what makes a 262,144-token context fit. It is lossy and costs about
-3.7% of prefill and plain decode. F16 is the default. The format, the numeric
-contract and the paired measurement are in
-[the q8_0 cache page](../internal/models/laguna/KV-Q8.md) and
+3.7% of prefill and plain decode; F16 is the default. The format and numeric
+contract are in [the q8_0 cache page](../internal/models/laguna/KV-Q8.md) and
 [the codec reference](../kv-codec.md).
 
 ## Block-sparse attention (opt-in)
 
-`LAGUNA_SPARSE_ATTN=1` replaces full attention beyond the sink and local window
-with block-sparse selection on the 12 full-attention layers, in prefill only and
-exact below about 18.5k tokens of context. The method, its knobs and the
-measured gain are in [the internal notes](../internal/models/laguna/README.md#attention).
+`LAGUNA_SPARSE_ATTN=1` selects blocks beyond the sink and local window on the
+12 full-attention layers, in prefill only and exact below about 18.5k tokens.
+The method, its knobs and the measured gain are in
+[the internal notes](../internal/models/laguna/README.md#attention).
 
 ## Options
 
@@ -101,19 +105,16 @@ measured gain are in [the internal notes](../internal/models/laguna/README.md#at
 
 ## Numerical notes
 
-Routed-expert activations are stored in F32 divided by 64. The q8_0 cache and
-block-sparse attention are both lossy by construction; which outputs they change
-is in [the quality report](../internal/models/laguna/QUALITY.md).
+Routed-expert activations are stored in F32 divided by 64. The lossy cache and
+sparse attention changes are in
+[the quality report](../internal/models/laguna/QUALITY.md).
 
 ## Status
 
-Prefill is checked with `gufo bench --validate-prefill`, which compares one
-multi-token prefill against the same tokens appended one at a time. The CPU
-reference in `src/models/laguna/reference.cpp` is the intended oracle, but no
-test wires it to the GPU path yet. Speculative decoding works from `gufo prompt`
-and `gufo serve`, on greedy and sampled requests. `gufo serve` reuses work
-through the component cache, so a repeated prompt continues from its own state.
-
-Serving caveats - tool descriptions, and how many sessions a cache suite
-needs - are in [the cache notes](../internal/models/laguna/CACHE.md) and
+Prefill is checked with `gufo bench --validate-prefill`. The CPU reference in
+`src/models/laguna/reference.cpp` is the intended oracle, but no test wires it
+to the GPU path yet. Speculative decoding works from `gufo prompt` and
+`gufo serve`; a repeated prompt continues from the component cache. Serving
+caveats - tool descriptions, and how many sessions a cache suite needs - are in
+[the cache notes](../internal/models/laguna/CACHE.md) and
 [the quality report](../internal/models/laguna/QUALITY.md).

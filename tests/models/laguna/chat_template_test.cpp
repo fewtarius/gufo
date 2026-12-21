@@ -67,8 +67,11 @@ int main() {
         tools.push_back(ToTool(tool));
     }
     laguna::ChatTemplateOptions options;
-    const auto* thinking = entry.find("thinking");
-    options.enable_thinking = thinking != nullptr && thinking->as_bool(false);
+    // A case that omits a control keeps the artifact template's default.
+    if (const auto* thinking = entry.find("thinking"))
+      options.enable_thinking = thinking->as_bool();
+    if (const auto* preserve = entry.find("preserve_thinking"))
+      options.preserve_thinking = preserve->as_bool();
     options.tools = tools;
     const auto actual = laguna::RenderPrompt(messages, options);
     const auto expected = entry.member_str("expected");
@@ -121,6 +124,29 @@ int main() {
         std::printf("  actual: %s\n", json::Value(actual).dump().c_str());
       }
     }
+  }
+
+  // A request's reasoning controls resolve against the template's defaults:
+  // nothing set is thinking on, and an effort level with no wire slot cannot
+  // select anything but thinking on. The runner keys its output state off the
+  // same resolution.
+  {
+    const auto defaults = laguna::ResolveChatOptions({});
+    gufo::ReasoningOptions off;
+    off.enabled = false;
+    off.preserve_thinking = true;
+    const auto off_options = laguna::ResolveChatOptions(off);
+    gufo::ReasoningOptions effort;
+    effort.enabled = true;
+    effort.effort = gufo::ReasoningEffort::kLow;
+    const auto effort_options = laguna::ResolveChatOptions(effort);
+    const bool ok =
+        defaults.enable_thinking && !defaults.preserve_thinking &&
+        !off_options.enable_thinking && off_options.preserve_thinking &&
+        effort_options.enable_thinking && !effort_options.preserve_thinking;
+    std::printf("%-28s %s\n", "resolve: defaults", ok ? "OK" : "FAIL");
+    if (!ok)
+      ++failures;
   }
   return failures == 0 ? 0 : 1;
 }

@@ -401,11 +401,9 @@ public:
         rendered.tool_calls.push_back(std::move(native));
       }
       messages.push_back(std::move(rendered));
-      if (message.role == tokenization::ChatRole::kDeveloper)
-        messages.back().role = "developer";
     }
-    models::laguna::ChatTemplateOptions chat_options;
-    chat_options.enable_thinking = request.reasoning.enabled.value_or(false);
+    models::laguna::ChatTemplateOptions chat_options =
+        models::laguna::ResolveChatOptions(request.reasoning);
     chat_options.tools.reserve(request.tools.size());
     for (const auto& tool : request.tools) {
       chat_options.tools.push_back({tool.name, tool.description,
@@ -455,7 +453,7 @@ public:
     // is on, and closed after it when it is off. The model's output then
     // opens with the thought itself, without repeating `<think>`, so the
     // host has to be told which block the first token lands in.
-    return request.reasoning.enabled.value_or(false)
+    return ResolveChatOptions(request.reasoning).enable_thinking
                ? ext::InitialOutputState::kReasoning
                : ext::InitialOutputState::kContent;
   }

@@ -255,8 +255,7 @@ std::string RenderLagunaPrompt(const ext::TextPromptOptions& opt,
                                const gufo::ReasoningOptions& reasoning) {
   if (!opt.use_chat_template)
     return user_text;
-  ChatTemplateOptions chat_options;
-  chat_options.enable_thinking = reasoning.enabled.value_or(false);
+  const auto chat_options = ResolveChatOptions(reasoning);
   return RenderPrompt(system_prompt, user_text, chat_options);
 }
 
@@ -800,8 +799,7 @@ int RunLagunaChatImpl(const ext::TextPromptOptions& opt,
                        .content = input,
                        .reasoning_content = {},
                        .tool_calls = {}});
-    ChatTemplateOptions chat_options;
-    chat_options.enable_thinking = reasoning.enabled.value_or(false);
+    const auto chat_options = ResolveChatOptions(reasoning);
     const std::string rendered = RenderPrompt(history, chat_options);
     const auto prompt = EncodeLagunaPrompt(*bundle.tokenizer, rendered);
     if (prompt.empty()) {

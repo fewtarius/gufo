@@ -329,5 +329,81 @@
   ],
   "thinking": false,
   "expected": "〈|EOS|〉<system>You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations.\n\n### Tools\n\nYou may call functions to assist with the user query.\nAll available function signatures are listed below:\n<available_tools>\n{\"type\": \"function\", \"function\": {\"name\": \"skill_operations\", \"description\": \"Load or unload a skill by name.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"operation\": {\"type\": \"string\", \"enum\": [\"load\", \"unload\"]}, \"name\": {\"type\": \"string\"}}, \"required\": [\"operation\", \"name\"]}}}\n</available_tools></system>\n<user>Load the skill.</user>\n<assistant></think>Sure, one moment.<tool_call>skill_operations<arg_key>operation</arg_key><arg_value>load</arg_value><arg_key>name</arg_key><arg_value>audit-codebase</arg_value></tool_call></assistant>\n<assistant></think>"
+ },
+ {
+  "name": "default_thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello there."
+   }
+  ],
+  "tools": null,
+  "expected": "〈|EOS|〉<system>You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations.</system>\n<user>Hello there.</user>\n<assistant><think>"
+ },
+ {
+  "name": "preserve_history",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "I thought about it.",
+    "content": "Hello."
+   },
+   {
+    "role": "user",
+    "content": "Again?"
+   }
+  ],
+  "tools": null,
+  "thinking": false,
+  "preserve_thinking": true,
+  "expected": "〈|EOS|〉<system>You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations.</system>\n<user>Hi.</user>\n<assistant><think>I thought about it.</think>Hello.</assistant>\n<user>Again?</user>\n<assistant></think>"
+ },
+ {
+  "name": "drop_history",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "I thought about it.",
+    "content": "Hello."
+   },
+   {
+    "role": "user",
+    "content": "Again?"
+   }
+  ],
+  "tools": null,
+  "thinking": false,
+  "preserve_thinking": false,
+  "expected": "〈|EOS|〉<system>You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations.</system>\n<user>Hi.</user>\n<assistant></think>Hello.</assistant>\n<user>Again?</user>\n<assistant></think>"
+ },
+ {
+  "name": "thinking_history",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "I thought about it.",
+    "content": "Hello."
+   },
+   {
+    "role": "user",
+    "content": "Again?"
+   }
+  ],
+  "tools": null,
+  "thinking": true,
+  "expected": "〈|EOS|〉<system>You are a helpful, conversationally-fluent assistant made by Poolside. You are here to be helpful to users through natural language conversations.</system>\n<user>Hi.</user>\n<assistant><think>I thought about it.</think>Hello.</assistant>\n<user>Again?</user>\n<assistant><think>"
  }
 ]

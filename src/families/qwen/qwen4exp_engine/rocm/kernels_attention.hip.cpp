@@ -2,6 +2,10 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kv_row.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 // qwen4exp kernels: q/gate unpacking, RoPE, KV stores, the QSA indexer and
 // block selection, and full attention (WMMA). They follow the layouts and
 // operator formulas in reference.cpp.
@@ -2712,6 +2716,43 @@ void Attention(const float* q, const void* k_cache, const void* v_cache,
     lists = nullptr;
     counts = nullptr;
     list_capacity = 0;
+  }
+  if (lists != nullptr) {
+    // Isolation switch for the compacted-list route. GUFO_SPARSE_LISTS=0
+    // walks the mask in every attention block instead, which the output of
+    // both routes is documented to match; a fault that persists with it set
+    // is not in CompactSelectionKernel. Read once per process.
+    static const bool lists_enabled = [] {
+      const char* value = std::getenv("GUFO_SPARSE_LISTS");
+      return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    // The list and count buffers hold kVecBatch rows (8 in the executor).
+    // A wider launch would write past them, so a broken invariant is
+    // reported and the mask walk runs rather than passing out-of-range
+    // arguments to the device.
+    constexpr std::uint32_t kListRows = 8;
+    if (!lists_enabled || n_tokens > kListRows) {
+      static bool reported = false;
+      if (lists_enabled && !reported) {
+        reported = true;
+        std::fprintf(stderr,
+                     "qwen4exp: sparse narrow launch refused: "
+                     "n_tokens=%u exceeds the %u-row list buffer\n",
+                     n_tokens, kListRows);
+      }
+      lists = nullptr;
+      counts = nullptr;
+      list_capacity = 0;
+    } else {
+      static bool announced = false;
+      if (!announced) {
+        announced = true;
+        std::fprintf(stderr,
+                     "qwen4exp: sparse decode lists active "
+                     "n_tokens=%u mask_words=%u capacity=%u\n",
+                     n_tokens, mask_words, list_capacity);
+      }
+    }
   }
   if (lists != nullptr) {
     // Compact each row's selection once; the attention blocks of every head

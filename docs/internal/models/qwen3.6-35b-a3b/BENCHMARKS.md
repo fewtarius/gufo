@@ -14,10 +14,14 @@ Strix Halo: Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 40 CUs, 124.9 GiB RAM,
 | Qwen3.6-35B-A3B AR<br>Depth (tokens) | pp (tok/s) | tg (tok/s) |
 | ---: | ---: | ---: |
 | 0 | 1922.71 ± 5.59 | 43.43 ± 0.02 |
+| 4,096 | TODO | TODO |
 | 8,192 | 1741.13 ± 3.12 | 40.61 ± 0.04 |
+| 16,384 | TODO | TODO |
 | 32,768 | 1259.29 ± 18.29 | 34.06 ± 0.02 |
 | 65,536 | 831.88 ± 15.37 | 28.58 ± 0.03 |
 | 98,304 | 719.64 ± 9.97 | 24.74 ± 0.03 |
+| 131,072 | TODO | TODO |
+| 258,048 | TODO | TODO |
 <!-- /bench -->
 
 <!-- bench:loading -->
@@ -39,7 +43,7 @@ Ryzen 7 7840U, Radeon 780M `gfx1103`, 8 CUs, 25.2 GiB RAM, 20,480 MiB pool.
 Context 49,152 with q8_0 K/V. F16 at a context worth measuring does not fit
 this pool.
 
-<!-- bench:single-ar-handheld@artifacts-flip -->
+<!-- bench:single-ar-handheld@phoenix -->
 | Qwen3.6-35B-A3B AR<br>Depth (tokens) | pp (tok/s) | tg (tok/s) |
 | ---: | ---: | ---: |
 | 0 | 454.74 ± 2.09 | 22.38 ± 0.04 |
@@ -49,13 +53,13 @@ this pool.
 | 40,960 | 237.89 ± 0.10 | 12.83 ± 0.00 |
 <!-- /bench -->
 
-<!-- bench:loading-handheld@artifacts-flip -->
+<!-- bench:loading-handheld@phoenix -->
 | Qwen3.6-35B-A3B<br>Target | ready (s) |
 | --- | ---: |
 | Q4 | 12.72 ± 1.16 |
 <!-- /bench -->
 
-<!-- bench:memory-handheld@artifacts-flip -->
+<!-- bench:memory-handheld@phoenix -->
 | Qwen3.6-35B-A3B AR<br>Workload | GiB |
 | --- | ---: |
 | pp2048 + tg128 | 19.63 |

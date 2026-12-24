@@ -1,7 +1,7 @@
 # Scheduled model downloads
 
 Keep a host's model files current from a NixOS configuration, without a
-mounted store or a manual `gufo model install`. [Install](install.md) covers
+mounted store or a manual `gufo model install`. [Install](install/README.md) covers
 the model files themselves.
 
 Import `gufo.nixosModules.model-sync` from your Gufo flake input:

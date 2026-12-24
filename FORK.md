@@ -18,7 +18,6 @@ files that Laguna's presence requires.
 | **Native tool calls** | Laguna's `<tool_call>{name}<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` dialect, compiled into the sampler as a grammar and read back by a scanner. |
 | **KV row codec** | A model-agnostic q8_0/q4_0 row codec in `src/runtime/quant/kv_codec/`, with the contract in [docs/kv-codec.md](docs/kv-codec.md). The Laguna engine and the Qwen runner can store their K/V cache as q8_0. See [Laguna](docs/internal/models/laguna/KV-Q8.md) and [Qwen](docs/internal/models/qwen3.8-27b/KV-Q8.md). |
 | **Sampled-request speculation** | The server drafts for sampled requests as well as greedy ones, using the prompt CLI's acceptance rule. |
-| **NemoChonk Nano** | Mistral 5 Nano Preview, 95.2B total and 6.7B active parameters, from Mistral's safetensors checkpoint on gfx1151: 32 Gated DeltaProduct layers, 8 sparse-attention layers with a lightning indexer, 28 latent-MoE layers and the model's MTP layer for drafting. Adopted from [lucasmcoleman/nemochonk-gufo-extension](https://github.com/lucasmcoleman/nemochonk-gufo-extension) (MIT); see [docs/models/nemochonk.md](docs/models/nemochonk.md). |
 
 ## What this fork does not carry
 
@@ -28,6 +27,11 @@ files that Laguna's presence requires.
   Laguna's forward pass that would use it. [The NPU](#the-npu) has the reason.
 - **Flint and GLM-5.3.** Models from the fork this work started from, which
   upstream does not have and this fork does not need.
+- **A separate NemoChonk Nano extension.** Upstream v0.44.0 ships
+  `src/models/nemochonk_nano`; the fork's `src/models/nemochonk` (adopted from
+  [lucasmcoleman/nemochonk-gufo-extension](https://github.com/lucasmcoleman/nemochonk-gufo-extension))
+  is retired in its favor. The safetensors checkpoint reader it carried is not
+  part of upstream's extension.
 - **A fork-specific Flash-Next performance series.** The series in this tree is
   upstream's, documented under
   [docs/internal/models/qwen3.8-flash-next](docs/internal/models/qwen3.8-flash-next/README.md).
@@ -58,7 +62,7 @@ of relieving it.
 `GUFO_ENABLE_NPU` defaults to `AUTO`: the module builds where XRT is present,
 and a host without XRT builds the rest of the tree unchanged. `ON` requires
 XRT. To install it, see
-[build from source](docs/install.md#build-from-source).
+[build from source](docs/install/source.md).
 
 ## How to build
 
@@ -75,7 +79,7 @@ nix build .#release
 ```
 
 Prerequisites, the CMake presets and the rest of the setup are in
-[docs/install.md](docs/install.md#build-from-source) and
+[docs/install/source.md](docs/install/source.md) and
 [docs/internal/development.md](docs/internal/development.md).
 
 The maintainer's own workspace sources `../scripts/env.sh rocm` first to put
@@ -129,8 +133,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 
 | File | Why |
 |---|---|
-| `src/runtime/constraint/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. |
-| `src/runtime/constraint/json_constraint.cpp` | Upstream gufo#2141 (`cea9eab`) cherry-picked: a tool syntax whose arguments are one JSON object after a delimited name needs no closing marker. NemoChonk's `[TOOL_CALLS]name[ARGS]{...}` format has none. Drop this pick when the next upstream merge carries it. |
+| `src/runtime/constraint/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. The tool syntax whose arguments are one JSON object after a delimited name needs no closing marker; upstream's own gufo#2141 (`cea9eab`) landed in v0.44.0. |
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
 | `src/cli/main.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
 | `src/serving/text/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. `--cache-ram-bytes` itself is parsed by the Rust command line in `src/cli/dispatch`. |
@@ -141,7 +144,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `src/families/qwen/text/tokenizer.{hpp,cpp}` | The Laguna control tokens and the Laguna pre-tokenizer, which the artifact's chat template and tokenizer require. Upstream's Qwen4 pre-tokenizer sits beside them. |
 | `src/families/qwen/qwen4exp_mmq/**` | The richer MMQ surface the Laguna engine uses: the Q8_0 dense quantize/GEMM split (`qwen4exp_mmq_q8_1_mmq_bytes`, `qwen4exp_mmq_quantize_q8_1_mmq`, `qwen4exp_mmq_q8_0_dense_gemm_preq`), `qwen4exp_mmq_dense_vec` with its dense Q4_K/Q5_K/Q5_1/Q4_1/Q6_K dispatch, Q6_K in the routed vector projection, and the header-defined `MMVQ_MAX_*` limits. |
 | `src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp` | The q8_0 K/V row plane the Qwen runner can store: packed stores and loads in `PrepareAttention`, `StoreKv`, `RerotateKeys`, `Attention` and `WmmaCausalAttention`. |
-| `src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp`, `kernels_routed_wide.hip.hpp` | The paired routed gate/up GEMM with a selectable tile width and an output scale, the routed down-projection tile widths the Laguna experts ask for (64, 192) and `RoutedF16GemmQ8Wide`. |
+| `src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp`, `kernels_routed_gemm.hip.cpp`, `kernels_routed_wide.hip.hpp` | The paired routed gate/up GEMM with a selectable tile width and an output scale, the routed down-projection tile widths the Laguna experts ask for (64, 192) and `RoutedF16GemmQ8Wide`, which `kernels_routed_gemm.hip.cpp` includes. |
 | `src/families/qwen/qwen4exp_engine/rocm/{executor,executor_layers,executor_passes,device_model}.cpp`, `device_model.hpp` | The K/V format travels with the session state and the snapshot (`kv_format` in the header); `Projection` re-encodes routed BF16 experts and Q4_K/Q5_K/IQ4_XS tiles as documented by the fork's loader fixes; `Session::~Session` drains the queue before releasing device storage and graphs, and `TrimRollback` guards the same way; the capture-stall report; the routed gate/up refusal names its dispatch; the q8_0 plane, KV-format selection, and the host memory trace (`GUFO_TRACE_LOAD`). |
 | `src/families/qwen/qwen4exp_engine/rocm/dflash2.hip` | `#pragma clang fp reassociate(off) contract(off)` in the Q6_K GEMV, so a Q6_K row rounds alike at every pass width on this toolchain too. |
 | `src/families/qwen/qwen4exp_engine/{engine,engine.hpp,runner}.cpp*` | The K/V format option and its validation, the non-finite logit diagnostic, the K/V format report and `QWEN_KV_CACHE_TYPE=q8_0` remedy in the resource claim, and the keep-q8-head decision for drafters. |
@@ -159,13 +162,43 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, the Laguna tests, and the link fixes below. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` links `gufo_logging`, because the runtime diagnostic above lives in that library. `gufo_diagnostics` carries `src/cli/extension_diagnostics.cpp` and links `gufo_ext_runtime`, because `src/cli/diagnose/diagnose.cpp` calls it and every target that links the diagnostics library needs the symbols. |
 | `cmake/Checks.cmake` | Fully generated from the model manifests: the fork's Laguna suites and the Qwen3.6 docs and tests come from `src/models/laguna/extension.json` and `src/models/qwen/extension.json`. The `BEGIN/END GENERATED` blocks are the only fork-visible part; do not hand-edit them. |
 | `cmake/GufoNpuDesigns.cmake` | `find_program` also looks in `<GUFO_XRT_INCLUDE_DIR>/../bin` for `xclbinutil`, which aiecc runs as its last step. A Linux XRT install keeps it out of `PATH`, so the design build failed on any host configured without XRT's bin directory exported. |
-| `cmake/GufoExtensionDiscovery.cmake`, `tests/extensions/discovery_test.py` | A lock-mode selection excludes an extension whose manifest leaves out the platform, as discovery does, instead of failing the configure: `extensions.lock` names `laguna` and `nemochonk`, which are Linux-only, and the Windows release package builds from the lock. An explicit `-DGUFO_EXTENSIONS=` selection still refuses one. |
+| `cmake/GufoExtensionDiscovery.cmake`, `tests/extensions/discovery_test.py` | A lock-mode selection excludes an extension whose manifest leaves out the platform, as discovery does, instead of failing the configure: `extensions.lock` names `laguna`, which is Linux-only, and the Windows release package builds from the lock. An explicit `-DGUFO_EXTENSIONS=` selection still refuses one. |
 | `tools/ci/source-layout.json` | The duplicate names the fork's own files share with upstream's (`profile.hpp`, `ledger.*`, `adapter.hpp`, ...) and the size caps for the fork-edited sources that sit above the limit. |
 | `tests/runtime/cache/CMakeLists.txt`, `tests/runtime/cache/transfer_pool_test.cpp`, `tests/runtime/cache/backing_test.cpp`, `tests/runtime/cache/fake_hip/hip/hip_runtime.h` | The pool creates its lanes and slots on first lease, so the suites count native handles at the point they must exist rather than straight after construction, and inject each native creation failure across the leases that bring a pair into being. `backing_test` warms a pool before it injects a stream-allocation failure, because the driver's own allocations during the first lease would otherwise take the injection. The suite compiles `component_cache_resources.cpp` directly, so it names `gufo_logging` itself. |
 | `src/models/deepseek41flash/{runner.cpp,tool_calls.cpp}`, `kernels/rocm/mmq/{common.hip.hpp,ds41_ggml_stubs.h,vendors/hip.h}`, `dspark_sampler.hpp` | Compiler-warning and diagnostics fixes: `static inline` helpers in the vendored headers, the `logprobs` and `terminal_logprobs` defaults in the runner's stop paths, and the tool-dialect hooks. |
 | `tests/models/qwen27b/{CMakeLists.txt,serving_test.cpp}` | The serving test drives the Qwen model directly, so it links `gufo_qwen_hip` and `gufo_qwen_vision`, and follows the serving API drift. |
 | `tests/models/qwen27b/sampling_test.hip` | Unchanged: the rollout test that caught the sampling race above. |
 | `extensions.lock` | Adds `laguna` to upstream's shipped selection. Every other entry is upstream's. |
+
+### What the v0.44.0 merge needed
+
+v0.44.0 split the qwen4exp kernel translation units: the routed-expert GEMMs
+moved from `kernels_gemm.hip.cpp` to `kernels_routed_gemm.hip.cpp`, and the
+selection kernels (SelectBlocks and friends) moved from
+`kernels_attention.hip.cpp` to `kernels_select.hip.cpp`. The fork's K/V row
+plane (`KvFormat`, the `kv_row.hpp` helpers) and routed GEMM edits followed
+them; `kernels_routed_wide.hip.hpp` moved its include to
+`kernels_routed_gemm.hip.cpp`.
+
+v0.44.0 migrates every model's benchmark results into `benchmarks.json`
+(`gufo-benchmarks/2`) and rewrites model-bench. The fork's models were migrated:
+`laguna` and `qwen3.6-35b-a3b` gain a `benchmarks.json`; the handheld (AYANEO
+Flip KB, gfx1103) results are stored on a new `Phoenix` platform in
+`PLATFORM_RULES` instead of an `@artifacts-flip` marker directory, and
+`qwen3.8-27b` carries its handheld suites the same way. The legacy
+`*-gufo.json` artifacts are deleted.
+
+v0.44.0 added its own `src/models/nemochonk_nano` extension. It uses the same
+C++ namespace (`gufo::models::nemochonk`) and probe key (`gguf:nemochonk`) as
+the fork's `src/models/nemochonk`, so both cannot link into `gufo`; the fork's
+extension is retired and upstream's adopted. The fork's GGUF reader and native
+context are in upstream's extension; its Mistral safetensors reader is not
+carried.
+
+The v0.43.0 merge had kept the fork's side of
+`tests/serving/text/text_generation_scheduler_test.cpp` wholesale, dropping
+upstream's added test cases; v0.44.0's file is taken and the fork's
+`CapacityForFullSessions` fixture is re-applied.
 
 ### What the v0.42.0 merge needed
 
@@ -250,9 +283,3 @@ the [Gufetto](https://github.com/fewtarius/gufetto) fork's Flash-Next q8 KV
 work; the implementation here is independent. See `NOTICE` and
 `THIRD_PARTY_NOTICES.md`.
 
-NemoChonk Nano support was adopted from
-[lucasmcoleman/nemochonk-gufo-extension](https://github.com/lucasmcoleman/nemochonk-gufo-extension)
-0.1.12 (MIT). Its `src/models/nemochonk/` keeps the original file layout and
-licences, including the inkling2 JSON and pre-tokenizer code under
-`third_party/inkling2/` and the MiMo-V2.6 prompt-cache adapter's licence under
-`third_party/mimo_v26/`.

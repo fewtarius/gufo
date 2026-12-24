@@ -7,11 +7,12 @@ names start with a verb; a reusable workflow's jobs appear as
 
 | File | Display name | Job | Runner | When |
 | --- | --- | --- | --- | --- |
-| `checks.yml` | Repository checks | Run CPU and repository checks | GitHub Ubuntu | PRs to `unstable`, pushes to `unstable`, manual. Bounded CPU, repository and functional-harness tests. |
+| `checks.yml` | Repository checks | Run CPU and repository checks | GitHub Ubuntu | PRs to `unstable`, pushes to `unstable`, manual. Source-tree gates (source layout, docs, dependency inventory) first, in seconds, then bounded CPU, repository and functional-harness tests. |
 | `checks.yml` | Repository checks | Warm Linux package cache | GitHub Ubuntu, via `linux-build.yml` | Not on a pull request. Builds the production package to fill the shared cache. |
 | `warm-caches.yml` | Compiler cache warming | Warm check compiler caches | GitHub Ubuntu | Pushes to `unstable`, nightly, manual. Compiles the CPU and Rust checks without running them to fill `unstable`'s compiler caches. Blocks nothing. |
 | `linux-build.yml` | Linux build | Linux package, Linux checked package | GitHub Ubuntu | Reusable. Cache warming from `checks.yml`, candidate and baseline packages for comparisons, and on request the candidate's assertion-enabled `.#checked` package. |
-| `windows-build.yml` | Windows build | Windows package | GitHub Windows | Reusable. Builds the native application, runs CPU contracts and verifies the bundle. Called by Windows validation. |
+| `windows-build.yml` | Windows build | Windows package | GitHub Windows | Reusable. Builds the native application, runs CPU contracts and verifies the bundle. Called by Windows validation and Windows release. |
+| `windows-release.yml` | Windows release | Build / Windows package, Check / Windows CPU checks | GitHub Windows, via `windows-build.yml` | `windows-release` dispatch from Toolboxes' stable release, manual. Builds and checks the release ZIP of a tag; Toolboxes downloads the ZIP from the run. |
 | `devlab-windows.yml` | Windows validation | Build, then Run Windows model checks | GitHub Windows, then Devlab Windows Strix Halo | PRs to `unstable`, pushes to `unstable`, manual. GPU diagnostics and model smoke checks on the same run's bundle. |
 | `devlab-linux.yml` | Linux validation | Authorize and select checks | GitHub Ubuntu | Any non-draft PR update and manual runs, on upstream's repository only. Pins revisions and plans the affected checks. |
 | `devlab-linux.yml` | Linux validation | Build | GitHub Ubuntu, via `linux-build.yml` | When the plan selects work. Builds the candidate and `unstable` packages, and the checked candidate that correctness runs on. |

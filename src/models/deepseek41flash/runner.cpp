@@ -170,7 +170,7 @@ public:
     const auto start = std::chrono::steady_clock::now();
     const std::uint64_t need =
         bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
-    const std::uint64_t available = ext::HostAvailableBytes();
+    const std::uint64_t available = Available(store);
     if (store && !Worthwhile(store->GetStats(), remaining, bytes,
                              available < need ? need - available : 0))
       return;
@@ -178,7 +178,7 @@ public:
         store && available < need ? store->Release(need - available) : 0;
     const bool held = store && available < need;
     const auto mapping = std::chrono::steady_clock::now();
-    const std::uint64_t after = ext::HostAvailableBytes();
+    const std::uint64_t after = Available(store);
     const bool mapped = after >= need && session.MapWideScratch(remaining);
     const auto end = std::chrono::steady_clock::now();
     if (mapped) {
@@ -236,8 +236,7 @@ public:
     const std::lock_guard lock(mutex_);
     auto* store = model_->ExpertStore();
     const std::uint64_t need = bytes + (store ? store->FloorBytes() : 0);
-    const std::uint64_t available =
-        store ? ext::HostAvailableBytes() : std::uint64_t{0};
+    const std::uint64_t available = store ? Available(store) : std::uint64_t{0};
     struct Restore {
       WidePrefill& wide;
       expert_stream::Store* store;
@@ -255,12 +254,18 @@ public:
               " available_before_bytes=" + std::to_string(available) +
               " released_bytes=" + std::to_string(released) +
               " available_after_release_bytes=" +
-              std::to_string(ext::HostAvailableBytes()));
+              std::to_string(Available(store)));
     }
     return allocate();
   }
 
 private:
+  // The memory the wide rows and image scratch compete with the expert cache
+  // for: the host's, or the GPU's dedicated memory where the cache lives
+  // there (expert_stream::Store::AvailableBytes); the host's without a cache.
+  static std::uint64_t Available(const expert_stream::Store* store) {
+    return store ? store->AvailableBytes() : ext::HostAvailableBytes();
+  }
   // Whether wide passes for the `remaining` rows of a prompt save more than
   // their `bytes` of rows cost, with `evicted` bytes of the expert cache given
   // back for them. Wide passes save the reads a prompt's default passes
@@ -465,6 +470,21 @@ private:
 struct DeepSeekImageContext final : TextPromptContext {
   std::shared_ptr<const vision::Prompt> prompt;
 };
+
+/// The context of an expanded image prompt, with its cache identities.
+std::shared_ptr<DeepSeekImageContext> MakeImageContext(
+    std::shared_ptr<const vision::Prompt> prompt) {
+  auto context = std::make_shared<DeepSeekImageContext>();
+  context->cache_identity = prompt->cache_identity;
+  // A prefix ending at or before an image holds only the earlier images.
+  for (const auto& image : prompt->images) {
+    const auto identity = prompt->IdentityForPrefix(image.offset);
+    context->cache_prefixes.push_back(
+        {image.offset, {identity.begin(), identity.end()}});
+  }
+  context->prompt = std::move(prompt);
+  return context;
+}
 
 DeepSeekTextRunnerState& RequireDeepSeekState(TextRunnerState& state) {
   auto* deepseek = dynamic_cast<DeepSeekTextRunnerState*>(&state);
@@ -1293,6 +1313,24 @@ public:
   [[nodiscard]] std::string TpModelIdentity() const override {
     return tp_identity_;
   }
+  /// A TP2 peer rebuilds the request's images from their padded pixels and
+  /// encodes them with its own encoder (the pair compared the sidecars), so
+  /// both ranks hold the same embedding rows.
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    const auto* image = dynamic_cast<const DeepSeekImageContext*>(&context);
+    if (image == nullptr || image->prompt == nullptr)
+      throw std::invalid_argument("invalid DeepSeek prompt context");
+    return vision::EncodePrompt(*image->prompt);
+  }
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (vision_ == nullptr)
+      throw std::invalid_argument(
+          "image input requires DeepSeek V4.1's --mmproj vision sidecar");
+    return MakeImageContext(std::make_shared<const vision::Prompt>(
+        vision::DecodePrompt(bytes, max_context_)));
+  }
   void SetTpModelIdentity(std::string identity) {
     tp_identity_ = std::move(identity);
   }
@@ -1452,15 +1490,7 @@ private:
     // The stable frontier as for text prompts, moved past the images
     // expanded before it.
     const std::size_t cache_prefix = prompt->Expanded(stable);
-    auto context = std::make_shared<DeepSeekImageContext>();
-    context->cache_identity = prompt->cache_identity;
-    // A prefix ending at or before an image holds only the earlier images.
-    for (const auto& image : prompt->images) {
-      const auto identity = prompt->IdentityForPrefix(image.offset);
-      context->cache_prefixes.push_back(
-          {image.offset, {identity.begin(), identity.end()}});
-    }
-    context->prompt = prompt;
+    auto context = MakeImageContext(prompt);
     return TextPreparedPrompt{DeepSeekRunnerTokens(prompt->tokens),
                               std::move(context), cache_prefix};
   }
@@ -1665,6 +1695,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                     " prefill_batch=" + std::to_string(model->PrefillBatch());
       if (use_dspark)
         tp_identity += " dspark_exchange=2";
+      // Each rank encodes a request's images itself.
+      if (vision)
+        tp_identity += " vision=" + vision->identity();
     }
     auto runner = std::make_shared<DeepSeekTextRunner>(
         std::move(model), max_context, use_dspark,
@@ -1698,8 +1731,6 @@ std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTpTextRunner(
     return fail(
         "DeepSeek V4.1 runs TP with two ranks over an RDMA "
         "communicator");
-  if (!options.vision_model_path.empty())
-    return fail("DeepSeek V4.1 TP=2 does not take image input yet");
   auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
   if (communicator == nullptr)
     return nullptr;

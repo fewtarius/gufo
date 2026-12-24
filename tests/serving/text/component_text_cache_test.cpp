@@ -4333,6 +4333,55 @@ void NearTailDiskBranchSurvivesRestart() {
   }
   std::filesystem::remove_all(directory);
 }
+// A branch diverging at its own stable boundary shares the prompt target
+// itself. Within the disk step of an earlier checkpoint, that learned branch
+// point is still written, so a later branch restores it after a restart.
+void SharedStableTargetIsWrittenDespiteDiskStep() {
+  for (const bool in_pass : {false, true}) {
+    const TemporaryDirectory temp("gufo-component-shared-target-test");
+    const std::filesystem::path directory = temp.path();
+    const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                          .capacity_bytes = 1 << 24,
+                                          .staging_capacity_bytes = 7,
+                                          .min_checkpoint_step_tokens = 2048};
+    std::vector<TextRunnerToken> seed(3200);
+    std::iota(seed.begin(), seed.end(), 10);
+    constexpr std::size_t kStable = 1600;
+    const auto branch = [&](TextRunnerToken tail) {
+      auto prompt =
+          std::vector<TextRunnerToken>(seed.begin(), seed.begin() + kStable);
+      prompt.resize(kStable + 100, tail);
+      return prompt;
+    };
+    {
+      auto runner = std::make_shared<Runner>();
+      runner->in_pass = in_pass;
+      runner->max_in_pass_tail = std::numeric_limits<std::size_t>::max();
+      TextRunnerPool pool(runner, 1, disk);
+      auto first = pool.Acquire({seed.begin(), seed.begin() + 1000});
+      Prefill(first);
+      (void)Generate(first);
+      (void)first.Commit();
+      auto whole = pool.Acquire(seed);
+      Prefill(whole);
+      (void)Generate(whole);
+      (void)whole.Commit();
+      auto fork = pool.Acquire(branch(9999), sampling::SamplingConfig{}, {}, {},
+                               true, kStable);
+      assert(fork.cached_prompt_tokens() == 1000);
+      Prefill(fork);
+      (void)Generate(fork);
+      (void)fork.Commit();
+    }
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto restored = pool.Acquire(branch(8888));
+    assert(restored.cache_disk_hit());
+    assert(restored.cached_prompt_tokens() == kStable &&
+           "the shared stable boundary was refused by the disk step");
+    restored.Invalidate();
+  }
+}
 void UnbackedDeepRowsSurviveDiskRestart() {
   struct Gate {
     std::atomic<bool> entered{false};
@@ -5835,14 +5884,14 @@ void RetokenizedAnswerMovesLaterImages() {
   }
 }
 // Stock requests meet a fixed budget as before adapter selections existed:
-// two sessions charge 69,635 bytes, and with a 4 MiB budget less a fixed
-// 4,121,236-byte reservation the five-token frontier is retained (3,433
-// spare bytes, the least that keeps it), so the retry aligns to it and
-// continues from five cached tokens. The figures are 4d83997a's CPU build
-// (its cache identity names no GPU architecture) with the pinned toolchain's
-// ABI (64-bit Linux, libstdc++), where one more charged stock byte refuses
-// the capture. Other ABIs size the charged objects differently; there the
-// retry runs without the reservation.
+// two sessions charge 69,635 bytes on a CPU build or 69,575 on gfx1151 (the
+// device_arch line the cache identity omits there is 60 bytes), and the
+// reservation leaves 3,433 spare bytes, the least that keeps the five-token
+// frontier, so the retry aligns to it and continues from five cached tokens.
+// The figures are 4d83997a's CPU build (its cache identity names no GPU
+// architecture) with the pinned toolchain's ABI (64-bit Linux, libstdc++),
+// where one more charged stock byte refuses the capture. Other ABIs size the
+// charged objects differently; there the retry runs without the reservation.
 void StockChargesMeetAFixedBudget() {
   // 50 stands for <|im_end|>; the template trims whitespace before it.
   static const std::map<TextRunnerToken, std::string> pieces{
@@ -5879,10 +5928,17 @@ void StockChargesMeetAFixedBudget() {
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__) && \
     _GLIBCXX_USE_CXX11_ABI && !defined(_GLIBCXX_DEBUG) &&                \
     __SIZEOF_POINTER__ == 8
-  assert(runner->ledger->Snapshot().ram_bytes == 69'635);
-  pressure =
-      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'236)
-          .Convert();
+  // Fill the ledger to the same edge of the budget whatever the stock
+  // charges come to. They depend on the device: on gfx1151 the cache
+  // identity carries no device_arch line (cache::WithDeviceArch), which saves
+  // 60 bytes against a CPU build or another GPU. Any other figure means the
+  // stock charges grew.
+  constexpr std::uint64_t kCharged = 4'190'871;
+  const auto stock = runner->ledger->Snapshot().ram_bytes;
+  assert(stock == 69'635 || stock == 69'575);
+  pressure = runner->ledger
+                 ->Reserve(cache::ResourceCategory::kMetadata, kCharged - stock)
+                 .Convert();
 #endif
   (void)lease->Commit({}, {}, frontier);
   pressure = {};
@@ -8236,6 +8292,70 @@ void RamBudgetBelowContextWarns() {
         std::to_string(per_token) + " needed_bytes=" + std::to_string(needed)));
   }
 }
+// A limit from outside the host (a TP2 rank 1's ceiling) bounds an automatic
+// RAM size once the slots exist: the cache commits within it and logs it. It
+// is not asked for an explicit size, and a limit that leaves no grant refuses
+// the load naming the peer, not the host reserve.
+void AutomaticRamLimitBoundsTheGrant() {
+  class CommitRunner final : public Runner {
+  public:
+    mutable std::size_t committed{};
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger, ram);
+      resources->commit_backing = [this](std::size_t bytes) {
+        committed = bytes;
+      };
+      return resources;
+    }
+  };
+  constexpr std::size_t kAutomatic = 1 << 22, kLimit = 3 << 20;
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::size_t asked = 0;
+    std::size_t budget = 0;
+    const auto log = CaptureCacheLog([&] {
+      ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, true,
+                               kAutomatic, true, {}, [&] {
+                                 ++asked;
+                                 return kLimit;
+                               });
+      budget = cache.ram_budget();
+    });
+    Expect(asked == 1, "an automatic size asks the limit once");
+    Expect(budget != 0 && budget <= kLimit && runner->committed == budget,
+           "the automatic grant stays within the limit");
+    Expect(
+        LogLines(log, "event=ram_cache_limited").size() == 1 &&
+            LogLines(log, " limit_bytes=" + std::to_string(kLimit)).size() == 1,
+        "the bound is logged");
+  }
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::size_t asked = 0;
+    ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, false,
+                             kAutomatic, true, {}, [&] {
+                               ++asked;
+                               return std::size_t{1};
+                             });
+    Expect(asked == 0 && cache.ram_budget() > kLimit,
+           "an explicit size does not ask the limit");
+  }
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::string message;
+    try {
+      ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, true,
+                               kAutomatic, true, {},
+                               [] { return std::size_t{0}; });
+    } catch (const std::runtime_error& error) {
+      message = error.what();
+    }
+    Expect(message.starts_with("the TP peer can hold 0 bytes") &&
+               message.find("host reserve") == std::string::npos,
+           "a limit with no room refuses the load naming the peer: " + message);
+  }
+}
 // Continuing a live frontier that already holds over half of the shared state
 // cap reserves only the incremental growth, pins that slot against reclaim and
 // cold assignment until Acquire takes it, releases the pin if cancelled before
@@ -8640,6 +8760,7 @@ int main() {
   DiskDirectoryHasOneOwner();
   GridDoesNotSuppressFirstDiskPrompt();
   NearTailDiskBranchSurvivesRestart();
+  SharedStableTargetIsWrittenDespiteDiskStep();
   UnbackedDeepRowsSurviveDiskRestart();
   // Without private state is the shape of a model with only attention.
   for (const bool private_state : {true, false}) {
@@ -8662,6 +8783,7 @@ int main() {
   ForeignWriteWaitsAsAnotherConversation();
   UnjoinedWriteStaysUntracked();
   RamBudgetBelowContextWarns();
+  AutomaticRamLimitBoundsTheGrant();
   RamCacheOffCommitsNoBackingAndKeepsLiveFrontiers();
   RetokenizedAnswerContinuesTheLiveFrontier();
   RetokenizedAnswerMovesLaterImages();

@@ -1,24 +1,16 @@
 # Qwen3.8 Flash-Next benchmarks
 
-Hybrid attention with per-layer embeddings, 103.7 GiB. Unsloth UD-Q4_K_XL,
-sharded over four files. Greedy decode, temperature 0, thinking off, one
-session. Measured on Gufo `0e7b3333`. Method and protocol:
-[benchmark methodology](../../benchmarks.md).
-
-## Nimo Axis N161
-
-Strix Halo: Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 40 CUs, 124.9 GiB RAM,
-114,688 MiB pool. Context 262,144, the model's native window, with F16 K/V.
-Loading reports 87,431 MiB of the pool.
-
-Three consecutive sweeps at this context completed without error, so native
-context is usable. One earlier launch aborted with
-`HSA_STATUS_ERROR_INVALID_PACKET_FORMAT: The AQL packet is malformed` and
-`fatal_signal signal=6` on its first request, minutes after a previous 82 GiB
-model exited, and did not recur once the device was given time to settle. That
-is the between-run settling behaviour the methodology describes, showing up as
-a GPU queue error rather than non-finite logits. Space consecutive large loads
-before concluding anything about this model's context ceiling.
+AMD Strix Halo `gfx1151`, 128 GB unified memory. Unsloth `UD-Q4_K_XL` target
+with shared-Q8_0 MTP; adaptive drafting. HTTP, greedy, thinking off.
+Gufo AR, DFlash2, loading and memory rows: `f87cc9d2` (December 18, 2026,
+`tools/bench/bench-model.py`, Nix release build); depth 0 is no longer
+measured and the depth grid runs from 4,096 to 258,048 tokens. Against the
+`fec4759d` rows of October 18 they replace, AR prefill is 5.5–8.1% faster, AR
+decode 10.7–11.4% faster and multi-user AR 11–19% faster. The MTP tables keep
+their `fec4759d` rows. llama.cpp `b11069` AR and `6fcaa16f` MTP (September
+22–23) were not re-run. Positive gain favors Gufo. A Gorgon Halo host's
+results are in [their own section](#gorgon-halo-gfx1151-radeon-8065s).
+[Quality and measurement details](QUALITY.md#benchmark-method) · [Model identities](artifacts/model-identities.json)
 
 ## Single user, autoregressive
 
@@ -26,73 +18,113 @@ Approximately pp2048 / tg128; depth is the cached prefix in tokens.
 Context capacities differ between engines; see the measurement details.
 
 <!-- bench:single-ar -->
-| Qwen3.8-Flash-Next AR<br>Depth (tokens) | pp (tok/s) | tg (tok/s) |
-| ---: | ---: | ---: |
-| 0 | 1763.88 ± 8.78 | 28.30 ± 1.21 |
-| 8,192 | 1652.39 ± 27.77 | 27.69 ± 0.03 |
-| 32,768 | 1608.38 ± 37.66 | 27.97 ± 1.92 |
-| 65,536 | 1567.54 ± 12.70 | 27.25 ± 2.85 |
-| 131,072 | 1512.59 ± 0.83 | 27.50 ± 2.19 |
-| 196,608 | 1404.72 ± 33.16 | 28.81 ± 0.34 |
+| Flash-Next Q4 AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | 489.59 | TODO | TODO | 22.20 | TODO |
+| 4,096 | 1823.77 | 455.24 | +300.6% | 31.40 | 21.21 | +48.0% |
+| 8,192 | 1846.77 | 428.85 | +330.6% | 31.37 | 20.40 | +53.8% |
+| 12,288 | 1842.23 | 400.21 | +360.3% | 31.35 | 19.64 | +59.6% |
+| 16,384 | 1820.55 | 375.89 | +384.3% | 31.27 | 18.95 | +65.0% |
+| 32,768 | 1787.35 | 301.31 | +493.2% | 31.38 | 16.54 | +89.7% |
+| 65,536 | 1714.28 | 221.94 | +672.4% | 31.21 | 11.62 | +168.6% |
+| 131,072 | 1683.45 | 144.78 | +1062.8% | 30.82 | 7.98 | +286.2% |
+| 258,048 | 1530.86 | TODO | TODO | 30.36 | TODO | TODO |
 <!-- /bench -->
 
-<!-- bench:loading -->
-| Qwen3.8-Flash-Next<br>Target | ready (s) |
-| --- | ---: |
-| Q4 | 50.30 ± 7.06 |
+![Single user, autoregressive](artifacts/charts/single-ar.svg)
+
+## Single user, DFlash2
+
+DFlash2 is the drafter `gufo serve` runs by default, so these are the
+comparable drafter tables. llama.cpp has no DFlash2 run.
+
+<!-- bench:single-drafter -->
+| Flash-Next Q4 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 1863.09 | TODO | TODO | 48.93 | TODO | TODO | 146.46 | TODO | TODO |
+| 8,192 | 1849.67 | TODO | TODO | 53.31 | TODO | TODO | 172.73 | TODO | TODO |
+| 12,288 | 1837.02 | TODO | TODO | 54.04 | TODO | TODO | 155.54 | TODO | TODO |
+| 16,384 | 1806.46 | TODO | TODO | 49.05 | TODO | TODO | 164.01 | TODO | TODO |
+| 32,768 | 1749.95 | TODO | TODO | 46.01 | TODO | TODO | 168.16 | TODO | TODO |
+| 65,536 | 1693.57 | TODO | TODO | 49.29 | TODO | TODO | 156.71 | TODO | TODO |
+| 131,072 | 1651.18 | TODO | TODO | 49.44 | TODO | TODO | 156.00 | TODO | TODO |
+| 258,048 | 1522.71 | TODO | TODO | 52.16 | TODO | TODO | 151.02 | TODO | TODO |
 <!-- /bench -->
 
-<!-- bench:memory -->
-| Qwen3.8-Flash-Next AR<br>Workload | GiB |
-| --- | ---: |
-| pp2048 + tg128 | 85.51 |
-| 32K prefix, pp4096 + tg128 | 85.64 |
+![Single user, DFlash2](artifacts/charts/single-drafter.svg)
+
+## Single user, MTP
+
+MTP is optional (`--speculative mtp`); its tables stay outside the category
+comparison. pp is the highest measured rate per engine and depth across
+mixed/repetitive text, including Gufo predictor catch-up.
+
+<!-- bench:single-drafter-mtp -->
+| Flash-Next Q4 MTP<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1734.96 ± 0.85 | 468.76 | +270.1% | 35.79 | 31.73 | +12.8% | 116.93 ± 0.10 | 48.12 | +143.0% |
+| 4,096 | 1676.83 ± 1.73 | 423.79 | +295.7% | 37.64 | 34.48 | +9.2% | 116.41 ± 0.07 | 45.71 | +154.7% |
+| 8,192 | 1669.91 | 394.98 | +322.8% | 36.91 | 32.20 | +14.6% | 114.08 ± 0.01 | 44.31 | +157.5% |
+| 12,288 | 1660.54 ± 1.22 | 365.91 | +353.8% | 39.28 | 32.32 | +21.5% | 105.48 ± 0.15 | 43.53 | +142.3% |
+| 16,384 | 1635.18 | 341.98 | +378.2% | 40.54 | 32.07 | +26.4% | 113.32 ± 0.23 | 43.66 | +159.6% |
+| 32,768 | 1618.63 | 277.61 | +483.1% | 39.97 | 25.41 | +57.3% | 105.38 ± 0.17 | 39.28 | +168.3% |
+| 65,536 | 1556.32 | 208.04 | +648.1% | 39.23 | 19.65 | +99.6% | 104.78 ± 0.21 | 27.75 | +277.6% |
+| 131,072 | 1481.19 | 135.42 | +993.8% | 39.87 | 14.63 | +172.5% | 108.37 | 20.96 | +417.0% |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
-## AYANEO Flip KB
+![Single user, MTP](artifacts/charts/single-drafter-mtp.svg)
 
-The model file is not installed on the handheld, and 103.7 GiB of weights would
-not fit its 20,480 MiB pool in any case.
+## Multiple users, autoregressive
 
-## Not measured in this pass
+Same pp2048 prose prompt as single-user d0, tg128, context 4096 per user.
+All sessions prefilled before timed decoding; throughput sums individual rates.
+llama.cpp re-evaluates its four-token checkpoint tail.
 
-Speculative decoding with the MTP sidecar. The shipped head is bound by the
-loader as of `799a9a48`, but no MTP sweep has been run on these weights since
-the move to the Unsloth Dynamic 3.1 set, so this page reports autoregressive
-throughput only.
+<!-- bench:multi-ar -->
+| Flash-Next Q4 AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 31.37 | 22.34 | +40.4% |
+| 2 | 57.89 | 37.08 | +56.1% |
+| 4 | 100.52 | 54.82 | +83.4% |
+| 6 | 128.86 | 65.34 | +97.2% |
+| 8 | 147.73 | 68.79 | +114.8% |
+<!-- /bench -->
 
+![Multiple users, autoregressive](artifacts/charts/multi-ar.svg)
 
+## Multiple users, DFlash2
 
-![Memory occupation](artifacts/charts/memory.svg)
+<!-- bench:multi-drafter -->
+| Flash-Next Q4 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 43.98 | TODO | TODO | 170.00 | TODO | TODO |
+| 2 | 80.26 | TODO | TODO | 205.80 | TODO | TODO |
+| 4 | 128.72 | TODO | TODO | 277.27 | TODO | TODO |
+| 6 | 153.33 | TODO | TODO | 293.14 | TODO | TODO |
+| 8 | 170.47 | TODO | TODO | 304.47 | TODO | TODO |
+<!-- /bench -->
 
-## Cache cost calibration (November 12, 2026)
+![Multiple users, DFlash2](artifacts/charts/multi-drafter.svg)
 
-Diagnostic least-squares fits of the retained single-user pp2048 depth sweeps
-above, using `tools/cache/fit_cost.py`. These reuse the dated measurements;
-they are not a new speed qualification. For interval `[a,b)`, seconds are
-`d*(b-a) + e*(b-a)*(b+a)/200000`. Policy thresholds remain unchanged.
+## Multiple users, MTP
 
-| Sweep | d (s/token) | e (s/token) | Maximum fit error |
-| --- | ---: | ---: | ---: |
-| [single-ar](artifacts/cache-cost-single-ar.csv) | 0.000573457239 | 0.000058015348 | 3.39% |
-| [single-mtp](artifacts/cache-cost-single-mtp.csv) | 0.000591766466 | 0.000067029640 | 2.79% |
+Same pp2048 mixed/repetitive prompts as single-user d0, tg128, context 4096
+per user. All sessions prefilled before timed decoding; rates sum individual
+request decode rates. C1 cross-checks the single-user table.
 
-Restore estimates use the [measured 96 GB/s RAM control](../../design/cache-redesign/RFC.md#measured-constants)
-and the [3.3 GB/s disk observation](../../cache.md). Both are approximate hardware
-controls. Other quantizations, cold files and concurrent work can differ; inspect
-the `cost_estimate` event beside actual request timings before using the estimates.
+<!-- bench:multi-drafter-mtp -->
+| Flash-Next Q4 MTP<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 35.74 | 31.77 | +12.5% | 116.50 | 46.93 | +148.2% |
+| 2 | 61.30 | 42.79 | +43.3% | 165.50 | 52.57 | +214.8% |
+| 4 | 88.77 | 48.78 | +82.0% | 218.12 | 48.23 | +352.2% |
+| 6 | 109.74 | 52.59 | +108.7% | 231.85 | 48.51 | +377.9% |
+| 8 | 127.02 | 61.92 | +105.1% | 245.81 | 58.13 | +322.9% |
+<!-- /bench -->
 
-## Text LoRA overhead (December 11, 2026)
-
-UD-Q4_K_XL on gfx1151 in the balanced power profile, `gufo serve` with one session, a 16,384-token context and the RAM cache off for these requests (`cache_prompt: false`). Main `7172d597` served stock requests. This branch, rebased onto it, served the same requests with the HUIHUI-V2 adapter registered and selected at scale 1e-20, which leaves every token ID and logprob byte-identical to main and so isolates the adapter's cost. Each server first answered a short stock request, which captures a decode graph, then decoded 128 greedy tokens with top-5 logprobs for the 1,917- and 2,120-token prompts, twice each. Main and branch servers alternated over six rounds per mode, in an order rotated each round, and no request overlapped desktop GPU use. The table gives the mean paired difference against main at the same request position, over both positions of each prompt (12 pairs).
-
-| Mode | Prefill, 1,917 / 2,120 tokens | Decode, 1,917 / 2,120 tokens |
-| --- | --- | --- |
-| AR | +2.6% / +2.8% | +0.6% / +0.4% (main 32.3 / 32.9 ms per token) |
-| MTP | +1.8% / +2.0% | −2.6% / −0.8% (accepted/drafted 117/135, 118/129) |
-| DFlash2 | +2.0% / +2.1% | −2.7% / +1.5% (accepted/drafted 116/135, 120/120) |
-
-Adapted targets run without decode graphs. Since #1935, an eager pass after a stock graph capture runs as fast as before it, so the AR cost no longer depends on whether the server has served a stock request. Each paired standard error is under 0.3 points, except DFlash2 decode on the 2,120-token prompt. There the second request accepted 119 of 120 drafts on the branch against 120 of 120 on main in all six rounds, with the same tokens and logprobs, and its extra verification step made it 3.7% slower; the first request of that prompt measured −0.7%.
+![Multiple users, MTP](artifacts/charts/multi-drafter-mtp.svg)
 
 ## Two hosts over RDMA
 
@@ -130,7 +162,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 
 ### Single user, MTP
 
-<!-- bench:single-mtp-tp2 -->
+<!-- bench:single-drafter-mtp-tp2 -->
 | Flash-Next Q4 MTP<br>Depth (tokens) | Gufo pp (tok/s) | Gufo RDMA pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | Gufo RDMA tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | Gufo RDMA tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 1778.02 | 2034.61 | +14.4% | 44.50 | 60.92 | +36.9% | 163.88 | 224.06 | +36.7% |
@@ -141,7 +173,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 | 258,048 | — | 1642.23 | — | — | 58.26 | — | — | 176.44 | — |
 <!-- /bench -->
 
-![Single user, MTP, one host and RDMA](artifacts/charts/single-mtp-tp2.svg)
+![Single user, MTP, one host and RDMA](artifacts/charts/single-drafter-mtp-tp2.svg)
 
 ### Multiple users, autoregressive
 
@@ -159,7 +191,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 
 ### Multiple users, MTP
 
-<!-- bench:multi-mtp-tp2 -->
+<!-- bench:multi-drafter-mtp-tp2 -->
 | Flash-Next Q4 MTP<br>Users | Gufo mixed (tok/s) | Gufo RDMA mixed (tok/s) | Gain | Gufo repetitive (tok/s) | Gufo RDMA repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 44.78 | 63.67 | +42.2% | 176.53 | 234.37 | +32.8% |
@@ -169,11 +201,277 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 | 8 | 166.86 | 206.73 | +23.9% | 264.50 | 343.12 | +29.7% |
 <!-- /bench -->
 
-![Multiple users, MTP, one host and RDMA](artifacts/charts/multi-mtp-tp2.svg)
+![Multiple users, MTP, one host and RDMA](artifacts/charts/multi-drafter-mtp-tp2.svg)
+
+## DFlash2 against MTP (December 1, 2026)
+
+HTTP decode, gfx1151, UD-Q4_K_XL target; DFlash2 is incoai's Q4_K_M drafter,
+MTP the shared Q8_0 head on main `9ed257a7`. One matched run per cell. Eight chat prompts (code, prose,
+Italian, JSON, C++, math, rewrite, reasoning; thinking on), geometric mean of
+per-request decode tok/s; concurrent rows are the aggregate of each wave
+(`--sessions 8 --context 65536`: MTP does not fit eight 262,144-token
+sessions). Greedy outputs are identical across AR, MTP and DFlash2 in every
+cell.
+
+| Workload | AR | MTP | DFlash2 | DFlash2 vs MTP |
+| --- | ---: | ---: | ---: | ---: |
+| C1 greedy, 400 tokens | 31.9 | 63.11 | 66.55 | +5.4% |
+| C1 sampled (default), seeds 100 / 200 / 300 / 400 | | 56.7 / 57.9 / 55.4 / 58.7 | 61.9 / 67.2 / 61.2 / 64.3 | +11.3% (geomean) |
+| C4 greedy, 300 tokens (two waves) | | 75.5 / 82.4 | 86.6 / 87.3 | +10.1% |
+| C4 sampled, seed 9 (two waves) | | 66.6 / 70.4 | 88.6 / 76.3 | +20.3% |
+| C8 greedy, 300 tokens | 81.9 | 90.3 | 102.7 | +13.8% |
+| C8 sampled, seed 9 | | 81.7 | 99.9 | +22.2% |
+| C1 greedy, 8K shared context | | 62.85 | 65.24 | +3.8% |
+| C1 greedy, 30K shared context | | 62.21 | 62.47 | +0.4% |
+| C4 greedy, 30K (aggregate / per-request geomean) | | 83.1 / 24.3 | 86.0 / 28.0 | +3.5% / +15.2% |
+| 4 interleaved 3-turn chats, turn 1 / 2 / 3 | | 58.5 / 52.4 / 55.4 | 60.7 / 54.2 / 53.2 | +3.7% / +3.5% / −4.0% |
+| Copy prompts after 3K tokens of code (copy / code / edit, thinking on) | | 78.8 / 65.3 / 69.8 | 76.5 / 67.4 / 72.7 | +1.4% |
+| Verbatim copies, thinking off (raw / renamed), 800 tokens | | 194.5 / 164.4 | 186.6 / 156.9 | −4.3% |
+
+A verbatim copy of text more than 2,048 tokens back starts with a few
+cycles the drafter cannot predict (it sees the last 2,048 positions) until
+the prompt lookup's 12-token match takes over; MTP's head predicts them.
+Once a request's copies mostly fail, a new copy source must match 24
+tokens before it replaces the drafter's proposal (thinking-heavy copy
+prompts +5.5%). Sampled outputs differ between modes (the same distribution, different
+draws), so sampled cells compare different texts of the same prompts; a
+single seed moves by up to ±7%.
+
+A C1 greedy cycle spends 93% of its time in verification (37.0 / 41.7 /
+45.9 / 50.0 / 53.5 / 58.3 / 63.0 ms for 2..8 rows), 2.2 ms proposing seven
+tokens (drafter layers 1.4 ms, the draft-vocabulary Q2_K shortlist 0.4 ms,
+the rest small kernels), 0.24 ms injecting the kept rows and about 0.2 ms in
+host gaps; MTP pays about 4.8 ms per proposal. At 30K tokens verification
+costs only about 1 ms more. Eight sessions share a 5.6 ms draft pass (3.3%
+of their cycle), and a verification of n sessions costs 31.6 (1) .. 95.5
+(8) ms plus about 4.2 ms per further row. Read at full DRAM bandwidth the
+drafter's 377 MB per cycle would take 1.6 ms: at most 2% is left in the
+drafter. Where MTP leads (follow-up turns that rework earlier answers), its
+full-context head accepts more of its drafts (for example 69% against 51%
+in the third turn of the JSON chat).
+
+### Round 4 (December 1, 2026)
+
+Same harness, prompts and settings, against the build of the table above
+(`41683779`). Block verification decides each sampled block jointly (+1.6
+points of kept drafts); batched decode passes chain their recurrent state
+instead of storing it (and its first-row snapshot) every pass; ungated
+batched projections take one matrix launch per 32 rows. Greedy outputs are
+byte-identical in every greedy cell.
+
+| Workload | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| C1 greedy | 66.54 | 66.60 | flat |
+| C1 sampled, seeds 100 / 200 / 300 / 400 | 62.0 / 67.2 / 61.2 / 64.2 | 64.4 / 65.4 / 63.7 / 68.6 | +3.0% (geomean) |
+| C2 greedy (sum of four waves) | 298.3 | 305.8 | +2.5% |
+| C2 sampled, seed 9 (sum of four waves) | 295.1 | 291.4 | −1.2% |
+| C4 sampled, seed 9 (two waves) | 85.1 / 76.3 | 93.2 / 87.5 | +11.9% |
+| C8 greedy | 103.3 | 107.4 | +4.0% |
+| MTP C8 greedy | 89.8 | 95.9 | +6.7% |
+
+The sampled concurrent cells compare different draws of the same prompts. At
+C8 a pass of 23.8 rows takes 147 ms: routed experts 95 ms (at the
+distinct-expert byte floor), dense projections and head 40 ms (about twice
+their byte floor at 24 rows; at 1-8 rows the vector kernels are at it),
+recurrent layers 8.6 ms and attention 3.4 ms.
+
+Width-policy replays of full-width traces (every draft verified) put the
+calibrated policy within 1% of the best fixed gate and 16% below a perfect
+predictor; faster-forgetting calibrations, per-position calibration and cost
+scaling were all within ±0.5%. Proposal temperatures 0.5x and 0.7x the
+request's lowered sampled acceptance from 62% to 53-57%; 1.25x and 1.5x
+did not raise it. Restoring the cached drafter window gained
+3–4% on interleaved chats' later turns and nothing measurable on single
+deep prompts. Capturing the drafter's proposal as a HIP graph did not change
+C1 speed (65.57 against 65.55): the GPU is not launch bound there.
+
+## Short repeated cycles (December 3, 2026)
+
+Raw `/v1/completions`, greedy, `ignore_eos`, 256 tokens: `buffer = [` +
+`"0, "` × 300 continues with `0, 0, ...` and `seq = [` + `"1, 2, "` × 200
+with `1, 2, ...`. The newest, longest match of a short cycle is one period
+back, and copies stopped at the end of the committed history: one period a
+cycle, too short for the copy-first gate (3 tokens) or a wide copy. A greedy
+copy now continues past the history from the chain and its own proposals
+(the repetition's period); sampled copies stay within the prompt. Decode
+tok/s (second run, cached prompt), main → change:
+
+| Prompt | MTP cycles | MTP | DFlash2 cycles | DFlash2 |
+| --- | --- | --- | --- | --- |
+| `0, ` cycle | 83 → 10 | 66.8 → 208.2 | 32 → 10 | 122.3 → 208.9 |
+| `1, 2, ` cycle | 43 → 10 | 103.8 → 205.6 | 42 → 10 | 105.0 → 206.2 |
+
+With MTP and 8 sessions (`--context 16384`), 512 tokens per user of the two
+cycles and `'abab...`, aggregate tok/s went from 66.2 / 91.7 / 136.3 to
+220.8 / 211.2 / 247.9 at C1 / C4 / C8. Outputs are identical in every cell.
+Code continuation, a 584-space prompt, a dash line, a counted colour list
+and three chat prompts (code, verbatim copy, table) keep the same cycles,
+outputs and timings in both modes; `tests/functional/prompt_lookup.py`
+passes with MTP and DFlash2.
+
+## Loading time
+
+C1, context capacity 262144. Cold target/drafter files to HTTP readiness. The
+December 18 row launches DFlash2 and evicts the files with
+`POSIX_FADV_DONTNEED`; the earlier rows launched MTP after dropping the page
+cache.
+
+<!-- bench:loading -->
+| Flash-Next Q4<br>Target | Gufo ready (s) | llama.cpp ready (s) | Gain |
+| --- | ---: | ---: | ---: |
+| Q4 | 18.26 | 117.83 | +545.3% |
+<!-- /bench -->
+
+![Loading time](artifacts/charts/loading.svg)
+
+## Memory occupation
+
+C1, context capacity 133121, AR. Peak memory reported by HIP.
+
+<!-- bench:memory -->
+| Flash-Next Q4 AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
+| --- | ---: | ---: | ---: |
+| pp2048 + tg128 | 90.79 | 84.84 | -6.6% |
+| 16K prefix, pp4096 + tg128 | 96.16 | 85.31 | -11.3% |
+<!-- /bench -->
+
+![Memory occupation](artifacts/charts/memory.svg)
+
+## AYANEO Flip KB
+
+The model file is not installed on the handheld, and 103.7 GiB of weights would
+not fit its 20,480 MiB pool in any case.
+
+## Not measured in this pass
+
+Speculative decoding with the MTP sidecar. The shipped head is bound by the
+loader as of `799a9a48`, but no MTP sweep has been run on these weights since
+the move to the Unsloth Dynamic 3.1 set, so this page reports autoregressive
+throughput only.
+
+
+
+![Memory occupation](artifacts/charts/memory.svg)
+
+## Gorgon Halo (`gfx1151`, Radeon 8065S)
+
+These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
+8065S, about 187 GiB of unified memory, with the same Gufo build and workloads
+as the December 18 Strix Halo rows (`f87cc9d2`). MTP is not measured.
+llama.cpp was not run on this platform; its cells and the gain cells read
+`TODO`.
+
+Against the Strix Halo rows, AR decode is 1.1–2.5% faster, AR prefill is
+3–8% slower up to 32,768 tokens and within 2.3% deeper, DFlash2 prefill is
+within 5.3% either way, DFlash2 decode within 1.7% (3.4% slower for mixed
+prose at one user), multi-user AR within 1.4% and peak memory 4.3–4.5% lower.
+Cold loading takes 26.2 s against 18.3 s.
+
+### Single user, autoregressive
+
+<!-- bench:single-ar@gorgon-halo -->
+| Flash-Next Q4 AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 1671.46 | TODO | TODO | 31.73 | TODO | TODO |
+| 8,192 | 1722.05 | TODO | TODO | 31.93 | TODO | TODO |
+| 12,288 | 1711.05 | TODO | TODO | 32.01 | TODO | TODO |
+| 16,384 | 1726.76 | TODO | TODO | 31.96 | TODO | TODO |
+| 32,768 | 1733.21 | TODO | TODO | 32.18 | TODO | TODO |
+| 65,536 | 1696.59 | TODO | TODO | 31.77 | TODO | TODO |
+| 131,072 | 1660.22 | TODO | TODO | 31.37 | TODO | TODO |
+| 258,048 | 1565.67 | TODO | TODO | 31.03 | TODO | TODO |
+<!-- /bench -->
+
+### Single user, DFlash2
+
+<!-- bench:single-drafter@gorgon-halo -->
+| Flash-Next Q4 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 1898.95 | TODO | TODO | 48.14 | TODO | TODO | 146.72 | TODO | TODO |
+| 8,192 | 1830.70 | TODO | TODO | 53.22 | TODO | TODO | 172.97 | TODO | TODO |
+| 12,288 | 1825.51 | TODO | TODO | 53.23 | TODO | TODO | 155.98 | TODO | TODO |
+| 16,384 | 1864.36 | TODO | TODO | 48.78 | TODO | TODO | 164.01 | TODO | TODO |
+| 32,768 | 1823.23 | TODO | TODO | 46.01 | TODO | TODO | 168.67 | TODO | TODO |
+| 65,536 | 1748.86 | TODO | TODO | 48.56 | TODO | TODO | 157.06 | TODO | TODO |
+| 131,072 | 1726.96 | TODO | TODO | 48.66 | TODO | TODO | 156.41 | TODO | TODO |
+| 258,048 | 1602.73 | TODO | TODO | 51.25 | TODO | TODO | 152.86 | TODO | TODO |
+<!-- /bench -->
+
+### Multiple users, autoregressive
+
+<!-- bench:multi-ar@gorgon-halo -->
+| Flash-Next Q4 AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 31.61 | TODO | TODO |
+| 2 | 58.69 | TODO | TODO |
+| 4 | 101.30 | TODO | TODO |
+| 6 | 128.21 | TODO | TODO |
+| 8 | 146.70 | TODO | TODO |
+<!-- /bench -->
+
+### Multiple users, DFlash2
+
+<!-- bench:multi-drafter@gorgon-halo -->
+| Flash-Next Q4 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 42.49 | TODO | TODO | 170.70 | TODO | TODO |
+| 2 | 80.70 | TODO | TODO | 206.70 | TODO | TODO |
+| 4 | 127.98 | TODO | TODO | 278.51 | TODO | TODO |
+| 6 | 152.73 | TODO | TODO | 291.85 | TODO | TODO |
+| 8 | 170.57 | TODO | TODO | 307.62 | TODO | TODO |
+<!-- /bench -->
+
+### Loading time
+
+<!-- bench:loading@gorgon-halo -->
+| Flash-Next Q4<br>Target | Gufo ready (s) | llama.cpp ready (s) | Gain |
+| --- | ---: | ---: | ---: |
+| Q4 | 26.19 | TODO | TODO |
+<!-- /bench -->
+
+### Memory occupation
+
+<!-- bench:memory@gorgon-halo -->
+| Flash-Next Q4 AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
+| --- | ---: | ---: | ---: |
+| pp2048 + tg128 | 86.68 | TODO | TODO |
+| 16K prefix, pp4096 + tg128 | 92.04 | TODO | TODO |
+<!-- /bench -->
+
+## Cache cost calibration (November 12, 2026)
+
+Diagnostic least-squares fits of the retained single-user pp2048 depth sweeps
+above, using `tools/cache/fit_cost.py`. These reuse the dated measurements;
+they are not a new speed qualification. For interval `[a,b)`, seconds are
+`d*(b-a) + e*(b-a)*(b+a)/200000`. Policy thresholds remain unchanged.
+
+| Sweep | d (s/token) | e (s/token) | Maximum fit error |
+| --- | ---: | ---: | ---: |
+| [single-ar](artifacts/cache-cost-single-ar.csv) | 0.000573457239 | 0.000058015348 | 3.39% |
+| [single-mtp](artifacts/cache-cost-single-mtp.csv) | 0.000591766466 | 0.000067029640 | 2.79% |
+
+Restore estimates use the [measured 96 GB/s RAM control](../../design/cache-redesign/RFC.md#measured-constants)
+and the [3.3 GB/s disk observation](../../cache.md). Both are approximate hardware
+controls. Other quantizations, cold files and concurrent work can differ; inspect
+the `cost_estimate` event beside actual request timings before using the estimates.
+
+## Text LoRA overhead (December 11, 2026)
+
+UD-Q4_K_XL on gfx1151 in the balanced power profile, `gufo serve` with one session, a 16,384-token context and the RAM cache off for these requests (`cache_prompt: false`). Main `7172d597` served stock requests. This branch, rebased onto it, served the same requests with the HUIHUI-V2 adapter registered and selected at scale 1e-20, which leaves every token ID and logprob byte-identical to main and so isolates the adapter's cost. Each server first answered a short stock request, which captures a decode graph, then decoded 128 greedy tokens with top-5 logprobs for the 1,917- and 2,120-token prompts, twice each. Main and branch servers alternated over six rounds per mode, in an order rotated each round, and no request overlapped desktop GPU use. The table gives the mean paired difference against main at the same request position, over both positions of each prompt (12 pairs).
+
+| Mode | Prefill, 1,917 / 2,120 tokens | Decode, 1,917 / 2,120 tokens |
+| --- | --- | --- |
+| AR | +2.6% / +2.8% | +0.6% / +0.4% (main 32.3 / 32.9 ms per token) |
+| MTP | +1.8% / +2.0% | −2.6% / −0.8% (accepted/drafted 117/135, 118/129) |
+| DFlash2 | +2.0% / +2.1% | −2.7% / +1.5% (accepted/drafted 116/135, 120/120) |
+
+Adapted targets run without decode graphs. Since #1935, an eager pass after a stock graph capture runs as fast as before it, so the AR cost no longer depends on whether the server has served a stock request. Each paired standard error is under 0.3 points, except DFlash2 decode on the 2,120-token prompt. There the second request accepted 119 of 120 drafts on the branch against 120 of 120 on main in all six rounds, with the same tokens and logprobs, and its extra verification step made it 3.7% slower; the first request of that prompt measured −0.7%.
 
 ## Text LoRA factor storage (December 12, 2026)
 
-UD-Q4_K_XL, 128 generated tokens. Registration now stores each factor tensor as F16 where it fits (see the [CLI](../../../cli.md)). One-session `gufo serve` legs of release builds of this change and its parent on gfx1151 in the balanced power profile, a 16,384-token context, `--speculative off` and the adapter registered without applying; each request selected it at scale 1e-20, so both builds emitted the same text, and decoded greedy tokens with top-5 logprobs for the 1,917- and 2,120-token prompts after a short warm-up. Three rounds per adapter. Each pair ran back to back under one lock hold, the parent first in rounds 1 and 3. The rank-64 rows are from the earlier F16-file run. The table gives the mean paired difference against the parent, ± standard error over rounds.
+UD-Q4_K_XL, 128 generated tokens. Registration now stores each factor tensor as F16 where it fits (see the [CLI](../../../cli/README.md)). One-session `gufo serve` legs of release builds of this change and its parent on gfx1151 in the balanced power profile, a 16,384-token context, `--speculative off` and the adapter registered without applying; each request selected it at scale 1e-20, so both builds emitted the same text, and decoded greedy tokens with top-5 logprobs for the 1,917- and 2,120-token prompts after a short warm-up. Three rounds per adapter. Each pair ran back to back under one lock hold, the parent first in rounds 1 and 3. The rank-64 rows are from the earlier F16-file run. The table gives the mean paired difference against the parent, ± standard error over rounds.
 
 | Adapter | Prefill, 1,917 / 2,120 tokens | Decode, 1,917 / 2,120 tokens |
 | --- | --- | --- |

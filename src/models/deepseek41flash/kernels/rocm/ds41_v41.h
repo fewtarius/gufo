@@ -47,6 +47,18 @@ int ds41_v41_matmul_f32(const float* w, const float* x, float* out,
 int ds41_v41_gemv(int type, const void* w, const float* x, float* y, uint32_t m,
                   uint32_t k, uint32_t rows_per_x, int slices, uint32_t n,
                   uint64_t x_stride, uint32_t y_stride);
+/* One token's y1 = A x (ma x ka, read as ds41_v41_gemv reads it with
+ * rows_per_x; with wa_up, ds41_v41_gemv_swiglu's rows of wa and wa_up under
+ * `limit`) followed by y2 = B y1 (mb x ma) in one launch on the null stream.
+ * Covers two Q8_0 or two Q6_K matrices of 8 slices each, and their SwiGLU
+ * pair of 8 slices before a matrix of 4 (Q8_0) or 2 (Q6_K) slices; every row
+ * sums as in the separate launches. Returns 0, 1 when the launch failed, or
+ * -1 without launching for other types, slices or shapes: the caller then
+ * takes the two launches. */
+int ds41_v41_gemv_chain(int type, const void* wa, const void* wa_up,
+                        float limit, const float* x, float* y1, uint32_t ma,
+                        uint32_t ka, uint32_t rows_per_x, int slices_a,
+                        const void* wb, float* y2, uint32_t mb, int slices_b);
 /* Two matrices of one type and width k over the same x in one launch:
  * y1 = W1 x (m1 rows), y2 = W2 x (m2 rows), for n tokens of k floats (y1, y2
  * rows m1, m2 floats). */
@@ -473,19 +485,24 @@ int ds41_v41_attention_qrope(
     const float* inv_freq, uint32_t rope_dim, float* rope_scratch);
 
 /* Routing per token: scores = sqrt(softplus(logits)); top-k of scores + bias;
- * weights normalized and multiplied by route_scale. ids/weights are [n, k]. */
+ * weights normalized and multiplied by route_scale. ids/weights are [n, k].
+ * ranked (may be NULL): [n, ranks] rows (k < ranks <= 16) of the top `ranks`
+ * picks in order, -1 for none: the ids, then the next ranks; ids and weights
+ * are the same as without it. */
 int ds41_v41_route(const float* logits, const float* bias, int32_t* ids,
                    float* weights, uint32_t n_experts, uint32_t k,
-                   float route_scale, uint32_t n);
+                   float route_scale, uint32_t n, int32_t* ranked,
+                   uint32_t ranks);
 /* Decode BF16 router matvec + top-k route for n <= 32 tokens and
  * n_experts <= 512. Writes logits as matmul_bf16_vec8 and selects ids/weights
- * bit-identically to ds41_v41_route. Runs on `stream`. */
+ * (and ranked) bit-identically to ds41_v41_route. Runs on `stream`. */
 #define DS41_V41_ROUTER_FUSED_MAX_TOKENS 32
 int ds41_v41_router_bf16_route(const uint16_t* w, const float* x, float* logits,
                                const float* bias, int32_t* ids, float* weights,
                                uint32_t n_experts, uint32_t dim, uint32_t k,
                                float route_scale, uint32_t n,
-                               hipStream_t stream);
+                               hipStream_t stream, int32_t* ranked,
+                               uint32_t ranks);
 
 /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
  * weight may be NULL. */

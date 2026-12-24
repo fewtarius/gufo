@@ -43,7 +43,7 @@ supports: the RDNA 3.5 integrated APUs `gfx1151` (Strix Halo) and `gfx1150`
 `-DCMAKE_HIP_ARCHITECTURES`; the default is `gfx1151`. Windows is a supported
 native build target for development. CMake owns compiler flags, dependencies
 and installation; Nix supplies the pinned toolchain. Linux source-build
-prerequisites are in [docs/install.md](docs/install.md#build-from-source).
+prerequisites are in [docs/install/source.md](docs/install/source.md).
 
 Linking a model extension only on the platform that can build it is the rule
 that keeps Windows green: `src/models/laguna` declares `platforms: ["linux"]`,

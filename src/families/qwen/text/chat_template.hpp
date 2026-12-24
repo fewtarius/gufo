@@ -52,6 +52,9 @@ struct QwenToolSyntax {
   /// The exact canonical opener the renderer writes. Requests constrained to
   /// the native dialect admit this spelling as an implicit reasoning boundary.
   static constexpr std::string_view kNativeCallOpen = "<tool_call>\n<function=";
+  /// The opener of a runner whose ToolGrammarSyntax drops the newline, as
+  /// MiMo's template does; its grammar ends reasoning at this header.
+  static constexpr std::string_view kCompactCallOpen = "<tool_call><function=";
 };
 
 /// One parameter exactly as the model wrote it, before the API surface decides
@@ -206,6 +209,15 @@ public:
   [[nodiscard]] static constexpr std::string_view
   OfficialTemplateSha256() noexcept {
     return "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+  }
+
+  /// `Qwen/Qwen3.8-27B` `chat_template.jinja` at `37561816` (also
+  /// `Qwen/Qwen3.8-Flash-Next` at `812d96e1`): the official template with
+  /// `{% generation %}` markers; it renders the same bytes as
+  /// `OfficialTemplateSha256()`.
+  [[nodiscard]] static constexpr std::string_view
+  OfficialGenerationTemplateSha256() noexcept {
+    return "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375";
   }
 
   [[nodiscard]] static constexpr std::string_view

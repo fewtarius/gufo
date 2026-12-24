@@ -47,7 +47,7 @@ Until a release is tagged, `stable` is the newest qualified state and
 
 A released version never changes. The container images and the Debian package
 come from upstream, so use them for upstream's models and build this fork from
-source for the models it adds; [install](install.md) covers both.
+source for the models it adds; [install](install/README.md) covers both.
 
 ## Follow releases
 

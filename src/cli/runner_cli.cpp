@@ -9,8 +9,10 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "src/cli/prompt/prompt.hpp"
 #include "src/platform/os/mapped_file.hpp"
 #include "src/serving/text/speculative_settings.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
@@ -21,6 +23,16 @@
 
 namespace gufo::cli {
 namespace {
+
+// Keep automatic choices unset so the model supplies its defaults.
+ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
+  ReasoningOptions reasoning;
+  reasoning.enabled = options.thinking_mode();
+  reasoning.effort = ParseReasoningEffort(options.reasoning_effort);
+  if (options.preserve_thinking != "auto")
+    reasoning.preserve_thinking = options.preserve_thinking == "on";
+  return reasoning;
+}
 
 double Seconds(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -161,7 +173,7 @@ server::TextGenerationBackend::Result RunPromptSession(
   request.messages.emplace_back(ext::ChatRole::kUser, opt.prompt_text);
   AttachImages(opt, request.messages.back());
   request.add_vision_id = opt.add_vision_id;
-  request.reasoning.enabled = opt.thinking_mode();
+  request.reasoning = PromptReasoningOptions(opt);
   return backend.chat(request, opt.max_tokens, opt.sampling, {}, print);
 }
 
@@ -169,7 +181,7 @@ int RunChatSession(server::TextGenerationBackend& backend,
                    const ext::TextPromptOptions& opt, std::istream& in,
                    std::ostream& out, const ChatResultCallback& on_result) {
   server::ChatRequest request;
-  request.reasoning.enabled = opt.thinking_mode();
+  request.reasoning = PromptReasoningOptions(opt);
   request.add_vision_id = opt.add_vision_id;
   if (!opt.system_prompt.empty())
     request.messages.emplace_back(ext::ChatRole::kSystem, opt.system_prompt);
@@ -257,9 +269,30 @@ void RunBenchSession(server::TextGenerationBackend& backend,
                      const ext::TextBenchOptions& opt, std::ostream& out) {
   // A prompt of exactly `tokens` tokens, from repeated text.
   const auto prompt_of = [&](std::size_t tokens) {
-    std::string text;
-    while (backend.count_tokens(text) < tokens)
-      text += " the quick brown fox jumps over the lazy dog";
+    if (backend.count_tokens({}) >= tokens)
+      return std::string{};
+    // Each count re-tokenizes the entire prefix. Bracket the number of
+    // complete phrases by doubling, then trim just the last phrase as
+    // before. A tokenizer can merge tokens as a word grows, so search at
+    // phrase boundaries, not at arbitrary byte offsets.
+    constexpr std::string_view phrase =
+        " the quick brown fox jumps over the lazy dog";
+    std::string text(phrase);
+    std::size_t low = 0, high = 1;
+    while (backend.count_tokens(text) < tokens) {
+      low = high;
+      text += text;
+      high *= 2;
+    }
+    while (high - low > 1) {
+      const auto mid = low + (high - low) / 2;
+      if (backend.count_tokens(
+              std::string_view(text).substr(0, mid * phrase.size())) < tokens)
+        low = mid;
+      else
+        high = mid;
+    }
+    text.resize(high * phrase.size());
     while (!text.empty() && backend.count_tokens(text) > tokens)
       text.pop_back();
     return text;

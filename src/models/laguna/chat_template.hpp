@@ -1,11 +1,10 @@
 #ifndef GUFO_MODELS_LAGUNA_CHAT_TEMPLATE_HPP_
 #define GUFO_MODELS_LAGUNA_CHAT_TEMPLATE_HPP_
 
+#include <gufo/ext/reasoning.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include "src/runtime/model/reasoning.hpp"
 
 namespace gufo::models::laguna {
 

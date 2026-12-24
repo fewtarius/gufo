@@ -19,6 +19,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/serving/text/component_text_cache.hpp"
+#include "src/serving/text/generation_metrics.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/runtime/hip/expert_stream/store.hpp"
 #endif
@@ -62,6 +63,14 @@ bool QwenVerbatimValues(const TextModelRunner& runner,
              tokenization::QwenToolSyntax::kParameterOpen &&
          tagged.value_close == tokenization::QwenToolSyntax::kParameterClose &&
          !tagged.raw_value_open.ends_with('\n');
+}
+
+bool QwenCompactCallHeader(const TextModelRunner& runner,
+                           const ChatRequest& request) {
+  const auto syntax = runner.ToolGrammarSyntax(request);
+  return syntax && syntax->reasoning_header &&
+         syntax->open + syntax->name_prefix ==
+             tokenization::QwenToolSyntax::kCompactCallOpen;
 }
 
 std::optional<ChatRequest> ConstrainChatRequest(
@@ -406,7 +415,8 @@ private:
 struct TextRunnerPool::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner, std::size_t state_count,
        std::optional<TextRunnerDiskCacheOptions> disk_cache_options,
-       TextRunnerRamCacheOptions ram_cache_options)
+       TextRunnerRamCacheOptions ram_cache_options,
+       std::function<std::size_t()> automatic_ram_limit)
       : validated(ValidateRunner(std::move(model_runner), state_count)),
         shared_state_cap(validated.shared_state, state_count,
                          validated.descriptor.max_context) {
@@ -471,7 +481,7 @@ struct TextRunnerPool::Impl {
             validated.runner, state_count, budget, disk_cache_options,
             automatic_ram,
             std::max(ledger_ceiling, ComponentTextCache::kOffMetadataBytes),
-            ram_enabled, validated.resources.expert_cache);
+            ram_enabled, validated.resources.expert_cache, automatic_ram_limit);
       };
       try {
         component_cache = build(ram_cache_options.enabled);
@@ -580,11 +590,14 @@ struct TextRunnerPool::Impl {
   // A streamed model's expert cache fills the host down to its own floor on
   // purpose, so below the host reserve is its steady state, not pressure.
   // Below that floor (or the free CMA pages), another process took the
-  // memory. Missing without streaming: the host reserve applies.
+  // memory. Missing without streaming, and for a cache in the GPU's dedicated
+  // memory, which leaves the host alone and frees none of it: the host
+  // reserve applies.
   std::optional<std::uint64_t> ExpertReserve(
       const ext::HostMemorySample& sample) const {
 #if defined(ENGINE_ENABLE_HIP)
-    if (const auto* store = validated.resources.expert_cache.store)
+    if (const auto* store = validated.resources.expert_cache.store;
+        store && !store->InDeviceMemory())
       return std::max<std::uint64_t>(sample.cma_free, store->FloorBytes());
 #endif
     (void)sample;
@@ -967,7 +980,7 @@ struct TextRunnerPool::Request::Impl {
                               snapshot_tokens.size() == prompt.size()),
           retain_fallback && snapshot_tokens.size() == prompt.size()
               ? SnapshotPurpose::kRetry
-              : SnapshotPurpose::kContinuation,
+              : PromptPurpose(snapshot_tokens.size()),
           snapshot_tokens);
     } catch (...) {
       return;
@@ -1093,6 +1106,15 @@ struct TextRunnerPool::Request::Impl {
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started)
             .count();
+  }
+
+  /// A prompt target other requests share is a learned branch point; disk
+  /// spacing must not skip it.
+  SnapshotPurpose PromptPurpose(std::size_t position) const noexcept {
+    return std::ranges::find(shared_checkpoints, position) !=
+                   shared_checkpoints.end()
+               ? SnapshotPurpose::kBranchPoint
+               : SnapshotPurpose::kContinuation;
   }
 
   /// Retains an intermediate checkpoint at `position` while the runner
@@ -1347,9 +1369,9 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
                                                                  : target;
   if (position == target && !std::ranges::binary_search(checkpoints, target))
     checkpoints.insert(std::ranges::upper_bound(checkpoints, target), target);
-  // Prompt snapshots are retained as continuation boundaries already.
-  if (std::ranges::binary_search(checkpoints, position))
-    impl_->shared_checkpoints.push_back(position);
+  // A prompt target is retained as a continuation either way. Recording it
+  // too keeps it a learned branch point, written despite disk spacing.
+  impl_->shared_checkpoints.push_back(position);
   return position;
 }
 
@@ -1478,7 +1500,8 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
             impl_->lease->TryReserveSnapshot(
                 *bytes, snapshot_position,
                 impl_->retain_fallback && impl_->fallback_position == 0,
-                SnapshotPurpose::kContinuation, impl_->snapshot_tokens)) {
+                impl_->PromptPurpose(snapshot_position),
+                impl_->snapshot_tokens)) {
           impl_->snapshot_bytes = *bytes;
           impl_->retain_snapshot = true;
           impl_->prompt_snapshot_attempted = true;
@@ -1551,7 +1574,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
                               .first(capture.position);
       taken.refused = !impl_->lease->TryReserveSnapshot(
           taken.bytes, capture.position, taken.preserve,
-          SnapshotPurpose::kContinuation, tokens);
+          impl_->PromptPurpose(capture.position), tokens);
       if (!taken.refused)
         taken.snapshot = impl_->lease->Capture();
     } catch (...) {
@@ -1655,12 +1678,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
     impl_->snapshot_bytes = taken.bytes;
     // Checkpoints captured after it in the pass reserved for themselves.
     // Publication admits under the lease's reservation, so restore this
-    // target's continuation purpose first. A step whose later pass was
+    // target's own purpose first. A step whose later pass was
     // cancelled may stop at the target itself; its capture stays valid.
     const bool reserved =
         taken.snapshot && impl_->lease->TryReserveSnapshot(
                               taken.bytes, taken.position, taken.preserve,
-                              SnapshotPurpose::kContinuation,
+                              impl_->PromptPurpose(taken.position),
                               std::span<const TextRunnerToken>(impl_->prompt)
                                   .first(taken.position));
     if (!reserved || impl_->prefill_offset < taken.position ||
@@ -1742,8 +1765,9 @@ void TextRunnerPool::Request::Advance() {
   }
   impl_->CapturePromptSnapshot();
   impl_->state_reusable = false;
-  impl_->runner->Advance(dynamic_cast<TextRunnerState&>(impl_->lease->state()),
-                         impl_->pending_selection->token);
+  auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
+  Metrics().decode_submission_rows.Observe(1);
+  impl_->runner->Advance(state, impl_->pending_selection->token);
   impl_->pending_selection.reset();
   impl_->state_reusable = true;
 }
@@ -1775,9 +1799,9 @@ TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
 
   impl_->CapturePromptSnapshot();
   impl_->state_reusable = false;
-  auto step = impl_->runner->DecodeStep(
-      dynamic_cast<TextRunnerState&>(impl_->lease->state()), max_tokens,
-      impl_->sampler);
+  auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
+  Metrics().decode_submission_rows.Observe(1);
+  auto step = impl_->runner->DecodeStep(state, max_tokens, impl_->sampler);
   if (step.selections.size() > max_tokens ||
       (step.selections.empty() && !step.stop)) {
     throw std::runtime_error("text runner returned an invalid decode step");
@@ -1953,9 +1977,11 @@ void TextRunnerPool::Request::Invalidate() noexcept {
 TextRunnerPool::TextRunnerPool(
     std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
     std::optional<TextRunnerDiskCacheOptions> disk_cache,
-    TextRunnerRamCacheOptions ram_cache)
+    TextRunnerRamCacheOptions ram_cache,
+    std::function<std::size_t()> automatic_ram_limit)
     : impl_(std::make_unique<Impl>(std::move(runner), state_count,
-                                   std::move(disk_cache), ram_cache)) {}
+                                   std::move(disk_cache), ram_cache,
+                                   std::move(automatic_ram_limit))) {}
 
 TextRunnerPool::~TextRunnerPool() = default;
 
@@ -2100,6 +2126,8 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
+  Metrics().decode_submission_rows.Observe(
+      static_cast<double>(advances.size()));
   impl_->validated.runner->AdvanceBatch(advances);
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (!failures[i]) {
@@ -2152,6 +2180,7 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
+  Metrics().decode_submission_rows.Observe(static_cast<double>(decodes.size()));
   auto steps = impl_->validated.runner->DecodeBatch(decodes);
   if (steps.size() != requests.size()) {
     throw std::runtime_error(

@@ -1,15 +1,28 @@
 # Qwen4 35B-A3B benchmarks
 
-As of December 7, 2026 (Gufo columns; llama.cpp as of December 4).
+Gufo columns as of December 18, 2026; llama.cpp as of December 4.
 
-`gufo bench -p 2048 -n 128 -r 2` (release build, PR #1712 on `9dd5a068`) against
-`llama-bench -fa 1` at llama.cpp `59b71652`, ROCm 10.1, Strix Halo 128 GB.
+Gufo rows come from `gufo serve` over HTTP (`tools/bench/bench-model.py`,
+release build `f87cc9d2`, ROCm 10.1, Strix Halo 128 GB): pp2048 + tg128 on a
+cached prefix of the given depth, greedy, thinking off. Depth 0 is no longer
+measured; the grid starts at 4,096 tokens. The llama.cpp column is
+`llama-bench -fa 1` at `59b71652` and was not re-run.
 
-| Depth | Gufo pp | llama.cpp pp | Gufo tg | llama.cpp tg |
-| ---: | ---: | ---: | ---: | ---: |
-| 0 | 3638 | 1282 | 60.3 | 42.5 |
-| 8,192 | 3510 | 1119 | 57.8 | 40.0 |
-| 32,768 | 3302 | 752 | 57.5 | 35.4 |
+<!-- bench:single-ar-q4 -->
+| Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | 1,282 | TODO | TODO | 42.5 | TODO |
+| 4,096 | 3,401.90 | TODO | TODO | 59.04 | TODO | TODO |
+| 8,192 | 3,325.61 | 1,119 | +197.2% | 58.99 | 40.0 | +47.5% |
+| 12,288 | 3,328.36 | TODO | TODO | 58.82 | TODO | TODO |
+| 16,384 | 3,278.98 | TODO | TODO | 58.94 | TODO | TODO |
+| 32,768 | 3,261.47 | 752 | +333.7% | 58.76 | 35.4 | +66.0% |
+| 65,536 | 3,067.56 | TODO | TODO | 58.31 | TODO | TODO |
+| 131,072 | 2,856.27 | TODO | TODO | 57.40 | TODO | TODO |
+| 262,144 | 2,567.56 | TODO | TODO | 56.14 | TODO | TODO |
+| 524,288 | 2,080.76 | TODO | TODO | 53.60 | TODO | TODO |
+| 1,000,000 | 1,404.45 | TODO | TODO | 49.51 | TODO | TODO |
+<!-- /bench -->
 
 An AR decode step reads about 3.14 GB of weights, 189 GB/s at 60.3 tok/s.
 
@@ -52,16 +65,37 @@ output.
 
 ## UD-Q8_K_XL
 
-As of December 6, 2026: `gufo bench -p 2048 -n 128 -d 0,8192,32768 -r 2`
-(release build) against `llama-bench -fa 1` at llama.cpp `59b71652` on the
-same file. MTP uses the model file's own head (`--mtp-model` set to the
-first shard).
+Gufo AR rows as of December 18, 2026, measured the same way as UD-Q4_K_XL
+above, except depths 65,536–1,000,000, measured December 20 with the build of
+[#2250](https://github.com/gufo-org/gufo/pull/2250) (`6d0a01ad`, deep prompt-row
+selection); llama.cpp is `llama-bench -fa 1` at `59b71652` on the same file. The
+MTP table below is from December 6 (`gufo bench`, the model file's own head).
 
-| Depth | Gufo pp | llama.cpp pp | Gufo tg | llama.cpp tg | Gufo MTP tg |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 2806 | 1135 | 34.7 | 27.4 | 42.7 |
-| 8,192 | 2816 | 1013 | 34.0 | 26.4 | 120.1 |
-| 32,768 | 2689 | 705 | 33.9 | 24.3 | 125.9 |
+<!-- bench:single-ar-q8 -->
+| Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | 1,135 | TODO | TODO | 27.4 | TODO |
+| 4,096 | 3,009.96 | TODO | TODO | 45.11 | TODO | TODO |
+| 8,192 | 3,042.78 | 1,013 | +200.4% | 45.25 | 26.4 | +71.4% |
+| 12,288 | 2,994.55 | TODO | TODO | 45.06 | TODO | TODO |
+| 16,384 | 3,039.78 | TODO | TODO | 45.26 | TODO | TODO |
+| 32,768 | 3,054.24 | 705 | +333.2% | 44.96 | 24.3 | +85.0% |
+| 65,536 | 2,801.76 | TODO | TODO | 44.96 | TODO | TODO |
+| 131,072 | 2,678.24 | TODO | TODO | 44.48 | TODO | TODO |
+| 262,144 | 2,392.55 | TODO | TODO | 43.12 | TODO | TODO |
+| 524,288 | 2,193.05 | TODO | TODO | 42.13 | TODO | TODO |
+| 1,000,000 | 1,729.15 | TODO | TODO | 39.63 | TODO | TODO |
+<!-- /bench -->
+
+Gufo with the built-in MTP head:
+
+<!-- bench:single-drafter-mtp-q8 -->
+| Depth (tokens) | Decode (tok/s) |
+| ---: | ---: |
+| 0 | 42.7 |
+| 8,192 | 120.1 |
+| 32,768 | 125.9 |
+<!-- /bench -->
 
 `main` at `b06368af` on the same file: pp 1543 / 1554 / 1514, tg 29.6 /
 29.1 / 29.1; it cannot load the BF16 MTP block. With MTP the prompt runs
@@ -73,6 +107,47 @@ main `b06368af` against this change): identical greedy output hashes for Q4
 AR, Q4 MTP and Flash-Next; Q4 pp 3582/3584 → 3577/3569, tg 58.0/59.2 →
 59.2/59.2; Flash-Next pp 1529 (stalled arm)/1909 → 1917/1908, tg 31.9/31.9
 → 31.9/31.9.
+
+## Gorgon Halo (`gfx1151`, Radeon 8065S)
+
+These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
+8065S, about 187 GiB of unified memory, with the same Gufo build and workload
+as the Strix Halo rows above (`f87cc9d2`, December 18, 2026). llama.cpp was
+not run on this platform; its cells and the gain cells read `TODO`.
+
+### UD-Q4_K_XL, single user, autoregressive
+
+<!-- bench:single-ar-q4@gorgon-halo -->
+| Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 3,475.42 | TODO | TODO | 55.39 | TODO | TODO |
+| 8,192 | 3,432.42 | TODO | TODO | 57.38 | TODO | TODO |
+| 12,288 | 3,413.99 | TODO | TODO | 59.21 | TODO | TODO |
+| 16,384 | 3,368.27 | TODO | TODO | 57.14 | TODO | TODO |
+| 32,768 | 3,340.84 | TODO | TODO | 58.84 | TODO | TODO |
+| 65,536 | 3,115.59 | TODO | TODO | 56.24 | TODO | TODO |
+| 131,072 | 2,936.10 | TODO | TODO | 57.83 | TODO | TODO |
+| 262,144 | 2,616.49 | TODO | TODO | 55.81 | TODO | TODO |
+| 524,288 | 2,090.83 | TODO | TODO | 53.85 | TODO | TODO |
+| 1,000,000 | 1,473.24 | TODO | TODO | 50.01 | TODO | TODO |
+<!-- /bench -->
+
+### UD-Q8_K_XL, single user, autoregressive
+
+<!-- bench:single-ar-q8@gorgon-halo -->
+| Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 2,722.26 | TODO | TODO | 46.54 | TODO | TODO |
+| 8,192 | 2,773.00 | TODO | TODO | 46.49 | TODO | TODO |
+| 12,288 | 2,798.30 | TODO | TODO | 46.31 | TODO | TODO |
+| 16,384 | 2,792.81 | TODO | TODO | 46.71 | TODO | TODO |
+| 32,768 | 2,831.51 | TODO | TODO | 46.52 | TODO | TODO |
+| 65,536 | 2,555.92 | TODO | TODO | 46.07 | TODO | TODO |
+| 131,072 | 2,651.76 | TODO | TODO | 45.70 | TODO | TODO |
+| 262,144 | 2,440.80 | TODO | TODO | 44.86 | TODO | TODO |
+| 524,288 | 1,992.15 | TODO | TODO | 43.47 | TODO | TODO |
+| 1,000,000 | 1,441.87 | TODO | TODO | 40.85 | TODO | TODO |
+<!-- /bench -->
 
 ## Updated MTP head and DFlash2 GGUF
 
@@ -235,7 +310,7 @@ On gfx1151 in the balanced power profile, a UD-Q4_K_XL release build with the 51
 | OS-Software Uncensored Heretic, rank 200 at 40 dense sites | 540.2 (+4.2%) | 603.1 (+3.6%) | +0.73 / +0.88 |
 | OS-Software Heretic v2 Japanese fix, ranks 200–265, rank-2 routed down, `output.weight` removed | 560.1 (+8.0%) | 629.4 (+8.1%) | +0.80 / +0.97 |
 
-Both files are F32. Under the [factor storage rule](../../../cli.md#text-models), 386 values in 65 Heretic tensors and 484 values in 65 Japanese fix tensors round to zero. All 80 and 98 tensors respectively are stored as F16, using 69,632,000 and 117,596,160 bytes. All 40 and 35 dense pairs take the tile. The Japanese fix’s 14 routed pairs keep the original kernel at rank 2.
+Both files are F32. Under the [factor storage rule](../../../cli/text.md), 386 values in 65 Heretic tensors and 484 values in 65 Japanese fix tensors round to zero. All 80 and 98 tensors respectively are stored as F16, using 69,632,000 and 117,596,160 bytes. All 40 and 35 dense pairs take the tile. The Japanese fix’s 14 routed pairs keep the original kernel at rank 2.
 
 ## Attention and GDN input adapters (December 12, 2026)
 
@@ -286,3 +361,23 @@ The runs used built-in MTP and the gufo-org Q4_K_M DFlash2 drafter on UD-Q4_K_XL
 | AntiSlop whole | 208.4 (−0.1%) | 598.3 (+1.7%) | 1180.9 (+2.5%) | 17.93 (+0.62) | 9.74 (−0.02) | 82/90 (91.1%) | 7.09 (+0.11) | 100/102 (98.0%) |
 
 Paired in each leg, whole minus stripped Elia was +3.3% and +3.1% of prefill at 4,096 tokens, +0.84 and +0.87 ms/token in AR, +0.23 in MTP in both legs and +0.23 and +0.17 in DFlash2. For AntiSlop it was +2.1% and +1.7%, +0.38 and +0.49, −0.10 and −0.03, and +0.05 and +0.09. Each selection returned the same choices, top-5 logprobs included, in both legs and all three modes. AntiSlop kept stock's greedy tokens on this prompt and changed the top-5 logprobs.
+
+## Deep prompt-row selection, December 20, 2026
+
+`gufo bench -m UD-Q8_K_XL -p 2048 -n 32 -d <depth> -r 1` (tg8 at 128K and
+256K), release builds of main `c36468e50` and the candidate, mixer (Strix Halo
+128 GB), one model process, candidate then main in the same session. Greedy
+output hashes are identical to main at 256K, 512K and 1M (128K was compared
+at different generation lengths).
+
+| Depth | main pp2048 | deep selection pp2048 | Change | main tg32 | deep tg32 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128K | 2,975 | 2,994 | +0.6% | 43.43 | 43.39 |
+| 256K | 2,700 | 2,749 | +1.8% | n/a | n/a |
+| 512K | 2,210 | 2,496 | +12.9% | 41.60 | 41.12 |
+| 1M (1,044,480) | 1,557 | 2,061 | +32.4% | 38.94 | 38.81 |
+
+Decode is unchanged by this path (it only runs for prompt passes wider than
+eight rows). Single runs; the 512K and 1M gains are well above the run-to-run
+spread seen on main (128K 2,975–3,100).
+

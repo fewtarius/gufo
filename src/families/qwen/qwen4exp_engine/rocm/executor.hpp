@@ -595,6 +595,14 @@ public:
       std::uint32_t layer, LoraSlot slot) noexcept {
     return layer * kLoraSlots + slot;
   }
+  [[nodiscard]] static constexpr std::uint32_t OutputLoraSite(
+      std::uint32_t layers) noexcept {
+    return layers * kLoraSlots;
+  }
+  [[nodiscard]] static constexpr std::uint32_t LoraSiteCount(
+      std::uint32_t layers) noexcept {
+    return OutputLoraSite(layers) + 1;
+  }
   /// Steering sites: each trunk layer's single-stream F32 writes before
   /// they join the hyper-connection streams, its mixer then its MoE output.
   [[nodiscard]] static constexpr std::uint32_t SteerSite(std::uint32_t layer,
@@ -945,6 +953,9 @@ private:
              std::string* error_msg) const;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
              std::uint32_t n_tokens, std::string* error_msg) const;
+  /// Drafts also call Dense with the output weight while pass_lora_ is set.
+  /// Only the target projects through this entry point.
+  bool TargetHead(std::uint32_t rows, bool packed, std::string* error) const;
   /// The output head over Q6_K rows (DeviceModel::output_q6k) on int8
   /// WMMA, 32 rows per weight pass: every head row takes this one route at
   /// any batch width.
@@ -1479,6 +1490,9 @@ private:
     float* ik;
     std::uint32_t* mask;
     float* scores;
+    /// SelectBlocksDeep scratch for kSelectDeepRows prompt rows (null when
+    /// the context stays shallower than kSelectDeepMinBlocks).
+    void* select_deep;
     float* ctx;
     float* attn_partials;        ///< split-key partials of a narrow batch
     std::uint32_t* attn_lists;   ///< [row][selection budget] compacted blocks

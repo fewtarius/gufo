@@ -33,7 +33,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
             "laguna",
             "loom",
             "minimax_h3",
-            "nemochonk",
+            "nemochonk_nano",
             "qwen",
             "qwen38_flash_next",
             "qwen3_asr",
@@ -163,6 +163,13 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 "<!-- END GENERATED MODEL TABLE -->\n",
                 encoding="utf-8",
             )
+            (root / "README.md").write_text(
+                "<!-- BEGIN GENERATED README MODELS -->\n"
+                "| Model | Class | Memory |\n| --- | --- | ---: |\n"
+                "| [M1](docs/models/m1.md) | Small | |\n"
+                "<!-- END GENERATED README MODELS -->\n",
+                encoding="utf-8",
+            )
             (root / "tools/ci").mkdir(parents=True)
             (root / "tools/ci/check-docs.py").write_text(
                 "REQUIRED_DOC_FILES = [\n"
@@ -206,7 +213,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
 
             # Generate README.md
             readme = GEN.generate_models_readme(root, manifests)
-            self.assertIn("| Full Model | SafeTensors | [Usage](full-model.md) |", readme)
+            self.assertIn("| Full Model | Other | SafeTensors | [Usage](full-model.md) |", readme)
 
     def test_drift_detection_detects_changes(self):
         """Simulate drift in a managed file and verify check_targets flags it."""
@@ -232,6 +239,13 @@ class GenerateInfrastructureTest(unittest.TestCase):
             (root / "docs/models").mkdir(parents=True)
             (root / "docs/models/README.md").write_text(
                 "# Models\n<!-- BEGIN GENERATED MODEL TABLE -->\n<!-- END GENERATED MODEL TABLE -->\n",
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "<!-- BEGIN GENERATED README MODELS -->\n"
+                "| Model | Class | Memory |\n| --- | --- | ---: |\n"
+                "| [M1](docs/models/m1.md) | Small | |\n"
+                "<!-- END GENERATED README MODELS -->\n",
                 encoding="utf-8",
             )
             (root / "tools/ci").mkdir(parents=True)

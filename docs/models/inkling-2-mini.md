@@ -20,14 +20,17 @@ gufo model install inkling-2-mini
 gufo serve llm --model inkling-2-mini
 ```
 
-Pass `--mmproj PATH` to accept images. Requests name the model `inkling-2-mini`.
-Without `--context`, a session gets the largest context the device holds, up to
-the model's native 1,048,576 tokens: the eight full-attention visits take
+Pass `--mmproj PATH` to accept images; requests name the model `inkling-2-mini`.
+Without `--context`, a session gets the largest context the device holds, up
+to the model's native 1,048,576 tokens: the eight full-attention visits take
 17 KiB per token in q8_0 K/V, mapped as a conversation grows. A 24 GiB APU
-with the weights resident serves 155,648 tokens and reports
-`event=context_clamped`. `--context` is taken as given; a window the device
-cannot back is refused with the reason. `--lora PATH` registers a per-request
-text adapter ([text adapters](../internal/models/inkling-2-mini/README.md#text-adapters)).
+serves 155,648 tokens and reports `event=context_clamped`; `--context` is
+taken as given, and a window the device cannot back is refused with the reason.
+
+## Text adapters
+
+Inkling 2 Mini takes GGUF LoRA adapters and steering vectors:
+[LoRA and steering](../lora.md).
 
 ## Decoding modes
 
@@ -36,12 +39,11 @@ text adapter ([text adapters](../internal/models/inkling-2-mini/README.md#text-a
 | AR | none | The model produces one token per step. |
 | DFlash2 | `--dflash-model PATH` | incoai's DFlash2 drafter proposes seven tokens in one pass, choosing a path through its 16 best candidates per position; one step checks them and keeps those the model agrees with. |
 
-DFlash2 returns exactly AR's tokens, greedy or sampled; it changes only the
+DFlash2 returns exactly AR's tokens, greedy or sampled, and changes only the
 speed. Requests decoding together (`--sessions` above 1) draft together and
-are checked in one shared step.
-
-It also proposes copies of earlier text (code, a file being edited, a quote),
-up to 64 tokens per step, reported in `timings` as `lookup_n`/`lookup_n_accepted`.
+are checked in one shared step. It also proposes copies of earlier text (code,
+a file being edited, a quote), up to 64 tokens per step, reported in `timings`
+as `lookup_n`/`lookup_n_accepted`.
 
 `gufo model install` fetches the drafter and prints the file's path for
 `--dflash-model`. The file is incoai's drafter
@@ -52,7 +54,7 @@ Gufo no longer runs the model's own DSpark drafter (Unsloth's
 `dspark-Inkling-2-Mini-Q8_0.gguf`): `--speculative dspark` and
 `--dspark-model` are refused. DFlash2 decoded 16% faster on a mix of 14 short
 prompts (code, JSON, SQL, prose, translation) and 14 to 26% faster in the
-[benchmarks](../internal/models/inkling-2-mini/BENCHMARKS.md#dflash2); only on
+[benchmarks](https://gufo.blog/benchmarks/inkling-2-mini); only on
 questions about a ~10,000-token pasted source file was DSpark 5 to 12% faster.
 
 ## Sampling
@@ -64,7 +66,7 @@ top-k, top-p or min-p truncation. Requests can override each value.
 
 Thinking is on by default at effort `high`. `reasoning_effort` and
 `chat_template_kwargs.enable_thinking` follow the
-[reasoning controls](../server.md#reasoning-controls); each effort selects the
+[reasoning controls](../server/text.md#reasoning); each effort selects the
 chat template's level:
 
 | Effort | `none` | `minimal` | `low` | `medium` | `high` | `xhigh`, `max` |
@@ -88,20 +90,18 @@ thought and answer text, in order; Chat Completions joins the thoughts in
 
 ## Tools and structured output
 
-Tool arguments are generated with their keys (nested ones too) in sorted
-order, the order the template declares tools and re-renders calls in; the
-model writes them that way.
+Tool arguments are generated with their keys (nested ones too) in the sorted
+order the template declares tools and re-renders calls in.
 
-A grammar sees each token's own bytes, so it describes the thought as written
-after the prompt's header: `<|content_thinking|>`, then
-`<|end_message|><|message_model|><|content_text|>` before the answer. Without
-a thought the model writes the JSON right after the header, streamed as the
-answer.
+A grammar sees each token's own bytes, so it describes the thought after the
+prompt's header (`<|content_thinking|>`), then
+`<|end_message|><|message_model|><|content_text|>` before the answer. Without a
+thought the model writes the JSON right after the header, streamed as the answer.
 
 ## Performance
 
-As of November 26, 2026, on Strix Halo with greedy decoding and thinking off,
-compared with llama.cpp's HIP backend on the same weights:
+On Strix Halo (greedy, thinking off) versus llama.cpp's HIP backend on the
+same weights, as of November 26, 2026:
 
 | Workload | Gufo | llama.cpp HIP |
 | --- | --- | --- |
@@ -110,11 +110,11 @@ compared with llama.cpp's HIP backend on the same weights:
 | Decode, one user, 131,072 tokens of context | 24.3 tokens/s | 7.7 tokens/s |
 | Decode, 8 users, in total | 189.7 tokens/s | 68.3 tokens/s |
 
-llama.cpp can't load the DFlash2 drafter yet. As of November 30, on eight chat
-prompts with it, one user decodes 91.8 tokens/s (AR 52.3) and 8 users 148 in
-total (AR 117). `INKLING_KV_CACHE_TYPE=q8_0` halves the K/V rows: see
-[q8_0 K/V](../internal/models/inkling-2-mini/KV-Q8.md).
+llama.cpp can't load the DFlash2 drafter yet. On eight chat prompts (November
+30), one user decodes 91.8 tokens/s (AR 52.3), 8 users 148 in total (AR 117).
+`INKLING_KV_CACHE_TYPE=q8_0` halves the K/V rows: [q8_0 K/V](../internal/models/inkling-2-mini/KV-Q8.md).
 
-The [benchmarks](../internal/models/inkling-2-mini/BENCHMARKS.md) give every
-measurement, and the [quality report](../internal/models/inkling-2-mini/QUALITY.md)
-compares the output with llama.cpp's CPU reference.
+The [benchmarks](https://gufo.blog/benchmarks/inkling-2-mini) give every number.
+On 9,300 WikiText-2 tokens (November 24, 2026), Gufo picks the same next token
+as llama.cpp's CPU reference 97.96% of the time (mean KL 1.593e-3), closer than
+its HIP backend at 97.87% and 1.832e-3; see the [quality report](../internal/models/inkling-2-mini/QUALITY.md).

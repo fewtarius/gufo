@@ -231,13 +231,18 @@ diagnostics::DiagnosticReport CollectDiagnostics(
 
     if (diagnostics::IsSupportedGpuArchitecture(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      if (diagnostics::IsRdna35Architecture(inventory.gpu.architecture)) {
-        check.message = std::string(
-            diagnostics::GpuMarketingName(inventory.gpu.architecture));
+      std::string product;
+      if (gufo::hip::IsRdna35(inventory.gpu.architecture)) {
+        // gfx1151 and the PCI id are shared by Strix Halo and Gorgon Halo;
+        // the CPU model and the GPU name tell them apart.
+        product = gufo::hip::Rdna35MarketingName(inventory.gpu.architecture,
+                                                 inventory.gpu.name,
+                                                 inventory.cpu.model_name);
       } else {
-        check.message =
+        product =
             "Detected supported AMD GPU (" + inventory.gpu.architecture + ")";
       }
+      check.message = product;
       // Inference opens HIP device 0. When the supported part is enumerable
       // but sits at another index — a discrete AMD GPU in the same machine is
       // first in ROCr order — the run would land on the wrong device.
@@ -245,15 +250,12 @@ diagnostics::DiagnosticReport CollectDiagnostics(
         // HIP enumerates devices but none is this card, so inference would
         // run on another GPU.
         check.status = diagnostics::DiagnosticStatus::kWarn;
-        check.message = std::string(diagnostics::GpuMarketingName(
-                            inventory.gpu.architecture)) +
-                        " is " + inventory.gpu.availability;
+        check.message = product + " is " + inventory.gpu.availability;
       } else if (inventory.gpu.hip_device_index > 0) {
         check.status = diagnostics::DiagnosticStatus::kWarn;
         check.message =
-            std::string(
-                diagnostics::GpuMarketingName(inventory.gpu.architecture)) +
-            " is HIP device " + std::to_string(inventory.gpu.hip_device_index) +
+            product + " is HIP device " +
+            std::to_string(inventory.gpu.hip_device_index) +
             "; inference uses device 0, run with ROCR_VISIBLE_DEVICES=" +
             std::to_string(inventory.gpu.hip_device_index);
       }
@@ -268,7 +270,7 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     report.AddCheck(std::move(check));
 
     // The GTT pool caps how much system memory the GPU can map. The amdgpu
-    // default is half of RAM; docs/install.md recommends RAM less 4 GiB.
+    // default is half of RAM; docs/install/host.md recommends RAM less 4 GiB.
     if (inventory.gpu.gtt && inventory.memory.total_bytes != 0) {
       diagnostics::DiagnosticCheck gtt_check;
       gtt_check.name = "gtt";
@@ -294,7 +296,7 @@ diagnostics::DiagnosticReport CollectDiagnostics(
             " GiB of RAM and a GTT limit of " + FormatGib(gtt.total_bytes) +
             " GiB; set the UMA frame buffer to its 512 MiB minimum, then "
             "rerun gufo diagnose for the amdgpu.gttsize to boot with (see "
-            "docs/install.md)";
+            "docs/install/host.md)";
       } else if (diagnostics::GttBelowRecommended(
                      gtt.total_bytes, inventory.memory.total_bytes)) {
         const auto recommended_mib = recommended >> 20;
@@ -305,7 +307,7 @@ diagnostics::DiagnosticReport CollectDiagnostics(
             " GiB); boot with amdgpu.gttsize=" +
             std::to_string(recommended_mib) +
             " ttm.pages_limit=" + std::to_string(recommended_mib * 256) +
-            " (see docs/install.md)";
+            " (see docs/install/host.md)";
       } else {
         gtt_check.status = diagnostics::DiagnosticStatus::kPass;
         gtt_check.message = "GTT limit " + FormatGib(gtt.total_bytes) +

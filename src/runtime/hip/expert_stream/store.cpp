@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -33,6 +34,8 @@
 #include "src/platform/os/os_info.hpp"
 #include "src/platform/os/pages.hpp"
 #include "src/runtime/hip/address_space.hpp"
+#include "src/runtime/hip/admission_query.hpp"
+#include "src/runtime/hip/expert_stream/file_reads.hpp"
 #include "src/runtime/hip/managed_alloc.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -60,7 +63,9 @@ constexpr uint64_t kChunkBytes = 128ull << 20;
  * used. A chunk is a run of pages and owns the slots that end in it.
  * Where the device heap is smaller than host memory, or the device has no
  * virtual memory management, the whole cache is managed memory instead,
- * one allocation per chunk. */
+ * one allocation per chunk, or a hipMalloc one in an integrated GPU's
+ * dedicated memory, where it is not host memory and exceeds the host's
+ * available memory (hip::QueryDedicatedMemory: a Windows BIOS carve-out). */
 constexpr uint64_t kPageBytes = 2ull << 20;
 
 struct Chunk {
@@ -246,7 +251,6 @@ constexpr uint64_t kReadBytes = 1ull << 20;
  * seed and prefetch keep 1 MiB and its fewer uploads. */
 constexpr uint64_t kBurstReadBytes = 512ull << 10;
 constexpr uint64_t kBurstBytes = 128ull << 20;
-constexpr uint64_t kDirectAlign = 4096;
 constexpr uint32_t kReadWorkers = 32;
 
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
@@ -376,54 +380,6 @@ struct PrefetchJob {
   bool wide = false;
   size_t taken = 0;  // tasks already handed to workers
 };
-
-/* One positional read, retried when interrupted; 0 on failure or EOF. */
-size_t read_at(platform::PlatformFile file, uint8_t* dst, uint64_t bytes,
-               uint64_t offset) {
-  std::error_code ec;
-  for (;;) {
-    const size_t got =
-        platform::ReadAt(file, offset, dst, static_cast<size_t>(bytes), ec);
-    if (got || ec != std::errc::interrupted)
-      return got;
-  }
-}
-
-bool read_all(platform::PlatformFile file, uint8_t* dst, uint64_t bytes,
-              uint64_t offset) {
-  while (bytes) {
-    const size_t got = read_at(file, dst, bytes, offset);
-    if (!got)
-      return false;
-    dst += got;
-    offset += static_cast<uint64_t>(got);
-    bytes -= static_cast<uint64_t>(got);
-  }
-  return true;
-}
-
-/* Direct reads need aligned buffers and ranges. The last read can end at an
- * unaligned EOF, provided it contains the entire requested tensor span. */
-bool read_direct(platform::PlatformFile file, uint8_t* dst, uint64_t bytes,
-                 uint64_t offset, uint64_t* skip) {
-  if (!platform::FileValid(file))
-    return false;
-  const uint64_t aligned = offset / kDirectAlign * kDirectAlign;
-  *skip = offset - aligned;
-  const uint64_t need = *skip + bytes;
-  const uint64_t length =
-      (need + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
-  uint64_t done = 0;
-  while (done < need) {
-    const size_t got = read_at(file, dst + done, length - done, aligned + done);
-    if (!got)
-      return false;
-    done += static_cast<uint64_t>(got);
-    if (done < need && static_cast<uint64_t>(got) % kDirectAlign)
-      return false;
-  }
-  return true;
-}
 
 /* The queue is sorted before dispatch. Workers read independent ranges into
  * their own pinned buffers and upload on their own streams, so the copies
@@ -803,11 +759,21 @@ struct Store::Impl {
     return entry_table[uint64_t{l} * n_expert + x];
   }
   /* How much an expert deserves its slot: −age / protect; the lowest is
-   * evicted first. */
+   * evicted first. While a pass prepares layer prepare_layer, the experts of
+   * later layers are the pass's next work: they count as used one clock step
+   * of the pass later (cycle shift). Callers outside Prepare (Fit's
+   * compaction) see the last pass's prepare_layer and prepare_rows, so experts
+   * of the layers after it keep their shift of at most one clock step. */
   double keep(uint32_t l, uint32_t x) const {
     const Entry& e = entry(l, x);
-    return -static_cast<double>(clock[l] - e.used_at) / e.protect;
+    uint64_t age = clock[l] - e.used_at;
+    if (l > prepare_layer)
+      age -= std::min<uint64_t>(
+          age, std::min<uint64_t>(prepare_rows, policy.clock_rows));
+    return -static_cast<double>(age) / e.protect;
   }
+  uint32_t prepare_layer = 0;  // the layer Prepare is on, and its pass's rows
+  uint32_t prepare_rows = 0;
   /* Prepare's per-expert working sets, sized once (Prepare calls are
    * serialized; Prefetch runs on another thread and keeps its own). */
   std::vector<uint32_t> counts, recent, stage_row;
@@ -856,8 +822,10 @@ struct Store::Impl {
   std::vector<Chunk> chunks;
   std::vector<ClassRange> ranges;  // per size class, with device pages
   int device = 0;
-  bool device_pages = false;   // DevicePagesAvailable at Create
-  bool pages_refused = false;  // until chunks are freed
+  bool device_pages = false;     // DevicePagesAvailable at Create
+  bool pages_refused = false;    // until chunks are freed
+  bool dedicated_heap = false;   // in the GPU's dedicated memory alone
+  uint64_t dedicated_bytes = 0;  // of the device heap
   /* After a failed remap barrier (stamped settle_failed_at): growth that
    * needs one waits until settle_retry, settle_backoff after the failure. A
    * barrier that succeeds after it, here or elsewhere, ends the back-off. */
@@ -932,8 +900,9 @@ struct Store::Impl {
   struct VictimList {
     std::vector<Victim> entries;
     size_t next = 0;
-    uint64_t built = 0;       // tick of the build; 0 never built
-    bool class_bound = true;  // the rule it was built with
+    uint64_t built = 0;        // tick of the build; 0 never built
+    bool class_bound = true;   // the rule it was built with
+    uint32_t built_layer = 0;  // the layer Prepare was on at the build
   };
   std::vector<VictimList> victims;  // per class, indexed like free_slots
   /* Whether evictions keep to the own class (above). A prompt batch, of
@@ -1030,8 +999,18 @@ struct Store::Impl {
   }
 
   /* Memory the cache may take now: host memory, and with device pages the
-   * device heap too, which they are charged to. */
+   * device heap too, which they are charged to; in the dedicated heap, its
+   * free dedicated memory alone. */
   uint64_t available_memory() const {
+    if (dedicated_heap) {
+      size_t heap_free = 0, heap_total = 0;
+      if (mem::MemGetInfo(&heap_free, &heap_total) != hipSuccess) {
+        (void)hipGetLastError();
+        return 0;
+      }
+      return gufo::hip::DedicatedFreeBytes(heap_free, heap_total,
+                                           dedicated_bytes);
+    }
     const uint64_t host = AvailableMemory();
     if (!device_pages)
       return host;
@@ -1159,11 +1138,18 @@ struct Store::Impl {
       range.used += count * slot_bytes;
     } else {
       void* allocation = nullptr;
-      if (gufo::hip::AllocateManaged(
-              &allocation, count * slot_bytes + read_margin) != hipSuccess)
+      const size_t bytes = count * slot_bytes + read_margin;
+      if (dedicated_heap) {
+        // A full carve-out refuses the chunk: the cache stops growing.
+        if (hipMalloc(&allocation, bytes) != hipSuccess) {
+          (void)hipGetLastError();
+          return false;
+        }
+      } else if (gufo::hip::AllocateManaged(&allocation, bytes) != hipSuccess) {
         return false;
+      }
       chunk.base = static_cast<uint8_t*>(allocation);
-      chunk.bytes = count * slot_bytes + read_margin;
+      chunk.bytes = bytes;
       first = chunk.base;
     }
     const uint64_t bytes = count * slot_bytes;
@@ -1191,6 +1177,7 @@ struct Store::Impl {
   void rebuild_victims(uint32_t own) {
     VictimList& list = victims[own];
     list.class_bound = class_bound;
+    list.built_layer = prepare_layer;
     list.entries.clear();
     list.next = 0;
     list.built = tick;
@@ -1268,6 +1255,8 @@ struct Store::Impl {
       VictimList& list = victims[own];
       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
                        list.class_bound != class_bound ||
+                       (prepare_rows > policy.recent_rows &&
+                        list.built_layer != prepare_layer) ||
                        list.next >= list.entries.size())) {
         rebuild_victims(own);
         rebuilt = true;
@@ -1626,6 +1615,20 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   }
   store->device = device;
   store->device_pages = DevicePagesAvailable(device);
+  if (const std::optional<uint64_t> dedicated =
+          store->device_pages || platform::DevicePagesUseHostMemory()
+              ? std::nullopt
+              : gufo::hip::QueryDedicatedMemory(AvailableMemory())) {
+    store->dedicated_heap = true;
+    store->dedicated_bytes = *dedicated;
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, tag,
+        "expert cache in dedicated GPU memory: %.2f of %.2f GiB free there, "
+        "%.2f GiB of host memory available",
+        static_cast<double>(store->available_memory()) / kGiB,
+        static_cast<double>(*dedicated) / kGiB,
+        static_cast<double>(AvailableMemory()) / kGiB);
+  }
   // A cache that lost pages maps new ones at the same addresses, which must
   // wait for the device's work (RemapBarrier), as Gufo's page pool does.
   if (store->device_pages)
@@ -1802,7 +1805,7 @@ namespace {
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream);
+             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width);
 bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
               uint32_t count, bool wide);
 std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
@@ -2293,13 +2296,16 @@ void trace_snapshot(Store::Impl* store) {
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream) {
+             hipEvent_t routes_ready, hipStream_t stream,
+             uint32_t route_width) {
   const uint32_t n_expert = store->n_expert;
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t top_k = store->top_k;
   const Policy& policy = store->policy;
   const char* tag = policy.log_tag.c_str();
-  if (layer >= store->n_layer || !routes || !n_tokens || !tables)
+  const uint32_t width = route_width ? route_width : top_k;
+  if (layer >= store->n_layer || !routes || !n_tokens || !tables ||
+      width < top_k)
     return false;
   const auto start = std::chrono::steady_clock::now();
   std::FILE* const trace = store->trace;
@@ -2309,6 +2315,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     store->trace_started = true;
   }
   const size_t n_routes = static_cast<size_t>(n_tokens) * top_k;
+  store->prepare_layer = layer;
+  store->prepare_rows = n_tokens;
   if (n_tokens <= policy.recent_rows) {
     std::lock_guard lock(store->warm_mutex);
     store->warm_until = start + kWarmWindow;
@@ -2317,50 +2325,51 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       store->warm_cv.notify_one();
     }
   }
-  std::vector<int32_t> ids(n_routes);
+  const size_t n_read = static_cast<size_t>(n_tokens) * width;
+  std::vector<int32_t> ids(n_read);
   if (routes_ready) {
     if (!store->routes_stream &&
         hipStreamCreateWithFlags(&store->routes_stream, hipStreamNonBlocking) !=
             hipSuccess)
       return false;
-    if (store->routes_capacity < n_routes) {
+    if (store->routes_capacity < n_read) {
       if (store->routes_host)
         (void)hipHostFree(store->routes_host);
       store->routes_host = nullptr;
       store->routes_capacity = 0;
       if (hipHostMalloc(reinterpret_cast<void**>(&store->routes_host),
-                        n_routes * sizeof(int32_t)) != hipSuccess)
+                        n_read * sizeof(int32_t)) != hipSuccess)
         return false;
-      store->routes_capacity = n_routes;
+      store->routes_capacity = n_read;
     }
     if (hipStreamWaitEvent(store->routes_stream, routes_ready, 0) !=
             hipSuccess ||
-        hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
+        hipMemcpyAsync(store->routes_host, routes, n_read * sizeof(int32_t),
                        hipMemcpyDeviceToHost,
                        store->routes_stream) != hipSuccess ||
         hipStreamSynchronize(store->routes_stream) != hipSuccess)
       return false;
-    std::copy_n(store->routes_host, n_routes, ids.begin());
+    std::copy_n(store->routes_host, n_read, ids.begin());
   } else if (stream) {
     // Waiting for the copy also finishes the stream's earlier kernels, which
     // may still read the previous tables and stage rows. The routes land in
     // pinned memory and the wait spins: the host queues the experts as soon
     // as the routes exist.
-    if (store->routes_capacity < n_routes) {
+    if (store->routes_capacity < n_read) {
       if (store->routes_host)
         (void)hipHostFree(store->routes_host);
       store->routes_host = nullptr;
       store->routes_capacity = 0;
       if (hipHostMalloc(reinterpret_cast<void**>(&store->routes_host),
-                        n_routes * sizeof(int32_t)) != hipSuccess)
+                        n_read * sizeof(int32_t)) != hipSuccess)
         return false;
-      store->routes_capacity = n_routes;
+      store->routes_capacity = n_read;
     }
     if (!store->routes_done &&
         hipEventCreateWithFlags(&store->routes_done, hipEventDisableTiming) !=
             hipSuccess)
       return false;
-    if (hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
+    if (hipMemcpyAsync(store->routes_host, routes, n_read * sizeof(int32_t),
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipEventRecord(store->routes_done, stream) != hipSuccess)
       return false;
@@ -2369,8 +2378,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     }
     if (state != hipSuccess)
       return false;
-    std::copy_n(store->routes_host, n_routes, ids.begin());
-  } else if (hipMemcpy(ids.data(), routes, n_routes * sizeof(int32_t),
+    std::copy_n(store->routes_host, n_read, ids.begin());
+  } else if (hipMemcpy(ids.data(), routes, n_read * sizeof(int32_t),
                        hipMemcpyDeviceToHost) != hipSuccess) {
     return false;
   }
@@ -2379,6 +2388,23 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
           std::chrono::steady_clock::now() - start)
           .count();
   const uint64_t trace_routes = trace ? trace_now() : 0;
+  /* Ranks past top_k only restart their experts' ages, in passes of at most
+   * recent_rows tokens; the routes become the first top_k of each row. */
+  std::vector<int32_t> ranked;
+  for (uint32_t t = 0; width > top_k && t < n_tokens; ++t) {
+    const int32_t* row = ids.data() + static_cast<size_t>(t) * width;
+    for (uint32_t j = top_k; j < width; ++j) {
+      if (row[j] < -1 || row[j] >= static_cast<int32_t>(n_expert)) {
+        gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, tag,
+                                           "invalid ranked expert %d", row[j]);
+        return false;
+      }
+      if (row[j] >= 0 && n_tokens <= policy.recent_rows)
+        ranked.push_back(row[j]);
+    }
+    std::copy_n(row, top_k, ids.begin() + static_cast<size_t>(t) * top_k);
+  }
+  ids.resize(n_routes);
   std::vector<uint32_t>& counts = store->counts;
   std::vector<uint32_t>& recent = store->recent;
   std::fill(counts.begin(), counts.end(), 0u);
@@ -2430,6 +2456,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     admit[e] =
         n_tokens <= policy.recent_rows || recent[e] ||
         counts[e] >= std::max(4u, std::min(n_tokens, policy.narrow_rows) / 32);
+  }
+  for (const int32_t e : ranked) {
+    if (counts[e])
+      continue;
+    Entry& entry = store->entry(layer, static_cast<uint32_t>(e));
+    const double idle = static_cast<double>(now - entry.used_at);
+    entry.uses *= std::exp2(-idle / policy.use_half_life);
+    entry.protect = protect_of(entry.uses, policy.max_class);
+    entry.used_at = now;
+    entry.last = store->tick;
   }
   /* Resolve the background job before planning the phase: the table and the
    * demand reads both need its compact row assignment. */
@@ -2779,9 +2815,9 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
 bool Store::Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                     const void** tables, bool (*overlap)(void*, const Overlap*),
                     void* overlap_context, hipEvent_t routes_ready,
-                    hipStream_t stream) {
+                    hipStream_t stream, uint32_t route_width) {
   return prepare(impl_.get(), layer, routes, n_tokens, tables, overlap,
-                 overlap_context, routes_ready, stream);
+                 overlap_context, routes_ready, stream, route_width);
 }
 
 bool Store::Prefetch(uint32_t layer, const int32_t* experts, uint32_t count,
@@ -2890,6 +2926,14 @@ uint64_t Store::ReleasedBytes() const {
 
 uint64_t Store::FloorBytes() const {
   return impl_->live_floor();
+}
+
+bool Store::InDeviceMemory() const {
+  return impl_->dedicated_heap;
+}
+
+uint64_t Store::AvailableBytes() const {
+  return impl_->dedicated_heap ? impl_->available_memory() : AvailableMemory();
 }
 
 bool Store::PrefetchIdle() const {

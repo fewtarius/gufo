@@ -47,6 +47,8 @@ enum class GgmlType : std::uint16_t {
   kI32 = 26,
   kIQ1_M = 29,
   kBF16 = 30,
+  /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes).
+  kMXFP4 = 39,
 };
 
 /// Every storage type a GGUF file can name.
@@ -118,6 +120,8 @@ inline constexpr std::array<GgmlType, 25> kGgmlTypes = {
       return "IQ1_M";
     case GgmlType::kBF16:
       return "BF16";
+    case GgmlType::kMXFP4:
+      return "MXFP4";
   }
   return "UNKNOWN";
 }
@@ -134,6 +138,7 @@ inline constexpr std::array<GgmlType, 25> kGgmlTypes = {
     case GgmlType::kQ8_1:
     case GgmlType::kQ8_0:
     case GgmlType::kIQ4_NL:
+    case GgmlType::kMXFP4:
       return 32;
     case GgmlType::kQ2_K:
     case GgmlType::kIQ2_XXS:

@@ -30,6 +30,7 @@
 #include "src/runtime/mem/ledger.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
 #include "tests/runtime/constraint/typed_tagged_syntax.hpp"
+#include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -220,6 +221,10 @@ public:
         {
             .kind = TextExecutionPlanKind::kBatched,
             .physical_width = 4,
+        },
+        {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 8,
         },
     };
   }
@@ -584,6 +589,48 @@ void TestBatchedAdvancePreservesIndependentRequests() {
          "batched advance independently updates both request states");
   first.Invalidate();
   second.Invalidate();
+}
+
+void TestDecodeSubmissionRows() {
+  namespace metrics = gufo::server::testing;
+  constexpr auto name = "gufo_decode_submission_rows";
+  const auto count = metrics::HistogramCount(name);
+  const auto sum = metrics::HistogramSum(name);
+  const auto bucket = [](int limit) {
+    return metrics::Unsigned("gufo_decode_submission_rows_bucket{le=\"" +
+                             std::to_string(limit) + "\"}");
+  };
+  const auto singles = bucket(1);
+  const auto small = bucket(4);
+  const auto total = bucket(8);
+
+  auto stats = std::make_shared<FakeStats>();
+  TextRunnerPool pool(std::make_shared<FakeRunner>(stats, 64, 1024), 8);
+  const auto plan = pool.SelectDecodePlan(8);
+  TextRunnerToken prompt = 0;
+  for (const auto width : {8U, 8U, 4U, 1U}) {
+    std::vector<TextRunnerPool::Request> requests;
+    std::vector<TextRunnerPool::Request*> rows;
+    requests.reserve(width);
+    for (std::size_t i = 0; i < width; ++i) {
+      auto& request = requests.emplace_back(pool.Acquire({++prompt}));
+      Expect(request.Prefill(1).decode_ready && !request.SelectNext().stop,
+             "row ready to advance");
+      rows.push_back(&request);
+    }
+    if (width == 1) {
+      requests.front().Advance();
+    } else {
+      // The four-row submission also uses the width-eight plan.
+      pool.AdvanceBatch(rows, plan);
+    }
+  }
+  Expect(metrics::HistogramCount(name) - count == 4 &&
+             metrics::HistogramSum(name) - sum == 21,
+         "count each advance once and sum the rows submitted to the runner");
+  Expect(bucket(1) - singles == 1 && bucket(4) - small == 2 &&
+             bucket(8) - total == 4,
+         "bucket submitted rows independently of the plan width");
 }
 
 void TestReasoningDelimitersFollowTheRunner() {
@@ -1135,6 +1182,41 @@ void TestSnapshotCeilingBudgetsStateWhereCharged() {
   roomy.gtt_total = 0;
   Expect(SnapshotCeilingBytes(roomy) == 140 * gib - reserve - 6 * gib,
          "without GTT figures the cgroup and host terms decide");
+
+  // A Kubernetes pod (#2159): memory.max = 93 GiB, /proc/meminfo the host's,
+  // 20 GiB of GTT with 15.6 GiB used by session state. A heap that small
+  // leaves the caches in pinned and managed host memory, which the GTT
+  // figures do not count, so free GTT does not bound them.
+  HostMemorySample pod{.available = 102 * gib,
+                       .total = 128 * gib,
+                       .cgroup_limit = 93 * gib,
+                       .gtt_total = 20 * gib,
+                       .gtt_used = 15613 * mib,
+                       .gtt_charged = false};
+  pod.cgroup_available = 92 * gib;
+  const auto pod_terms = SnapshotCeilingTerms(pod, reserve);
+  Expect(pod_terms.gtt == unbounded,
+         "with the host's /proc/meminfo free GTT does not bound host memory");
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve &&
+             PinnableBytes(pod) == 92 * gib,
+         "the pod's caches get its cgroup room");
+  pod.gtt_charged = std::nullopt;
+  pod.outstanding = 4 * gib;
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve - 4 * gib,
+         "until the charge is measured, state comes off the cgroup room");
+  // GTT that covers host memory (within the background floor) makes the
+  // caches device pages, which GTT counts: free GTT bounds them again.
+  HostMemorySample covered = pod;
+  covered.gtt_total = 120 * gib;
+  covered.gtt_used = 110 * gib;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+                 10 * gib - reserve - 4 * gib &&
+             SnapshotCeilingBytes(covered) == 10 * gib - reserve - 4 * gib,
+         "where the heap covers host memory free GTT bounds the caches");
+  covered.total = 0;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+             10 * gib - reserve - 4 * gib,
+         "without MemTotal the GTT term stays");
 
   // A 96 GiB carve-out holds session state in VRAM: GTT headroom bounds the
   // ceiling but takes no state, and the host term stays.
@@ -1918,6 +2000,8 @@ void TestProviderToolDialectSelection() {
     raw.syntax_ = Constraint::Syntax(Constraint::ToolFormat::kQwen);
     Expect(!gufo::server::QwenVerbatimValues(raw, request),
            "Qwen's own spelling frames values with newlines");
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "Qwen's own header ends reasoning after a newline");
     raw.syntax_.name_prefix = "<function=";
     raw.syntax_.name_suffix = ">";
     raw.syntax_.close = "</function></tool_call>";
@@ -1926,6 +2010,11 @@ void TestProviderToolDialectSelection() {
     raw.syntax_.tagged->value_close = "</parameter>";
     Expect(gufo::server::QwenVerbatimValues(raw, request),
            "a compact Qwen spelling writes values verbatim");
+    Expect(gufo::server::QwenCompactCallHeader(raw, request),
+           "a compact Qwen header ends reasoning without a newline");
+    raw.syntax_.reasoning_header = false;
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "a grammar whose headers never end reasoning has none to parse");
   }
   // Under the ban, a grammar close that extends the parser's is strict, the
   // thought is required and the parser's close ends the answer: Inkling's
@@ -2115,6 +2204,7 @@ int main() {
   TestAbandonedRequestRollsBackState();
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
+  TestDecodeSubmissionRows();
   TestResourceClaimsAreValidatedBeforeAllocation();
   TestRamCacheOptionParsing();
   TestMeminfoAvailableExcludesFreeCma();

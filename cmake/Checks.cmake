@@ -24,15 +24,17 @@ set(gufo_pr_targets
   qwen4exp_dflash2_policy_test qwen4exp_image_context_test
   qwen4exp_rope_scaling_test qwen4exp_runner_options_test qwen4exp_script_extension_test
   qwen4exp_weight_source_test qwen4exp_mtp_format_reject_test qwen4exp_tp_partition_test
-  distributed_rdma_gid_test distributed_tp_exchange_protocol_test qwen4exp_ngram_test
+  distributed_rdma_cable_test distributed_rdma_gid_test
+  distributed_tp_exchange_protocol_test qwen4exp_ngram_test
   gguf_identity_test sha256_test
   png_test jpeg_decode_test wav_decode_test audio_decode_test base64_test websocket_frame_test
   http_request_test multipart_test chat_request_test embedding_request_test speech_request_test image_request_test
   heap_placement_test
-  context_fit_test
   admission_memory_test
+  arch_product_test
   platform_publish_test platform_prefault_test platform_mapped_file_test
-  platform_fs_test platform_cpu_topology_test platform_library_test
+  platform_fs_test platform_executable_path_test platform_cpu_topology_test
+  platform_library_test
   platform_storage_medium_test
   platform_rdma_test platform_rdma_abi_test platform_rdma_events_test npu_test npu_host_ops_test
   logit_sampler_test ggml_dequant_test
@@ -51,15 +53,16 @@ set(gufo_pr_targets
   embedding_gemma2_video_processor_test inkling2_policy_test inkling2_probe_test
   inkling2_text_test laguna_chat_template_test laguna_tool_calls_test loom_package_test
   loom_runner_logits_test minimax_h3_runtime_test minimax_h3_sampling_test
-  nemochonk_options_test qwen27b_continuation_identity_test qwen27b_continuation_layout_test
-  qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
-  qwen38_flash_next_kv_format_test qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test
-  qwen3_asr_audio_api_test qwen3_asr_config_test qwen3_asr_decode_test qwen3_asr_live_text_test
-  qwen3_reranker_probe_test qwen3_reranker_prompt_test qwen3_tts_audio_api_test
-  qwen3_tts_config_test qwen3_tts_predictor_cpu_test qwen3_tts_prefix_cache_test
-  qwen4_35b_a3b_probe_test qwen_chat_template_test qwen_image_21_lora_test
-  qwen_image_21_test qwen_image_21_weights_test qwen_tokenizer_test video_api_test
-  video_jobs_reference_test video_request_test yue2_cpu_test
+  nemochonk_nano_probe_test nemochonk_nano_text_test qwen27b_continuation_identity_test
+  qwen27b_continuation_layout_test qwen27b_prefill_groups_test qwen38_flash_next_config_test
+  qwen38_flash_next_continuation_identity_test qwen38_flash_next_kv_format_test
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_asr_audio_api_test
+  qwen3_asr_config_test qwen3_asr_decode_test qwen3_asr_live_text_test qwen3_reranker_probe_test
+  qwen3_reranker_prompt_test qwen3_tts_audio_api_test qwen3_tts_config_test
+  qwen3_tts_predictor_cpu_test qwen3_tts_prefix_cache_test qwen4_35b_a3b_probe_test
+  qwen_chat_template_test qwen_image_21_lora_test qwen_image_21_test qwen_image_21_weights_test
+  qwen_tokenizer_test video_api_test video_jobs_reference_test video_request_test
+  yue2_cpu_test
   # END GENERATED MODEL PR TARGETS
 )
 set(gufo_pr_tests ${gufo_pr_targets})
@@ -94,22 +97,24 @@ list(APPEND gufo_pr_tests
 list(REMOVE_ITEM gufo_pr_tests
   deepseek41flash_chat_template_test deepseek41flash_text_contract_test deepseek41flash_tp_dspark_test
   deepseek41flash_tp_plan_test inkling2_policy_test inkling2_probe_test inkling2_text_test
-  laguna_chat_template_test laguna_tool_calls_test nemochonk_options_test
-  qwen38_flash_next_config_test qwen38_flash_next_kv_format_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_probe_test qwen3_reranker_probe_test qwen3_reranker_prompt_test
-  qwen4_35b_a3b_probe_test)
+  laguna_chat_template_test laguna_tool_calls_test nemochonk_nano_probe_test
+  nemochonk_nano_text_test qwen38_flash_next_config_test qwen38_flash_next_kv_format_test
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_reranker_probe_test
+  qwen3_reranker_prompt_test qwen4_35b_a3b_probe_test)
 list(APPEND gufo_pr_tests
   "deepseek41flash\.chat_template" "deepseek41flash\.text_contract" "deepseek41flash\.tp_dspark"
   "deepseek41flash\.tp_plan" "inkling2\.policy" "inkling2\.probe" "inkling2\.text"
-  "laguna\.chat_template" "laguna\.tool_calls" "nemochonk\.options" "qwen38_flash_next\.config"
-  "qwen38_flash_next\.kv_format" "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe"
-  "qwen3_reranker\.probe" "qwen3_reranker\.prompt" "qwen4_35b_a3b\.probe")
+  "laguna\.chat_template" "laguna\.tool_calls" "nemochonk_nano\.probe"
+  "nemochonk_nano\.text" "qwen38_flash_next\.config" "qwen38_flash_next\.kv_format"
+  "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen3_reranker\.probe"
+  "qwen3_reranker\.prompt" "qwen4_35b_a3b\.probe")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
   gufo_version gufo_help serve_cli_test cli_parity_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test cache_tiered_oracle_test
   cache_boundary_test sched_boundary_test
-  npu_decoder_plan_test npu_prefill_plan_test kernel_resources_parser_test check_docs_test check_pr_title_test
+  npu_decoder_plan_test npu_prefill_plan_test kernel_resources_parser_test check_docs_test benchmarks_test check_pr_title_test
+  check_benchmarks_fresh_test
   cache_growth_test prune_caches_test hip_ccache_device_test
   generate_infrastructure_test extension_distribution_test
   check_extension_isolation_test check_source_layout_test review_risk_test
@@ -124,11 +129,9 @@ if (WIN32)
   # Linux-only hosted suites: RLIMIT_FSIZE and fork()-based tests, the
   # dup2/mmap/socket fixture tests, the permission-fault disk-store cases,
   # the cache tests that fork or wrap libc symbols, and the 1,250-chunk
-  # per-file fsync stress in component_text_cache_test, the CLI parity
-  # goldens, which are recorded on Linux, the video job comparison, which
-  # makes symlinks and read-only directories, the Laguna extension, which is
-  # not selected on Windows so its two suites have no targets there, and the
-  # TP=2 suites, which need two hosts.
+  # per-file fsync stress in component_text_cache_test, and the CLI parity
+  # goldens, which are recorded on Linux, and the video job comparison, which
+  # makes symlinks and read-only directories.
   set(gufo_pr_linux_only
     gguf_reader_test gguf_identity_test platform_publish_test
     trace_test http_server_signals_test
@@ -139,7 +142,6 @@ if (WIN32)
     cache_streaming_test cache_tiered_test cache_tiered_oracle_test
     cache_disk_publication_test cli_parity_test
     video_jobs_reference_test
-    laguna_chat_template_test laguna_tool_calls_test
     tp_peer_store_test tp_control_test tp_executor_test tp_serve_options_test
     platform_rdma_abi_test platform_rdma_events_test
     platform_rdma_events_old_test)
@@ -176,17 +178,9 @@ elseif(gufo_pr_jobs GREATER 4)
 endif()
 
 list(JOIN gufo_pr_tests "|" gufo_pr_pattern)
-# A platform or extension selection can leave a listed target undefined; the
-# suite then runs without it instead of failing the build.
-set(gufo_pr_build_targets)
-foreach(gufo_pr_target IN LISTS gufo_pr_targets)
-  if(TARGET ${gufo_pr_target})
-    list(APPEND gufo_pr_build_targets ${gufo_pr_target})
-  endif()
-endforeach()
 add_custom_target(check-pr
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure --no-tests=error
     --parallel ${gufo_pr_jobs} --timeout 180 -R "^(${gufo_pr_pattern})$"
-  DEPENDS gufo ${gufo_pr_build_targets}
+  DEPENDS gufo ${gufo_pr_targets}
     $<$<NOT:$<BOOL:${WIN32}>>:cache_disk_faults>
   USES_TERMINAL VERBATIM)

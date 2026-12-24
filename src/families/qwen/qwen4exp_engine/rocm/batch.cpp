@@ -158,6 +158,12 @@ bool Executor::AllocateBatch(std::string* error) const {
 static_assert(kBatchSessions == Executor::kAttentionBatchSessions &&
                   kBatchSessions * kDecodeRows <= Executor::kAttentionBatchRows,
               "batched attention tables cover every decode batch");
+// TargetHead updates every packed head row in the SmallRows regime, which
+// stages rows * rank floats in the session's adapter scratch.
+static_assert(std::size_t{kBatchSessions} * kDecodeRows *
+                      hip::kLowRankMaxRank <=
+                  hip::kLoraScratchFloats,
+              "packed output-head adapter rows fit the adapter scratch");
 
 bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                           float* mixed, float* inject, std::uint32_t rows,
@@ -324,7 +330,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                        static_cast<std::uint32_t>(item.tokens.size());
       session.continuation_hooks_->BeforeWrite(
           true, session.mtp_.position, end, session.mtp_.blocks,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.mtp_.blocks);
+          c.compress_ratio > 0 ? end / c.compress_ratio : session.mtp_.blocks);
     }
   }
   for (const auto& item : items)
@@ -429,16 +435,14 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
                   session.mtp_.index_k, n, c.indexer_head_dim,
                   &session.control_->mtp_position, capacity, stream_);
-        if (session.mtp_.position + n > c.indexer_top_k) {
-          const auto pool = (session.mtp_.position + n) / c.compress_ratio -
-                            session.mtp_.blocks;
-          PoolIndexerBlocks(session.mtp_.index_k, l.indexer_k_norm.f32(),
-                            session.mtp_.block_k, &session.control_->mtp_blocks,
-                            &session.control_->mtp_position, n, pool,
-                            c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-                            c.rope_theta, c.rms_eps, capacity, stream_,
-                            session.vision_input_.rope(), yarn_);
-        }
+        const auto pool = (session.mtp_.position + n) / c.compress_ratio -
+                          session.mtp_.blocks;
+        PoolIndexerBlocks(session.mtp_.index_k, l.indexer_k_norm.f32(),
+                          session.mtp_.block_k, &session.control_->mtp_blocks,
+                          &session.control_->mtp_position, n, pool,
+                          c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+                          c.rope_theta, c.rms_eps, capacity, stream_,
+                          session.vision_input_.rope(), yarn_);
       }
       return true;
     }
@@ -478,7 +482,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.format = KvFormat::kF16;
       const bool sparse = session.mtp_.position + n > c.indexer_top_k;
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
-      const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+      const auto pool = complete - session.mtp_.blocks;
       UseYarn(session);
       if (!Attention(l, attention, s_.mixed, s_.block_out, n,
                      &session.control_->mtp_position,
@@ -561,9 +565,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       continue;
     item.session->mtp_.position += item.tokens.size();
     item.session->mtp_.residual_valid = !item.kv_only;
-    if (item.session->mtp_.position > c.indexer_top_k)
-      item.session->mtp_.blocks =
-          item.session->mtp_.position / c.compress_ratio;
+    item.session->mtp_.blocks = item.session->mtp_.position / c.compress_ratio;
   }
   return true;
 }
@@ -1299,7 +1301,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           session.position_ + static_cast<std::uint32_t>(item.tokens.size());
       session.continuation_hooks_->BeforeWrite(
           false, session.position_, end, session.blocks_,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+          c.compress_ratio > 0 ? end / c.compress_ratio : session.blocks_);
     }
   }
   for (const auto& item : items) {
@@ -1358,8 +1360,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       auto* control = s == 0 ? session.control_ : wide_controls_ + s;
       out.push_back({offsets[i] + first, count, start, blocks, seg_sparse,
                      seg_complete, &control->position, &control->blocks});
-      if (seg_sparse)
-        blocks = seg_complete;
+      blocks = seg_complete;
     }
     return out;
   };
@@ -1489,9 +1490,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      const auto pool = attn_sparse && complete[i] > session.blocks_
-                            ? complete[i] - session.blocks_
-                            : 0;
+      const auto pool =
+          complete[i] > session.blocks_ ? complete[i] - session.blocks_ : 0;
       attn_pool_grid = std::max(attn_pool_grid, pool);
       for (std::uint32_t t = 0; t < n; ++t)
         table_rows[offsets[i] + t] = {&session.control_->position, t,
@@ -1753,9 +1753,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                           heads.AttentionQDim();
             }
             UseScratch(seg_view);
-            const auto pool = seg.sparse && seg.complete > seg.blocks
-                                  ? seg.complete - seg.blocks
-                                  : 0;
+            const auto pool =
+                seg.complete > seg.blocks ? seg.complete - seg.blocks : 0;
             if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
                            seg.count, seg.position, seg.first_block, seg.start,
                            pool, session.max_context_, seg.sparse, error, false,
@@ -1763,9 +1762,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
               return false;
           }
         } else {
-          const auto pool = sparse[i] && complete[i] > session.blocks_
-                                ? complete[i] - session.blocks_
-                                : 0;
+          const auto pool =
+              complete[i] > session.blocks_ ? complete[i] - session.blocks_ : 0;
           UseYarn(session);
           if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
                          &session.control_->position, &session.control_->blocks,
@@ -1899,8 +1897,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     UseScratch(base);
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&
-           DenseBatch(model_->output(), base.mixed, batch_logits_, rows,
-                      error) &&
+           TargetHead(rows, true, error) &&
            (plan == nullptr || ReadLoraStatus(batch_logits_, rows, error));
   };
   const PassLora pass_lora{*this, plan};
@@ -1935,7 +1932,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       continue;
     auto& session = *items[i].session;
     session.position_ += items[i].tokens.size();
-    if (sparse[i]) {
+    if (c.compress_ratio > 0) {
       session.blocks_ = complete[i];
     }
     session.chain_spec_ = chain_gdn && items[i].speculative;

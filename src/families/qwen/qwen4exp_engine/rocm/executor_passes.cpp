@@ -238,7 +238,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         session.position_ + static_cast<std::uint32_t>(tokens.size());
     session.continuation_hooks_->BeforeWrite(
         false, session.position_, end, session.blocks_,
-        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+        c.compress_ratio > 0 ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
   if (c.ple_layer >= 0) {
@@ -317,10 +317,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
   const std::uint32_t complete =
       c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
+  // Every pass pools the blocks it completes, before the budget too, so the
+  // raw ring never holds more than one incomplete block between passes.
   const std::uint32_t pool_grid =
-      sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
-  // Decode-sized batches replay as graphs; a pooling backlog (the first
-  // batch past the budget) needs the wider eager grid. A target under a
+      complete > session.blocks_ ? complete - session.blocks_ : 0;
+  // Decode-sized batches replay as graphs; a pooling backlog (a session
+  // restored from a snapshot written before eager pooling) needs the wider
+  // eager grid. A target under a
   // request adapter plan runs eagerly, unless the plan only steers and its
   // terms fold into the combines (FusesSteering): those graphs carry key
   // bit 37 and bake the plan's terms.
@@ -415,7 +418,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
 
   session.position_ += n;
-  if (sparse) {
+  if (c.compress_ratio > 0) {
     session.blocks_ = complete;
   }
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
@@ -644,6 +647,20 @@ void Executor::CaptureDflash(
   dflash_last_[wide ? 1 : 0] = f;
 }
 
+bool Executor::TargetHead(std::uint32_t rows, bool packed,
+                          std::string* error) const {
+  auto* logits = packed ? batch_logits_ : s_.logits;
+  const auto& head = model_->output();
+  if (!(packed ? DenseBatch(head, s_.mixed, logits, rows, error)
+               : Dense(head, s_.mixed, logits, rows, error)))
+    return false;
+  // Even wide verification must use the arithmetic of one decode row.
+  if (pass_lora_)
+    pass_lora_->Add(OutputLoraSite(config().num_layers), s_.mixed, logits, rows,
+                    hip::LowRankRegime::SmallRows, stream_);
+  return true;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -856,7 +873,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
+        !TargetHead(1, false, error_msg) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -908,7 +925,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const auto rows =
         static_cast<std::uint32_t>(batched_heads ? head_rows : n_logits);
     if (!HcMix(head, head_in, false, s_.mixed, nullptr, rows, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, rows, error_msg)) {
+        !TargetHead(rows, false, error_msg)) {
       return false;
     }
     for (std::size_t i = 0; batched_heads && i < checkpoints.size(); ++i) {
@@ -1654,14 +1671,12 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
   auto h = MakeSnapshotHeader(c, model_->trunk_heads(), model_->draft_heads(),
                               session.mtp_enabled_, session, kv_format());
   h.position = position;
-  h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
-                 ? position / c.compress_ratio
-                 : session.blocks_;
+  h.blocks =
+      c.compress_ratio > 0 ? position / c.compress_ratio : session.blocks_;
   if (session.mtp_enabled_) {
     h.mtp_position = position - 1;
-    h.mtp_blocks = h.mtp_position > c.indexer_top_k
-                       ? h.mtp_position / c.compress_ratio
-                       : session.mtp_.blocks;
+    h.mtp_blocks = c.compress_ratio > 0 ? h.mtp_position / c.compress_ratio
+                                        : session.mtp_.blocks;
     h.hidden_rows =
         std::min(position - session.position_, options_.max_speculative);
   }
@@ -1697,9 +1712,10 @@ bool Executor::RestoreSnapshot(Session& session,
   const std::uint32_t max_blocks =
       h.compress_ratio == 0 ? 0 : h.position / h.compress_ratio;
   if (h.image_count > h.position || h.position == 0 ||
-      h.position > session.max_context_ || h.blocks > max_blocks ||
+      h.position > session.max_context_ || h.blocks != max_blocks ||
       h.mtp_position > h.position ||
-      h.mtp_blocks > h.mtp_position / h.compress_ratio ||
+      // Every pass pools the blocks it completes (payload version 21).
+      h.mtp_blocks != h.mtp_position / h.compress_ratio ||
       h.mtp_position - h.mtp_blocks * h.compress_ratio >
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
@@ -2290,8 +2306,8 @@ bool Executor::MtpForward(Session& session,
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
-        pos + n > config().indexer_top_k ? (pos + n) / config().compress_ratio
-                                         : session.mtp_.blocks);
+        config().compress_ratio > 0 ? (pos + n) / config().compress_ratio
+                                    : session.mtp_.blocks);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
@@ -2305,7 +2321,7 @@ bool Executor::MtpForward(Session& session,
   const auto& c = config();
   const bool sparse = pos + n > c.indexer_top_k;
   const auto complete = (pos + n) / c.compress_ratio;
-  const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+  const auto pool = complete - session.mtp_.blocks;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
@@ -2342,8 +2358,7 @@ bool Executor::MtpForward(Session& session,
   }
   session.mtp_.position = pos + n;
   session.mtp_.residual_valid = !output.kv_only;
-  if (sparse)
-    session.mtp_.blocks = complete;
+  session.mtp_.blocks = complete;
   return true;
 }
 
@@ -2467,13 +2482,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
-      PoolIndexerBlocks(
-          attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
-          &session.control_->mtp_blocks, &session.control_->mtp_position, n,
-          pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-          c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
-    }
+    PoolIndexerBlocks(
+        attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
+        &session.control_->mtp_blocks, &session.control_->mtp_position, n,
+        pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+        c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
     return true;
   }
   if (!l.attn_qkv.empty()) {

@@ -146,15 +146,15 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
     }
   }
 
-  const auto batched = Run(shape, q, gate, keys, values, context, start_pos,
-                           positions, start_pos + positions);
-
   // Worst ratio of a head's largest error to its largest output magnitude.
-  double worst_ratio = 0.0;
-  double worst_error = 0.0;
-  double worst_magnitude = 0.0;
-  for (std::uint32_t row = 0; row < positions; ++row) {
+  const auto worst_for_row = [&](std::uint32_t row,
+                                 const std::vector<float>& out,
+                                 std::uint32_t out_row, double* error_out,
+                                 double* magnitude_out) {
     const std::uint32_t pos = start_pos + row;
+    double worst_ratio = 0.0;
+    double worst_error = 0.0;
+    double worst_magnitude = 0.0;
     for (std::uint32_t head = 0; head < heads; ++head) {
       double max_error = 0.0;
       double magnitude = 0.0;
@@ -178,21 +178,41 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
         for (std::uint32_t key = 0; key <= pos; ++key)
           acc += scores[key] *
                  __half2float(values[key * kv_width + kv_head * kHeadDim + d]);
-        const std::size_t at = row * attn_width + head * kHeadDim + d;
+        const std::size_t at = out_row * attn_width + head * kHeadDim + d;
         const double want = acc / sum / (1.0 + std::exp(-gate[at]));
-        max_error = std::max(max_error, std::fabs(want - batched[at]));
+        max_error = std::max(max_error, std::fabs(want - out[at]));
         magnitude = std::max(magnitude, std::fabs(want));
       }
       const double ratio = max_error / std::max(magnitude, 1e-3);
-      if (!(ratio <= kTolerance))
-        Fail(
-            "a head of the matrix-core decode attention is far from the "
-            "reference");
       if (ratio >= worst_ratio) {
         worst_ratio = ratio;
         worst_error = max_error;
         worst_magnitude = magnitude;
       }
+    }
+    *error_out = worst_error;
+    *magnitude_out = worst_magnitude;
+    return worst_ratio;
+  };
+
+  const auto batched = Run(shape, q, gate, keys, values, context, start_pos,
+                           positions, start_pos + positions);
+
+  double worst_ratio = 0.0;
+  double worst_error = 0.0;
+  double worst_magnitude = 0.0;
+  for (std::uint32_t row = 0; row < positions; ++row) {
+    double error = 0.0;
+    double magnitude = 0.0;
+    const double ratio = worst_for_row(row, batched, row, &error, &magnitude);
+    if (!(ratio <= kTolerance))
+      Fail(
+          "a head of the matrix-core decode attention is far from the "
+          "reference");
+    if (ratio >= worst_ratio) {
+      worst_ratio = ratio;
+      worst_error = error;
+      worst_magnitude = magnitude;
     }
   }
 
@@ -204,8 +224,33 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
     const auto alone = Run(shape, q_row, gate_row, keys, values, context,
                            start_pos + row, 1, start_pos + row + 1);
     if (std::memcmp(alone.data(), &batched[row * attn_width],
-                    attn_width * sizeof(float)) != 0)
+                    attn_width * sizeof(float)) != 0) {
+      double alone_error = 0.0;
+      double alone_magnitude = 0.0;
+      const double alone_ratio =
+          worst_for_row(row, alone, 0, &alone_error, &alone_magnitude);
+      const float* got = &batched[row * attn_width];
+      std::size_t differing = 0;
+      double worst = 0.0;
+      std::size_t at = 0;
+      for (std::size_t i = 0; i < attn_width; ++i) {
+        if (std::memcmp(&alone[i], &got[i], sizeof(float)) != 0) {
+          if (differing == 0)
+            at = i;
+          ++differing;
+          worst = std::max(worst,
+                           std::fabs(static_cast<double>(alone[i]) - got[i]));
+        }
+      }
+      std::cerr << "row " << row << " pos " << (start_pos + row) << ": "
+                << differing << " of " << attn_width
+                << " elements differ, worst " << worst << " first at " << at
+                << " (head " << at / kHeadDim << " dim " << at % kHeadDim
+                << ") alone " << alone[at] << " batched " << got[at]
+                << " alone ratio " << alone_ratio << " error " << alone_error
+                << " of " << alone_magnitude << '\n';
       Fail("a verification row differs from the same position decoded alone");
+    }
   }
   std::cout << "WMMA decode attention " << heads << "/" << kv_heads
             << " heads, start " << start_pos << " rows " << positions

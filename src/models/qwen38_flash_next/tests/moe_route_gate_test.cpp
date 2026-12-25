@@ -228,14 +228,14 @@ bool CheckLoaderRefusal() {
   // A layer whose weights all have routes is accepted.
   if (!problem(GgmlType::kQ4_K, GgmlType::kQ4_K, GgmlType::kQ6_K).empty() ||
       !problem(GgmlType::kQ4_K, GgmlType::kQ4_K, GgmlType::kQ8_0).empty() ||
-      !problem(GgmlType::kQ8_0, GgmlType::kQ8_0, GgmlType::kQ5_1).empty()) {
+      !problem(GgmlType::kQ8_0, GgmlType::kQ8_0, GgmlType::kQ5_1).empty() ||
+      !problem(GgmlType::kQ6_K, GgmlType::kQ6_K, GgmlType::kQ6_K).empty()) {
     std::cout << "  a layer with a routed projection was refused\n";
     ok = false;
   }
   // A format the down projection takes is still refused for gate and up,
   // because their kernel computes both in one pass.
-  if (problem(GgmlType::kQ5_1, GgmlType::kQ5_1, GgmlType::kQ5_1).empty() ||
-      problem(GgmlType::kQ6_K, GgmlType::kQ6_K, GgmlType::kQ6_K).empty()) {
+  if (problem(GgmlType::kQ5_1, GgmlType::kQ5_1, GgmlType::kQ5_1).empty()) {
     std::cout << "  a layer with no gated projection was accepted\n";
     ok = false;
   }
@@ -256,9 +256,18 @@ bool CheckRowLimits() {
     ok = false;
   }
   if (gufo::hip::GatedRouteRows(GgmlType::kQ5_K) !=
-          std::size_t(MMVQ_MAX_BATCH_SIZE) ||
-      gufo::hip::GatedRouteRows(GgmlType::kQ8_0) !=
-          std::size_t(MMVQ_MAX_BATCH_SIZE)) {
+      std::size_t(MMVQ_MAX_ROUTED_BATCH)) {
+    std::cout << "  the Q5_K gated route is not the kernel's wide row limit\n";
+    ok = false;
+  }
+  if (gufo::hip::GatedRouteRows(GgmlType::kQ8_0) !=
+      std::size_t(MMVQ_MAX_Q8_0_GATED_BATCH)) {
+    std::cout << "  the Q8_0 gated route is not the kernel's grouped row "
+                 "limit\n";
+    ok = false;
+  }
+  if (gufo::hip::GatedRouteRows(GgmlType::kQ6_K) !=
+      std::size_t(MMVQ_MAX_BATCH_SIZE)) {
     std::cout << "  a narrow gated route is not the kernel's row limit\n";
     ok = false;
   }

@@ -10,17 +10,19 @@ namespace gufo::hip {
 
 /// Rows one gated routed projection takes per launch, by weight format.
 ///
-/// Q4_K shares each weight row across a group of rows; the other formats the
-/// projection accepts stop lower. Zero means the format has no gated kernel,
-/// which is also the per-token path: a layer whose gate or up weights are such
-/// a format cannot run at all.
+/// Q4_K and Q5_K share each weight row across a group of rows; Q8_0 groups a
+/// narrower run and Q6_K only the narrow row limit. Zero means the format has
+/// no gated kernel, which is also the per-token path: a layer whose gate or up
+/// weights are such a format cannot run at all.
 [[nodiscard]] constexpr std::size_t GatedRouteRows(
     core::GgmlType type) noexcept {
   switch (type) {
     case core::GgmlType::kQ4_K:
-      return 64;
     case core::GgmlType::kQ5_K:
+      return 64;
     case core::GgmlType::kQ8_0:
+      return 16;
+    case core::GgmlType::kQ6_K:
       return 8;
     default:
       return 0;
@@ -86,7 +88,7 @@ struct MoeRouteFormats {
 /// The loader asks this instead, so such a model is refused when it is opened.
 [[nodiscard]] inline std::string MoeRouteProblem(const MoeRouteFormats& w) {
   const char* const accepted =
-      "; the routed gate/up projections take Q4_K, Q5_K and Q8_0";
+      "; the routed gate/up projections take Q4_K, Q5_K, Q6_K and Q8_0";
   if (!GatedRouteSupported(w.gate)) {
     return "the routed gate weights are " +
            std::string(core::ToString(w.gate)) + accepted;

@@ -83,10 +83,13 @@ namespace {
 // this fails to compile rather than at a prefill.
 static_assert(GatedRouteRows(core::GgmlType::kQ4_K) == MMVQ_MAX_ROUTED_BATCH,
               "the Q4_K gated route is the kernel's wide row limit");
-static_assert(GatedRouteRows(core::GgmlType::kQ5_K) == MMVQ_MAX_BATCH_SIZE,
-              "the Q5_K gated route is the kernel's narrow row limit");
-static_assert(GatedRouteRows(core::GgmlType::kQ8_0) == MMVQ_MAX_BATCH_SIZE,
-              "the Q8_0 gated route is the kernel's narrow row limit");
+static_assert(GatedRouteRows(core::GgmlType::kQ5_K) == MMVQ_MAX_ROUTED_BATCH,
+              "the Q5_K gated route is the kernel's wide row limit");
+static_assert(GatedRouteRows(core::GgmlType::kQ8_0) ==
+                  MMVQ_MAX_Q8_0_GATED_BATCH,
+              "the Q8_0 gated route is the kernel's grouped row limit");
+static_assert(GatedRouteRows(core::GgmlType::kQ6_K) == MMVQ_MAX_BATCH_SIZE,
+              "the Q6_K gated route is the kernel's narrow row limit");
 
 /// True when the gate and up projections can share one activation buffer.
 [[nodiscard]] bool PairSharesOnePass(

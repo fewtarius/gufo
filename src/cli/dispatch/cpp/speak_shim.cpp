@@ -1,5 +1,6 @@
 #include <csignal>
 #include <cstdint>
+#include <iostream>
 #include <string>
 #include <string_view>
 
@@ -7,6 +8,7 @@
 #include "gufo/ext/registry.hpp"
 #include "gufo/ext/tts.hpp"
 #include "src/cli/cli_host.hpp"
+#include "src/cli/command_failure.hpp"
 
 namespace {
 
@@ -50,7 +52,7 @@ bool ProbeSpeak(GufoCliBytes model, void* context,
 }
 
 std::int32_t SpeakDriver(GufoCliBytes provider_id,
-                         const GufoCliSpeakRequest* request) noexcept {
+                         const GufoCliSpeakRequest* request) noexcept try {
   // ProbeSpeak registered the built-ins for this command; reuse that provider
   // set instead of registering every extension a second time.
   const auto* provider = gufo::ext::FindTtsProvider(View(provider_id));
@@ -85,4 +87,12 @@ std::int32_t SpeakDriver(GufoCliBytes provider_id,
   (void)std::signal(SIGINT, previous);
   gufo::cli::FlushOutput();
   return status;
+} catch (const std::exception& error) {
+  gufo::cli::FlushOutput();
+  std::cerr << "Error: " << gufo::cli::FailureMessage(error) << '\n';
+  return 1;
+} catch (...) {
+  gufo::cli::FlushOutput();
+  std::cerr << "Error: " << gufo::cli::kUnknownFailure << '\n';
+  return 1;
 }

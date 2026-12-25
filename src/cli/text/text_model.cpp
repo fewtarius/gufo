@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/cli/cli_host.hpp"
+#include "src/cli/command_failure.hpp"
 #include "src/cli/text/measure_run.hpp"
 #include "src/cli/text/text_engine.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
@@ -228,20 +229,22 @@ std::int32_t Prepare(Model* model, GufoCliBytes backend, bool driver,
 }
 
 std::int32_t Drive(Model* model) noexcept {
-  const auto& provider = *model->provider;
-  int code = 0;
-  if (const auto* bench = std::get_if<ext::TextBenchOptions>(&model->options)) {
-    code = provider.bench_driver(*bench, model->reader, model->load_start);
-  } else {
-    const auto driver = model->provider_options.command() == "chat"
-                            ? provider.chat_driver
-                            : provider.prompt_driver;
-    const platform::Utf8Console console;
-    code = driver(std::get<ext::TextPromptOptions>(model->options),
-                  *model->reader, model->load_start);
-  }
-  FlushOutput();
-  return code;
+  return GuardedExit([model] {
+    const auto& provider = *model->provider;
+    int code = 0;
+    if (const auto* bench =
+            std::get_if<ext::TextBenchOptions>(&model->options)) {
+      code = provider.bench_driver(*bench, model->reader, model->load_start);
+    } else {
+      const auto driver = model->provider_options.command() == "chat"
+                              ? provider.chat_driver
+                              : provider.prompt_driver;
+      const platform::Utf8Console console;
+      code = driver(std::get<ext::TextPromptOptions>(model->options),
+                    *model->reader, model->load_start);
+    }
+    return code;
+  });
 }
 
 bool HasEngine() noexcept {

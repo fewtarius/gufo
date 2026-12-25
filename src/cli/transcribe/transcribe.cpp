@@ -17,6 +17,7 @@
 #include "gufo/ext/options.hpp"
 #include "gufo/ext/registry.hpp"
 #include "src/cli/cli_host.hpp"
+#include "src/cli/command_failure.hpp"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/serving/api/audio_asr_result.hpp"
 #include "src/serving/audio/cpp/audio_buffer.hpp"
@@ -62,6 +63,15 @@ bool End(bool ok, const std::string& error, void* context, Result result) {
   return ok;
 }
 
+// A model's exception must not leave a `noexcept` shim and abort the process:
+// report it as the command's failure reason instead.
+template<typename Failure>
+auto Failed(void* context, Result result, Failure failure,
+            std::string_view message) {
+  Give(context, result, message);
+  return failure;
+}
+
 std::optional<std::string> LanguageOf(const GufoCliTranscribeOptions& options) {
   if (options.language.len == 0)
     return std::nullopt;
@@ -92,7 +102,7 @@ GufoCliTranscriber* Create(GufoCliRegistry* registry,
 std::int32_t Load(GufoCliTranscriber* transcriber, GufoCliBytes model,
                   GufoCliBytes mmproj, std::uint64_t capacity,
                   GufoCliTranscribeModel* loaded, void* context,
-                  Result result) noexcept {
+                  Result result) noexcept try {
   const auto fail = [&](std::int32_t code, std::string_view message) {
     Give(context, result, message);
     return code;
@@ -127,11 +137,15 @@ std::int32_t Load(GufoCliTranscriber* transcriber, GufoCliBytes model,
       .load_ms = std::chrono::duration<double, std::milli>(end - begin).count(),
   };
   return fail(0, {});
+} catch (const std::exception& error) {
+  return Failed(context, result, std::int32_t{1}, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, std::int32_t{1}, kUnknownFailure);
 }
 
 bool Run(GufoCliTranscriber* transcriber, GufoCliBytes file,
          const GufoCliTranscribeOptions* options, GufoCliTranscript* transcript,
-         void* context, Result result) noexcept {
+         void* context, Result result) noexcept try {
   const ext::TranscriptionRequest request{
       .wav = FileOf(file),
       .context = Native(options->context),
@@ -165,10 +179,14 @@ bool Run(GufoCliTranscriber* transcriber, GufoCliBytes file,
     };
   }
   return End(ok, error, context, result);
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 bool Facts(GufoCliTranscriber* transcriber, void* context,
-           Result result) noexcept {
+           Result result) noexcept try {
   // The transcript reports this count already.
   transcriber->result.generated_token_count.reset();
   auto facts = json::Value::object();
@@ -177,11 +195,15 @@ bool Facts(GufoCliTranscriber* transcriber, void* context,
                                                         &facts, &error);
   Give(context, result, ok ? facts.dump() : error);
   return ok;
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 bool LiveAudio(GufoCliTranscriber* transcriber, GufoCliBytes file,
                std::size_t* samples, std::uint32_t* rate, void* context,
-               Result result) noexcept {
+               Result result) noexcept try {
   std::string error;
   server::AudioBuffer decoded;
   if (!server::DecodeTranscriptionAudio(
@@ -193,11 +215,15 @@ bool LiveAudio(GufoCliTranscriber* transcriber, GufoCliBytes file,
   *samples = transcriber->pcm.size();
   *rate = transcriber->rate;
   return End(true, error, context, result);
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 bool LiveOpen(GufoCliTranscriber* transcriber,
               const GufoCliTranscribeOptions* options, void* context,
-              Result result) noexcept {
+              Result result) noexcept try {
   std::string error;
   transcriber->live = transcriber->runner->CreateLiveTranscription(
       ext::LiveTranscriptionOptions{
@@ -209,6 +235,10 @@ bool LiveOpen(GufoCliTranscriber* transcriber,
       },
       &error);
   return End(transcriber->live != nullptr, error, context, result);
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 ext::LiveTranscription::Text Listener(void* context, Result on_text) {
@@ -220,19 +250,27 @@ ext::LiveTranscription::Text Listener(void* context, Result on_text) {
 
 bool LivePush(GufoCliTranscriber* transcriber, std::size_t begin,
               std::size_t count, void* context, Result on_text,
-              Result result) noexcept {
+              Result result) noexcept try {
   std::string error;
   const bool ok = transcriber->live->Push(
       std::span<const float>(transcriber->pcm).subspan(begin, count),
       Listener(context, on_text), &error);
   return End(ok, error, context, result);
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 bool LiveFinish(GufoCliTranscriber* transcriber, void* context, Result on_text,
-                Result result) noexcept {
+                Result result) noexcept try {
   std::string error;
   const bool ok = transcriber->live->Finish(Listener(context, on_text), &error);
   return End(ok, error, context, result);
+} catch (const std::exception& error) {
+  return Failed(context, result, false, FailureMessage(error));
+} catch (...) {
+  return Failed(context, result, false, kUnknownFailure);
 }
 
 GufoCliBytes LiveText(GufoCliTranscriber* transcriber) noexcept {
@@ -264,8 +302,8 @@ void NativePath(GufoCliBytes path, void* context, Result result) noexcept {
 
 }  // namespace
 
-// A model's exception escapes as it escaped the command before: noexcept
-// turns it into std::terminate.
+// A model's exception is reported as the command's failure reason: it must not
+// leave the noexcept entry point and abort the process.
 const GufoCliTranscribeHost kTranscribeHost = {
     .create = Create,
     .load = Load,

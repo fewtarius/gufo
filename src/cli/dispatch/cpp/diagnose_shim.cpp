@@ -1,9 +1,11 @@
 #include <cstdint>
+#include <iostream>
 #include <string>
 #include <string_view>
 
 #include "gufo/cli.h"
 #include "src/cli/cli_host.hpp"
+#include "src/cli/command_failure.hpp"
 #include "src/cli/diagnose/diagnose.h"
 
 namespace {
@@ -12,10 +14,19 @@ GufoCliBytes Bytes(std::string_view text) {
   return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
 }
 
+// A diagnose failure that reached the shim: print it as the command does and
+// report the failure, so the Rust command exits 1.
+void DiagnoseFailed(void* context, GufoCliDiagnoseCollectResultFn result,
+                    std::string_view message) noexcept {
+  gufo::cli::FlushOutput();
+  std::cerr << "Error: " << message << '\n';
+  result(context, {}, 1);
+}
+
 }  // namespace
 
 void DiagnoseCollect(void* context, const GufoCliDiagnoseRequest* request,
-                     GufoCliDiagnoseCollectResultFn result) noexcept {
+                     GufoCliDiagnoseCollectResultFn result) noexcept try {
   if (request == nullptr || result == nullptr)
     return;
 
@@ -34,6 +45,10 @@ void DiagnoseCollect(void* context, const GufoCliDiagnoseRequest* request,
   gufo::cli::FlushOutput();
   // The result callback copies content before this string is destroyed.
   result(context, Bytes(content), status);
+} catch (const std::exception& error) {
+  DiagnoseFailed(context, result, gufo::cli::FailureMessage(error));
+} catch (...) {
+  DiagnoseFailed(context, result, gufo::cli::kUnknownFailure);
 }
 
 void DiagnoseMachine(GufoCliBytes section, bool json, void* context,

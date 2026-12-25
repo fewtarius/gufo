@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "src/cli/cli_host.hpp"
+#include "src/cli/command_failure.hpp"
 #include "src/ext/video.hpp"
 #include "src/ext/video_parameters/cpp/video_parameters.hpp"
 #include "src/platform/os/os_info.hpp"
@@ -148,7 +149,7 @@ std::filesystem::path DefaultH3SourceManifest() {
 }
 
 void VideoPreset(GufoCliBytes name, void* context,
-                 GufoCliVideoPresetResultFn result) noexcept {
+                 GufoCliVideoPresetResultFn result) noexcept try {
   std::string error;
   std::optional<ext::VideoParameters> preset;
   const auto* provider = Provider();
@@ -163,11 +164,17 @@ void VideoPreset(GufoCliBytes name, void* context,
   }
   const auto parameters = ext::LendVideoParameters(*preset);
   result(context, &parameters, {});
+} catch (const std::exception& error) {
+  FlushOutput();
+  result(context, nullptr, Bytes(FailureMessage(error)));
+} catch (...) {
+  FlushOutput();
+  result(context, nullptr, Bytes(kUnknownFailure));
 }
 
 void VideoDescribe(const GufoVideoParameters* parameters, std::uint64_t seed,
                    GufoCliBytes prompt_sha256, void* context,
-                   GufoCliVideoResultFn result) noexcept {
+                   GufoCliVideoResultFn result) noexcept try {
   const auto described = ext::ReadVideoParameters(*parameters);
   std::string text;
   const auto* provider = Provider();
@@ -182,14 +189,26 @@ void VideoDescribe(const GufoVideoParameters* parameters, std::uint64_t seed,
                : "{}";
   FlushOutput();
   result(context, valid ? 0 : 2, Bytes(text));
+} catch (const std::exception& error) {
+  FlushOutput();
+  result(context, 2, Bytes(FailureMessage(error)));
+} catch (...) {
+  FlushOutput();
+  result(context, 2, Bytes(kUnknownFailure));
 }
 
 void VideoGenerate(const GufoCliVideoRequest* request, void* context,
-                   GufoCliVideoResultFn result) noexcept {
+                   GufoCliVideoResultFn result) noexcept try {
   Generate(*request, [&](std::int32_t status, const std::string& text) {
     FlushOutput();
     result(context, status, Bytes(text));
   });
+} catch (const std::exception& error) {
+  FlushOutput();
+  result(context, 1, Bytes(FailureMessage(error)));
+} catch (...) {
+  FlushOutput();
+  result(context, 1, Bytes(kUnknownFailure));
 }
 
 }  // namespace gufo::cli

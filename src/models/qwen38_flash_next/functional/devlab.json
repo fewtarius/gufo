@@ -39,7 +39,55 @@
       "draft": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
       "draft_option": "--dflash-model",
       "mode": "dflash2",
-      "sampling": "qwen38"
+      "sampling": "qwen38",
+      "store": "flash-next-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen4exp",
+            "gpu-test-support"
+          ]
+        },
+        {
+          "labels": [
+            "core-gpu"
+          ],
+          "rules": [
+            "shared-infrastructure",
+            "shared-text",
+            "text-serving",
+            "text-optional-features",
+            "unmapped-conservative-fallback",
+            "core-gpu-tests",
+            "gpu-test-support"
+          ]
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu"
+          ],
+          "rules": [
+            "private-flash-next",
+            "shared-qwen",
+            "gpu-test-support"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     }
   },
   "rules": [
@@ -47,8 +95,7 @@
       "id": "private-flash-next",
       "priority": 20,
       "paths": [
-        "src/models/qwen38_flash_next/**",
-        "tests/models/qwen38_flash_next/**"
+        "src/models/qwen38_flash_next/**"
       ],
       "owners": [
         "flash-next-q4"

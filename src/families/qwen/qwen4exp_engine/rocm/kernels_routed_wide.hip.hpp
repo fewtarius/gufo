@@ -32,7 +32,7 @@ bool RoutedF16GemmQ8Wide(const void* w, const __half* x,
   const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
   hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ8_0, kBM, kBN, kBK>),
                      grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds,
-                     rows_in, rows_out, swiglu_gate, out, out_half, m, k);
+                     rows_in, rows_out, swiglu_gate, out, out_half, m, k, k);
   return true;
 }
 
@@ -61,12 +61,14 @@ bool LaunchRoutedGatedF16(const void* gate, const void* up, WeightType type,
     case WeightType::kQ4_K:
       hipLaunchKernelGGL((RoutedPairF16Kernel<WeightType::kQ4_K, BN>), grid,
                          dim3(kThreads), 0, stream, gate, up, x, tiles,
-                         pad_bounds, rows_in, rows_out, out, m, k, out_scale);
+                         pad_bounds, rows_in, rows_out, out, m, k, k,
+                         out_scale);
       return true;
     case WeightType::kQ5_K:
       hipLaunchKernelGGL((RoutedPairF16Kernel<WeightType::kQ5_K, BN>), grid,
                          dim3(kThreads), 0, stream, gate, up, x, tiles,
-                         pad_bounds, rows_in, rows_out, out, m, k, out_scale);
+                         pad_bounds, rows_in, rows_out, out, m, k, k,
+                         out_scale);
       return true;
     default:
       return false;

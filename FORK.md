@@ -133,11 +133,10 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 
 | File | Why |
 |---|---|
-| `src/runtime/constraint/json_constraint.{hpp,cpp}` | The native tool-call dialect, and a `qwen_like` generalization that a Qwen-family artifact can select. The tool syntax whose arguments are one JSON object after a delimited name needs no closing marker; upstream's own gufo#2141 (`cea9eab`) landed in v0.44.0. |
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
-| `src/cli/main.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
+| `src/cli/command_failure.hpp`, `src/cli/text/text_model.cpp`, `src/cli/transcribe/transcribe.cpp`, `src/cli/video/video.cpp`, `src/cli/dispatch/cpp/{speak,diagnose}_shim.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception, on stderr or as the command's failure reason, and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
+| `src/cli/diagnose/diagnose.cpp`, `src/cli/dispatch/src/machine.rs` | `GUFO_SUPPORTED_HIP_ARCHITECTURES` admits the RDNA 3 `gfx11xx` and `gfx12xx` parts beside the RDNA 3.5 APUs, so the inventory reports them as supported and the check names the set it accepts. |
 | `src/serving/text/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. `--cache-ram-bytes` itself is parsed by the Rust command line in `src/cli/dispatch`. |
-| `src/serving/api/openai_chat.cpp` | The Laguna parser reaches the model's scanner through the dialect contract instead of naming the model. |
 | `src/models/qwen/hip/dflash.hpp`, `src/models/qwen/hip/dflash/{executor.cpp,model.cpp}` | Device-side target-context injection, a rewind of the injected frontier, a persistent snapshot of that frontier, and a creation overload for a target that is not a `QwenGpuModel`. |
 | `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 weight loading. The Laguna drafter is a v1 model. |
 | `src/families/qwen/kernels/dflash_kernels.{hpp,hip}` | The v1 attention gate and the per-tap RMSNorm. |
@@ -159,16 +158,41 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `src/runtime/hip/component_cache_resources.cpp` | Reports the device heap the transfer lanes take, which a server with a handful of sessions was paying for all 64 of them. |
 | `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
 | `src/platform/npu/CMakeLists.txt` | A GPU-only tree (no XRT under `AUTO`, or `GUFO_ENABLE_NPU=OFF`) builds no backend module to load, and probing reports no device. |
-| `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, the Laguna tests, and the link fixes below. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` links `gufo_logging`, because the runtime diagnostic above lives in that library. `gufo_diagnostics` carries `src/cli/extension_diagnostics.cpp` and links `gufo_ext_runtime`, because `src/cli/diagnose/diagnose.cpp` calls it and every target that links the diagnostics library needs the symbols. |
-| `cmake/Checks.cmake` | Fully generated from the model manifests: the fork's Laguna suites and the Qwen3.6 docs and tests come from `src/models/laguna/extension.json` and `src/models/qwen/extension.json`. The `BEGIN/END GENERATED` blocks are the only fork-visible part; do not hand-edit them. |
+| `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, and the link fixes below. A model's own suites register in its own `tests/CMakeLists.txt`. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` links `gufo_logging`, because the runtime diagnostic above lives in that library. `gufo_diagnostics` carries `src/cli/extension_diagnostics.cpp` and links `gufo_ext_runtime`, because `src/cli/diagnose/diagnose.cpp` calls it and every target that links the diagnostics library needs the symbols. |
 | `cmake/GufoNpuDesigns.cmake` | `find_program` also looks in `<GUFO_XRT_INCLUDE_DIR>/../bin` for `xclbinutil`, which aiecc runs as its last step. A Linux XRT install keeps it out of `PATH`, so the design build failed on any host configured without XRT's bin directory exported. |
 | `cmake/GufoExtensionDiscovery.cmake`, `tests/extensions/discovery_test.py` | A lock-mode selection excludes an extension whose manifest leaves out the platform, as discovery does, instead of failing the configure: `extensions.lock` names `laguna`, which is Linux-only, and the Windows release package builds from the lock. An explicit `-DGUFO_EXTENSIONS=` selection still refuses one. |
 | `tools/ci/source-layout.json` | The duplicate names the fork's own files share with upstream's (`profile.hpp`, `ledger.*`, `adapter.hpp`, ...) and the size caps for the fork-edited sources that sit above the limit. |
 | `tests/runtime/cache/CMakeLists.txt`, `tests/runtime/cache/transfer_pool_test.cpp`, `tests/runtime/cache/backing_test.cpp`, `tests/runtime/cache/fake_hip/hip/hip_runtime.h` | The pool creates its lanes and slots on first lease, so the suites count native handles at the point they must exist rather than straight after construction, and inject each native creation failure across the leases that bring a pair into being. `backing_test` warms a pool before it injects a stream-allocation failure, because the driver's own allocations during the first lease would otherwise take the injection. The suite compiles `component_cache_resources.cpp` directly, so it names `gufo_logging` itself. |
 | `src/models/deepseek41flash/{runner.cpp,tool_calls.cpp}`, `kernels/rocm/mmq/{common.hip.hpp,ds41_ggml_stubs.h,vendors/hip.h}`, `dspark_sampler.hpp` | Compiler-warning and diagnostics fixes: `static inline` helpers in the vendored headers, the `logprobs` and `terminal_logprobs` defaults in the runner's stop paths, and the tool-dialect hooks. |
-| `tests/models/qwen27b/{CMakeLists.txt,serving_test.cpp}` | The serving test drives the Qwen model directly, so it links `gufo_qwen_hip` and `gufo_qwen_vision`, and follows the serving API drift. |
-| `tests/models/qwen27b/sampling_test.hip` | Unchanged: the rollout test that caught the sampling race above. |
+| `src/models/qwen/tests/qwen27b/CMakeLists.txt` | The serving test drives the Qwen model directly, so it links `gufo_qwen_hip` and `gufo_qwen_vision`, and follows the serving API drift. |
 | `extensions.lock` | Adds `laguna` to upstream's shipped selection. Every other entry is upstream's. |
+
+### What the v0.45.0 merge needed
+
+v0.45.0 moved the command line into Rust (`src/cli/dispatch`), the HTTP routes
+and the media services with them. `src/cli/main.cpp` is gone, and with it the
+fork's exception guard: the `noexcept` shims the Rust command line calls are
+now `src/cli/dispatch/cpp/*.cpp` and the C++ entry points they call
+(`src/cli/text/text_model.cpp`, `src/cli/transcribe/transcribe.cpp`,
+`src/cli/video/video.cpp`). The guard moved there, sharing
+`src/cli/command_failure.hpp`. A command that throws is reported and exits 1
+rather than terminating.
+
+The Laguna parser reaches the model's scanner through the dialect contract
+upstream now publishes (`ToolDialectId`, `FindToolDialect`, the scan offsets),
+so the fork's `src/serving/api/openai_chat.cpp` edit and its `qwen_like`
+generalization in `src/runtime/constraint/json_constraint.*` are gone: the
+fork and upstream are identical in both places.
+
+Model tests moved from `tests/models/<model>/` to
+`src/models/<model>/tests/`, and `cmake/Checks.cmake` is replaced by
+`gufo_add_test` in each directory, so the fork no longer generates test lists
+into a shared file. The fork's suites live in `src/models/laguna/tests/`.
+Qwen27b's serving test now sits at `src/models/qwen/tests/qwen27b/`.
+
+The fork's GPU support set reaches the new Rust command line:
+`src/cli/diagnose/diagnose.cpp` reports a `gfx11xx`/`gfx12xx` part as
+supported and `src/cli/dispatch/src/machine.rs` names the accepted set.
 
 ### What the v0.44.0 merge needed
 

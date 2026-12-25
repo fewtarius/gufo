@@ -122,15 +122,19 @@ public:
   ~ComponentTextCache();
   // Tests only. While one is alive, caches constructed on its thread wait at
   // most `other_cap` for another conversation's disk writes that read the
-  // slot an acquire takes, in place of 1.5 s: a test write may take longer
-  // than that on a loaded host.
+  // slot an acquire takes, in place of 1.5 s, and at most `own_cap`, when
+  // given, for writes of a prefix of the prompt, in place of 5 s: a test
+  // write may take longer than that on a loaded host or a slow disk.
   class WriteWaitTesting {
   public:
-    explicit WriteWaitTesting(std::chrono::milliseconds other_cap);
+    explicit WriteWaitTesting(
+        std::chrono::milliseconds other_cap,
+        std::optional<std::chrono::milliseconds> own_cap = std::nullopt);
     ~WriteWaitTesting();
     WriteWaitTesting(const WriteWaitTesting&) = delete;
     WriteWaitTesting& operator=(const WriteWaitTesting&) = delete;
     std::chrono::milliseconds other_cap;
+    std::optional<std::chrono::milliseconds> own_cap;
 
   private:
     const WriteWaitTesting* previous_;
@@ -245,6 +249,9 @@ public:
   // `reserve` replaces the host reserve when given: TextRunnerPool::Idle
   // passes the headroom the load left less the loss margin, or a streamed
   // model's expert-cache floor.
+  // Also returns the pages idle sessions map past their live frontiers to
+  // the session page pool when that is short and cannot refill (#2351);
+  // those are not in the result.
   std::size_t RelieveHostPressure(
       const ext::HostMemorySample& sample,
       std::optional<std::uint64_t> reserve = std::nullopt);
@@ -267,6 +274,11 @@ public:
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const ContinuationToken> prompt,
       const TextPromptContext* context, std::uint64_t checkpoint_id = 0) const;
+  // The disk writer's counters; none without a disk cache. `pending` counts
+  // each queued or active write until its completion has run and its job,
+  // with what it charged, is released.
+  [[nodiscard]] std::optional<cache::PersistenceQueueStats> PersistenceStats()
+      const;
   // When the checkpoint Acquire would select for `prompt` is only on disk,
   // starts reading its files into the page cache on a worker and returns a
   // flag set when that finishes. Null when there is nothing to read, when

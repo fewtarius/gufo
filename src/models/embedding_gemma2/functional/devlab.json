@@ -22,7 +22,22 @@
       "title": "EmbeddingGemma 2",
       "category": "embedding",
       "asset": "embedding",
-      "service": "embedding"
+      "service": "embedding",
+      "store": "embeddinggemma-2",
+      "ctest": [
+        {
+          "labels": [
+            "embedding-gemma2-gpu"
+          ],
+          "rules": [
+            "embedding",
+            "gpu-test-support"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "embedding-gemma2-npu": {
       "title": "EmbeddingGemma 2 NPU",
@@ -38,13 +53,13 @@
       "priority": 20,
       "paths": [
         "src/models/embedding_gemma2/**",
-        "tests/models/embedding_gemma2/**",
         "tests/fixtures/embedding_gemma2/**",
         "tools/models/embedding_gemma2/**",
         "src/serving/*/embedding*",
         "src/protocol/embedding_request/**",
-        "src/cli/embedding*",
-        "tests/functional/embedding*"
+        "src/cli/dispatch/src/serve/embedding*",
+        "tests/functional/embedding*",
+        "src/ext/embeddings.hpp"
       ],
       "owners": [
         "embedding",

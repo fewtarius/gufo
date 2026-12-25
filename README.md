@@ -5,23 +5,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Upstream release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=upstream&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="https://github.com/fewtarius/gufo/releases/latest"><img alt="Fork release" src="https://img.shields.io/github/v/release/fewtarius/gufo?label=fork&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffewtarius%2Fgufo%2Fstable%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
 </p>
-
-This is the `fewtarius/gufo` fork, which carries the Laguna S 2.1 and
-Qwen3.6 35B-A3B model families alongside the upstream model set.
-Development happens on `unstable`; `stable` is the default branch and what
-ships. Upstream [gufo-org/gufo](https://github.com/gufo-org/gufo) is tracked
-through the `upstream` remote, and its releases set the version this fork
-follows. See [FORK.md](FORK.md) for the fork's scope, what it adds, and how to
-keep up with upstream.
-
-Each fork tag publishes the source archives, a portable Linux package and the
-Windows ZIP on the
-[fork's releases](https://github.com/fewtarius/gufo/releases).
 
 <p align="center">
   <a href="https://gufo.blog/blog"><img alt="Blog" src="https://img.shields.io/badge/blog-gufo.blog-2f5d3a?logo=rss&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
@@ -68,22 +56,22 @@ beside it; the table below gives each model's peak memory.
 | Model | Class | Memory | What it does | Weights license |
 | --- | --- | ---: | --- | --- |
 | [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Frontier | 123 GiB | Text and images, experts streamed from SSD | MIT |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 91-96 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 61-70 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
+| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 86-91 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 60-70 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
 | [Laguna S 2.1](docs/models/laguna.md) | Large MoE | Not measured | Text, fork-only | Not publicly released |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 35-38 GiB | Text and images | Apache 2.0 |
-| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 35-39 GiB | Text and images | Apache 2.0 |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 32-34 GiB | Text and images | Apache 2.0 |
+| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 36-39 GiB | Text and images | Apache 2.0 |
+| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 36-40 GiB | Text and images | Apache 2.0 |
+| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 31-32 GiB | Text and images | Apache 2.0 |
 | [Qwen3.6 35B-A3B](docs/models/qwen3.6-35b-a3b.md) | Medium MoE | 29-30 GiB | Text, fork-only | Apache 2.0 |
 | [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embedding | 1.1 GiB | Embeddings for text, images, audio and video | Apache 2.0 |
 | [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking | 3.0 GiB | Reranking search results | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 5.1 GiB | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 6.5 GiB | Text to speech and voice cloning | Apache 2.0 |
+| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 7.1 GiB | Speech to text | Apache 2.0 |
+| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 7.9 GiB | Text to speech and voice cloning | Apache 2.0 |
 | Work in progress | Decision | | Typed answers about text and media | |
 | [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image | 30-35 GiB | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
 | [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Image | 30-35 GiB | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video | Not measured | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
-| [YuE2 3B](docs/models/yue2.md) | Music | Not measured | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
+| [MiniMax H3](docs/models/minimax-h3.md) | Video | 45-51 GiB | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
+| [YuE2 3B](docs/models/yue2.md) | Music | 13 GiB | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
 | Work in progress | 3D | | 3D objects from text or images | |
 <!-- END GENERATED README MODELS -->
 
@@ -127,20 +115,16 @@ gufo() {
 }
 ```
 
-Download the model and its DFlash2 draft model, about 37 GB; Gufo checks every
-file:
+Serve the model. The first start downloads it with its DFlash2 draft model and
+image projector, about 37 GB, and checks every file:
 
 ```sh
-gufo model install qwen4-35b-a3b-q4
+gufo serve llm --model qwen4-35b-a3b-q4 --served-model-name qwen
 ```
 
-Serve the model, then ask it something from another terminal:
+Then ask it something from another terminal:
 
 ```sh
-gufo serve llm --model qwen4-35b-a3b-q4 --served-model-name qwen \
-  --speculative dflash2 \
-  --dflash-model /models/qwen4-35b-a3b-q4/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
-
 curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model": "qwen", "messages": [{"role": "user", "content": "Say something"}]}'
 ```
@@ -155,9 +139,8 @@ or Arch Linux package, Nix, a source build or Windows, see
 
 ## Documentation
 
-The documentation for this fork is in [`docs/`](docs/README.md), and it
-describes the code in this repository. [gufo.blog/docs](https://gufo.blog/docs)
-publishes upstream's documentation and does not cover the fork's models.
+The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
+per release, and in [`docs/`](docs/README.md) for the development version.
 
 - **Get started:** [install](docs/install/README.md), [models](docs/models/README.md),
   [command line](docs/cli/README.md), [server API](docs/server/README.md).
@@ -168,9 +151,8 @@ publishes upstream's documentation and does not cover the fork's models.
   [writing an extension](docs/writing-extensions.md),
   [extension API](docs/extension-api.md).
 
-The [changelog](CHANGELOG.md) lists upstream's changes for the release this
-fork follows; the [fork's releases](https://github.com/fewtarius/gufo/releases)
-carry the fork's own commits and artifacts.
+The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
+list what changed.
 
 ## Principles
 

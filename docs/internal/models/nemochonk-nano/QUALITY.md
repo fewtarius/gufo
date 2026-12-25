@@ -46,6 +46,16 @@ Pillow moves the rows of a 420 × 300 pattern by 10% rel L2. Over HTTP, the
 model reads shapes, colors and text in the test images; greedy answers are
 the same with and without MTP, and a second turn reuses the image prefix.
 
+## Streamed experts
+
+As of December 20, 2026, the oracle's 3,200-token dump with streamed experts
+is identical (md5) for an 8 GB and a 27 GB expert cache and for 333- and
+4,096-row passes. It equals a resident dump with the scale fold off. Against
+the default resident dump it measures mean KL 3.7e-4 and 98.9% top-1
+agreement, below the 4.26e-4 that production measures against the near-F32
+reference. With every expert cached, 512 streamed decode steps equal
+resident ones bit for bit.
+
 ## Invariants
 
 These hold for every change and are rechecked before each commit:
@@ -57,9 +67,28 @@ These hold for every change and are rechecked before each commit:
   greedily at depth 3 after 8,000- and 30,000-token prompts: MTP output equals
   AR output, and the drafts after one 32,768-row pass equal the drafts after
   512-row passes.
+- **Batched equals alone.** `nemochonk_nano_batch_check` decodes 2 to 16
+  sessions together, one token a pass and with drafts, and compares each
+  session with its own run bit for bit.
+- **Screened equals whole.** Tokens picked from the screened output head and
+  their logits equal the whole head's in `nemochonk_nano_spec_check`. The
+  screen's bound is a probability: a row that reaches the maximum is missed
+  with a chance of at most 2^-50.
 - **Cache restore.** `nemochonk_nano_cache_test` restores snapshots, in-pass
   checkpoints and prefix reuse and compares each continuation with an
   uncached run bit for bit.
+
+## Benchmark runs
+
+The Strix Halo tables in [BENCHMARKS.md](BENCHMARKS.md) come from one
+`tools/bench/bench-model.py` run on December 24, 2026: Gufo `722812fb`
+(binary SHA-256 `2493722d`), Unsloth revision `25d0e957`, `performance`
+platform profile, GPU at 38 to 41 °C at the start of each table. On the mixed
+text, greedy MTP output equals AR output at all 11 depths; every multi-user
+completion, on both texts, equals its one-user AR reference. At depth 0 and with one user the MTP rates
+differ (85.1 and 92.4 tok/s, mixed text) because the two prompts are cut
+differently and get different answers: 69 and 74 of the 128 tokens were
+accepted drafts. AR measures 52.4 and 52.5 tok/s there.
 
 ## Reproduce
 

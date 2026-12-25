@@ -10,14 +10,13 @@
 #include <variant>
 
 #include "gufo/ext/registry.hpp"
-#include "src/serving/audio/speech_serve_launch.hpp"
-#include "src/serving/decision/decision_serve_launch.hpp"
-#include "src/serving/embed/embedding_serve_launch.hpp"
-#include "src/serving/embed/rerank_serve_launch.hpp"
+#include "src/serving/audio/cpp/speech_serve_launch.hpp"
+#include "src/serving/decision/cpp/decision_serve_launch.hpp"
+#include "src/serving/embed/cpp/embed_serve_launch.hpp"
 #include "src/serving/launch/serve_config.hpp"
-#include "src/serving/media/media_serve_launch.hpp"
-#include "src/serving/text/text_serve_launch.hpp"
-#include "src/serving/vision/image_serve_launch.hpp"
+#include "src/serving/media/media_service/cpp/media_serve_launch.hpp"
+#include "src/serving/text/launch/cpp/text_serve_launch.hpp"
+#include "src/serving/vision/image_service/cpp/image_serve_launch.hpp"
 #include "src/serving/vision/video_serve_launch.hpp"
 
 namespace gufo::server {
@@ -31,6 +30,8 @@ struct ServeConfig {
   ServeServerConfig server;
   ServeProviderOptions provider_options;
   ServeModalityConfig modality;
+  /// Only check the configuration, before its model is downloaded.
+  std::optional<ServeModelCheck> check_only;
 };
 
 /// Makes stdout and stderr unbuffered and installs the handlers that name a
@@ -42,6 +43,9 @@ void PrepareServeProcess();
 /// written to stderr as `Error: ...`; exit status 2 is a usage error, 1 a load
 /// or start failure, and 75 a lost GPU device. `registry` holds the built-in
 /// and installed extensions.
+///
+/// With `check_only`, returns status 0 or the first error that needs no model
+/// file, without touching the GPU or opening a listener.
 ServeResult RunServer(const ext::Registry& registry, ServeConfig config);
 
 }  // namespace gufo::server

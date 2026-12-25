@@ -90,6 +90,13 @@ fn text_tp_options_reach_the_config() {
 }
 
 #[test]
+fn cache_events_is_an_off_by_default_flag() {
+    let parse = |argv: &[&str]| text::parse(&args(argv), &[], &float).unwrap().unwrap().2;
+    assert!(!parse(&["-m", "a.gguf"]).cache_events);
+    assert!(parse(&["-m", "a.gguf", "--cache-events"]).cache_events);
+}
+
+#[test]
 fn cache_disk_max_age_takes_a_unit() {
     let max_age = |value: &str| {
         let (_, _, config) =
@@ -204,4 +211,36 @@ fn overview_lists_every_modality() {
     assert!(text.contains("\n  embedding          Serve EmbeddingGemma 2"), "{text}");
     assert!(text.contains("\n  frame-postprocess  Serve upscaling"), "{text}");
     assert!(text.contains("-h, --help"), "{text}");
+}
+
+#[test]
+fn the_environment_gives_the_host_and_port_the_command_line_leaves_out() {
+    let resolved = |server: &Server, host: Option<&str>, port: Option<&str>| {
+        let server = server.resolved(|name| {
+            let value = if name == "HOST" { host } else { port };
+            value.map(|value| value.as_bytes().to_vec())
+        });
+        (server.host, server.port)
+    };
+    let unset = Server::default();
+    assert_eq!(resolved(&unset, None, None), (None, None));
+    assert_eq!(resolved(&unset, Some(""), Some("")), (None, None));
+    assert_eq!(resolved(&unset, Some("::1"), Some("81")), (Some(b"::1".to_vec()), Some(81)));
+    let given = Server { host: Some(b"h".to_vec()), port: Some(7), ..Server::default() };
+    assert_eq!(resolved(&given, Some("::1"), Some("81")), (Some(b"h".to_vec()), Some(7)));
+    for (text, port) in [
+        ("0", Some(0)),
+        ("-5", Some(-5)),
+        ("0080", Some(80)),
+        ("2147483648", Some(i32::MAX)),
+        ("99999999999999999999", Some(i32::MAX)),
+        ("-3000000000", Some(i32::MIN)),
+        ("8080abc", None),
+        ("+80", None),
+        (" 80", None),
+        ("-", None),
+        ("--5", None),
+    ] {
+        assert_eq!(resolved(&unset, None, Some(text)).1, port, "{text}");
+    }
 }

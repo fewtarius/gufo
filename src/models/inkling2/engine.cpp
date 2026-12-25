@@ -56,6 +56,39 @@ constexpr int kConvOffK = 0, kConvOffV = 1024, kConvOffAttn = 2048,
               kConvOffFfn = 2048 + 2304;
 constexpr int kLogitChunk = 64;
 
+/// The drafter's prefill injection GEMMs (Drafter::PrefillGemm) on
+/// fs::GemmDenseK: 128-row work items, 64 for a Q8_0 matrix of a K that
+/// GemmDense's 128-row kernel does not take (the Q8_0 fc's 9216). Begin
+/// builds the items of a chunk; `items` holds two lists of `slots` slots.
+class DenseInjectGemm final : public Drafter::PrefillGemm {
+public:
+  DenseInjectGemm(int* items, int slots) : items_(items), slots_(slots) {}
+  [[nodiscard]] static std::size_t ItemInts(int slots) {
+    return 2 * (1 + 3 * static_cast<std::size_t>(slots));
+  }
+  void Begin(hipStream_t s, int rows) override {
+    it128_ = fs::DenseItemsOf(s, rows, 128, items_, slots_);
+    rows_ = rows;
+    have64_ = false;
+  }
+  void Gemm(hipStream_t s, int type, const void* w, int m, int k,
+            const _Float16* x, float* y) override {
+    const bool narrow = type == kk::kTQ8_0 && k != 2304 && k != 3072;
+    if (narrow && !have64_) {
+      it64_ = fs::DenseItemsOf(s, rows_, 64, items_ + 1 + 3 * slots_, slots_);
+      have64_ = true;
+    }
+    fs::GemmDenseK(s, type, w, m, k, x, y, narrow ? it64_ : it128_);
+  }
+
+private:
+  int* items_;
+  int slots_;
+  int rows_ = 0;
+  bool have64_ = false;
+  fs::GemmItems it128_{}, it64_{};
+};
+
 }  // namespace
 
 std::shared_mutex& CaptureGate() {
@@ -221,6 +254,7 @@ struct Engine::Impl {
   // [4][2304] (decode steps: d_feat, F32; prefill ubatches: p_feat16, F16, the
   // dense injection GEMMs' input).
   std::unique_ptr<Drafter> dsp;
+  std::unique_ptr<Drafter::PrefillGemm> draft_gemm;  // dsp's prefill GEMMs
   float* d_feat = nullptr;
   // First row of the prefill ubatch the drafter reads (Engine::Forward): its
   // features are captured and injected from there (T: none). p_feat16 row 0
@@ -235,7 +269,7 @@ struct Engine::Impl {
   void CaptureFeatureP(hipStream_t st, const float* src, int rows, int f) {
     fs::CvtF16Rows(st, src, rows, kEmbd,
                    p_feat16 + static_cast<std::size_t>(f) * kEmbd,
-                   static_cast<int>(Drafter::kFeatureFloats));
+                   static_cast<int>(kDraftFeatureFloats));
   }
   static int FeatureIndex(int slot_idx) {
     return slot_idx == 5 ? 0 : slot_idx == 29 ? 1 : slot_idx == 47 ? 2 : -1;
@@ -262,8 +296,8 @@ struct Engine::Impl {
   void CaptureFeature(hipStream_t st, const float* src, int rows, int f,
                       float* dst) {
     Check(hipMemcpy2DAsync(dst + static_cast<std::size_t>(f) * kEmbd,
-                           Drafter::kFeatureFloats * 4, src, kEmbd * 4,
-                           kEmbd * 4, static_cast<std::size_t>(rows),
+                           kDraftFeatureFloats * 4, src, kEmbd * 4, kEmbd * 4,
+                           static_cast<std::size_t>(rows),
                            hipMemcpyDeviceToDevice, st),
           "feature copy");
   }
@@ -519,10 +553,9 @@ struct Engine::Impl {
   }
   /// Bytes of the drafter features captured in the running ubatch.
   std::size_t FeatureBytes() const {
-    return dsp && draft_from < T
-               ? static_cast<std::size_t>(T - draft_from) *
-                     Drafter::kFeatureFloats * sizeof(_Float16)
-               : 0;
+    return dsp && draft_from < T ? static_cast<std::size_t>(T - draft_from) *
+                                       kDraftFeatureFloats * sizeof(_Float16)
+                                 : 0;
   }
   void* PrefillFeatures() const { return p_feat16; }
   void Spill() {
@@ -539,7 +572,7 @@ struct Engine::Impl {
       if (p_feat_spill == nullptr) {
         const std::shared_lock<std::shared_mutex> gate(CaptureGate());
         p_feat_spill =
-            NewBuf(static_cast<std::size_t>(U) * Drafter::kFeatureFloats);
+            NewBuf(static_cast<std::size_t>(U) * kDraftFeatureFloats);
       }
       Check(hipMemcpyAsync(p_feat_spill, PrefillFeatures(), fb,
                            hipMemcpyDeviceToDevice, s),
@@ -901,7 +934,7 @@ struct Engine::Impl {
     d_step = NewInts(3 * B);  // tokens [B], positions [B], row in session [B]
     d_vcap =
         NewBuf(static_cast<std::size_t>(48) * kConvChannels * fs::kVerifyRows);
-    d_feat = NewBuf(B * Drafter::kFeatureFloats);
+    d_feat = NewBuf(B * kDraftFeatureFloats);
     d_amax_ws = NewBuf(B * 64 * 2);
     d_amax = NewInts(B);
     Check(hipHostMalloc(reinterpret_cast<void**>(&h_amax), B * sizeof(int)),
@@ -2603,11 +2636,11 @@ struct Engine::Impl {
     if (dsp) {
       Drafter::Rows rows[kMaxB];
       for (int b = 0; b < n; ++b)
-        rows[b] = {.st = &sess[b]->draft_,
-                   .feats = d_feat + static_cast<std::size_t>(b) *
-                                         Drafter::kFeatureFloats,
-                   .pos0 = sess[b]->pos_,
-                   .n = 1};
+        rows[b] = {
+            .st = &sess[b]->draft_,
+            .feats = d_feat + static_cast<std::size_t>(b) * kDraftFeatureFloats,
+            .pos0 = sess[b]->pos_,
+            .n = 1};
       dsp->InjectRows(ds, std::span<const Drafter::Rows>(rows, n));
     }
     Check(hipStreamSynchronize(ds), "decode sync");
@@ -2777,7 +2810,7 @@ struct Engine::Impl {
                            d_vcap, keep[g], row0[g]);
       rows[g] = {.st = &ss[g]->draft_,
                  .feats = d_feat + static_cast<std::size_t>(row0[g]) *
-                                       Drafter::kFeatureFloats,
+                                       kDraftFeatureFloats,
                  .pos0 = ss[g]->pos_,
                  .n = keep[g]};
     }
@@ -2956,8 +2989,8 @@ struct Engine::Impl {
       for (const auto& [a, b] : draft_ranges)
         dsp->InjectPrefill16(
             s, ss.draft_,
-            p_feat16 + static_cast<std::size_t>(a - draft_from) *
-                           Drafter::kFeatureFloats,
+            p_feat16 +
+                static_cast<std::size_t>(a - draft_from) * kDraftFeatureFloats,
             static_cast<std::size_t>(pos0 + a), b - a);
       if (!last_ubatch && !sink && !has_cps)
         return;
@@ -3649,20 +3682,36 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   t.token_embd_norm = I.DF(w.token_embd_norm);
   t.output = I.D(w.output);
   t.vocab = static_cast<int>(w.config.n_vocab_text);
-  t.eps = w.config.rms_eps;
   t.softcap = w.config.logit_softcap;
   auto d = Drafter::Open(path, t, error);
   if (!d)
     return false;
+  // the engine captures the inputs of visits 5, 23 and 41 and the final
+  // normed output, and sizes its rings and batches for this shape
+  if (d->feature_floats() != kDraftFeatureFloats ||
+      d->target_layers() != std::vector<std::uint32_t>{5, 23, 41, 48} ||
+      d->max_draft() != kDraftMax || d->max_sessions() != kDraftSessions ||
+      d->window() != kDraftWindow || d->kv_width() != 1024) {
+    if (error)
+      *error =
+          "DFlash2 draft " + path +
+          ": not an Inkling 2 Mini drafter (Inkling-2-Mini-DFlash2-*.gguf)";
+    return false;
+  }
   {
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
     // F16 features and the dense injection's scratch
     if (I.p_feat16 == nullptr)
       I.p_feat16 = reinterpret_cast<_Float16*>(I.NewBuf(
-          static_cast<std::size_t>(ubatch_) * Drafter::kFeatureFloats / 2));
+          static_cast<std::size_t>(ubatch_) * kDraftFeatureFloats / 2));
+    const int pf_rows = std::min(static_cast<int>(ubatch_), 1024);
+    const int slots = pf_rows / 64 + 1;
+    I.draft_gemm = std::make_unique<DenseInjectGemm>(
+        reinterpret_cast<int*>(I.NewBuf(DenseInjectGemm::ItemInts(slots))),
+        slots);
     d->SetPrefillScratch(
-        I.NewBuf(Drafter::PrefillScratchFloats(static_cast<int>(ubatch_))),
-        static_cast<int>(ubatch_));
+        I.NewBuf(d->PrefillScratchFloats(static_cast<int>(ubatch_))),
+        static_cast<int>(ubatch_), I.draft_gemm.get());
     if (I.cp_draft_f == nullptr)
       I.cp_draft_f = I.NewBuf(kMaxPassCheckpoints * kEmbd);
   }
@@ -3671,8 +3720,8 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   I.dsp = std::move(d);
   weight_bytes_ += I.dsp->weight_bytes();
   // window rings hold the drafter's windows too
-  ring_window_ = std::max<std::uint32_t>(
-      1024, static_cast<std::uint32_t>(Drafter::kWindow));
+  ring_window_ =
+      std::max<std::uint32_t>(1024, static_cast<std::uint32_t>(kDraftWindow));
   return true;
 }
 
@@ -3704,9 +3753,9 @@ int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
 
 void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
   const std::lock_guard lock(mutex_);
-  if (requests.size() > static_cast<std::size_t>(Drafter::kMaxSessions))
+  if (requests.size() > static_cast<std::size_t>(kDraftSessions))
     throw std::runtime_error("inkling2: proposal batch too large");
-  std::array<Drafter::Request, Drafter::kMaxSessions> r{};
+  std::array<Drafter::Request, kDraftSessions> r{};
   for (std::size_t g = 0; g < requests.size(); ++g) {
     ProposeRequest& q = requests[g];
     if (!DraftReady(*q.session))
@@ -3920,7 +3969,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     // through is whole: the same drafts).
     std::vector<std::pair<int, int>> ranges;  // ubatch rows, ascending
     if (impl_->dsp) {
-      const std::size_t win = Drafter::kWindow;
+      const std::size_t win = kDraftWindow;
       auto need = [&](std::size_t e) {
         if (e <= u_start)
           return;

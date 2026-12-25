@@ -69,7 +69,7 @@ and differ only in how a value is fetched.
 The device encoder matches the host codec byte for byte, including the
 binary16 scale and the tie-breaking, and the read path reproduces the
 dequantized values exactly. Both are checked in
-`tests/models/qwen/hip/attention/kv_storage_ops_test.cpp`.
+`src/models/qwen/tests/hip/attention/kv_storage_ops_test.cpp`.
 
 ## Measured
 

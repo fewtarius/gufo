@@ -39,7 +39,7 @@ format selects between two store kernels and two attention kernels:
   the other rather than restored into it.
 
 The device store kernel and the device dequantizer are checked against the
-host codec byte for byte in `tests/models/laguna/kv_q8_test.cpp`.
+host codec byte for byte in `src/models/laguna/tests/kv_q8_test.cpp`.
 
 ## Measured
 

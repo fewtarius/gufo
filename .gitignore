@@ -126,3 +126,6 @@ tests/quality/compsec.json
 # CLIO (managed automatically)
 .clio/*
 !.clio/instructions.md
+
+# Media job storage root written by the media servers in the working directory
+/media-jobs/

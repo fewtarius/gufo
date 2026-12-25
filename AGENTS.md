@@ -65,10 +65,19 @@ cmake --build --preset release --parallel 4
 ```
 
 Stage only task-owned paths before Nix builds; flakes include tracked files.
+CI build time depends on compiler cache hits. Keep compile commands identical
+from run to run: revision, version, dates and per-run paths stay out of
+compile options and widely included headers. Compile HIP through
+`cmake/hip_ccache_device.py`. After changing compile options, toolchain or cache
+setup, compare the job log's `ccache --show-stats` (hits and "Uncacheable
+calls") with `main`'s before merging; see
+[docs/internal/ci.md](docs/internal/ci.md) and
+[.agents/skills/audit-ci-and-size/SKILL.md](.agents/skills/audit-ci-and-size/SKILL.md).
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 
-For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+For NPU designs, apply [.agents/skills/optimize-npu/SKILL.md](.agents/skills/optimize-npu/SKILL.md).
+Keep repeated runtime work in IRON `range_` loops; Python
 `range` expands the IR and can make verification and generated C++ compilation
 expensive. Time a cold affected-design build as well as cache reuse. Preserve
 verification and compiler optimization; check phase layouts and emitted
@@ -91,7 +100,9 @@ possible. Reuse expensive setup and compiler caches when valid, use the
 smallest deterministic fixtures that preserve the assertions, and avoid
 redundant builds, fixed sleeps and repeated whole-tree work. Measure added wall
 time; keep expensive stress/model qualification explicitly selectable without
-weakening correctness.
+weakening correctness. When investigating intermittent test failures, races,
+hangs or non-determinism, apply
+[.agents/skills/debug-flake/SKILL.md](.agents/skills/debug-flake/SKILL.md).
 
 Run the smallest check covering the change. `gpu-test` is RelWithDebInfo with
 assertions enabled. Build only the affected target during iteration:
@@ -99,17 +110,17 @@ assertions enabled. Build only the affected target during iteration:
 ```sh
 nix develop -c cmake --preset gpu-test
 nix develop -c cmake --build --preset gpu-test --target <test-target>
-nix develop -c ctest --preset gpu-full -R '^<test-name>$' --output-on-failure
+nix develop -c ctest --preset gpu-full -R '^<test-name>(\.|$)' --output-on-failure
 ```
 
-The same CMake/CTest commands work outside Nix. `cmake --build --preset pr`
-runs the focused contract subset after configuring `cpu-test`; `nix flake check`
-runs the canonical CPU/repository gate. Full CPU checks, sanitisers,
-GPU/operator/model checks and H3 quality tools remain available locally; see
-[docs/internal/testing.md](docs/internal/testing.md). Do not run full model
-sweeps, video generation or duplicate suites for routine edits. A missing-model
-skip is not a quality pass. Broaden checks when shared behavior changes or
-failures expose risk.
+The same CMake/CTest commands work outside Nix. `ctest --preset cpu-ci` runs
+every CPU test after building `cpu-test`, as Linux and Windows CI do;
+`nix flake check` runs the canonical CPU/repository gate. Full CPU checks,
+sanitisers, GPU/operator/model checks and H3 quality tools remain available
+locally; see [docs/internal/testing.md](docs/internal/testing.md). Do not run
+full model sweeps, video generation or duplicate suites for routine edits. A
+missing-model skip is not a quality pass. Broaden checks when shared behavior
+changes or failures expose risk.
 
 Text API functional/regression tests live in [tests/functional/](tests/functional/README.md);
 follow [tests/functional/AGENTS.md](tests/functional/AGENTS.md) when adding or changing them.
@@ -135,16 +146,20 @@ avoid full sweeps.
 
 ## Profiling and kernels
 
-Apply [.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).
+Apply [.agents/skills/roofline/SKILL.md](.agents/skills/roofline/SKILL.md) and
+[.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).
 Use `tools/bench/build.sh` for standalone HIP experiments,
 `tools/bench/gfx1151_peak.hip` for measured hardware ceilings,
-`tools/prof/prof.py` for pipeline/wall-time profiles, and
-`tools/prof/isa_mix.py` for instruction analysis. Production paths must retain
+`tools/prof/prof.py` for pipeline/wall-time profiles,
+`tools/prof/isa_mix.py` for instruction analysis, and
+`tools/ci/check-kernel-resources.py --compare` for scratch-spill and VGPR checks. Production paths must retain
 quality; successful optimizations become the default, without extra switches.
 
 ## Models
 
-- Keep model code, tests, tools and numerical contracts with their model.
+- Keep model code, tests, tools and numerical contracts with their model. When
+  adding a new model or variant, apply
+  [.agents/skills/add-model/SKILL.md](.agents/skills/add-model/SKILL.md).
 - A throughput table is rendered from an artifact the harness wrote, and says
   so. `tools/bench/model-bench.py` measures, writes one artifact per table
   under `docs/internal/models/<model>/artifacts/`, and renders the marked
@@ -193,6 +208,9 @@ quality; successful optimizations become the default, without extra switches.
   Paths reachable only through the no-promise `experimental/` and `families/`
   headers (generated `include/gufo/ext/NO_PROMISE`) stay in `SURFACE` and the
   build ID but need no label or record; shared paths keep the rule.
+  A fix inside `cmake/GufoExtension.cmake` or `cmake/GufoExtensionDiscovery.cmake`
+  that changes no contract takes the `ext-api-not-affected` label instead, with
+  the reason in the PR body, and no record.
   Records are permanent and immutable. CMake derives the API revision from the
   active series in `include/gufo/ext/api-series.json` plus its revision-record
   count. The `baseline.md` record documents the initial contracts without advancing

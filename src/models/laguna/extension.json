@@ -93,6 +93,6 @@
   "test_labels": [
     "laguna"
   ],
-  "fixtures": "tests/models/laguna/fixtures/",
+  "fixtures": "src/models/laguna/tests/fixtures/",
   "functional": "functional/"
 }

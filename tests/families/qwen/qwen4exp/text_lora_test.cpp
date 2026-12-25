@@ -57,6 +57,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "tests/support/dense_lora_oracle.hpp"
 #include "tests/support/lora_nonfinite.hpp"
+#include "tests/support/model_path.hpp"
 #include "tests/support/temporary_directory.hpp"
 #include QWEN4EXP_TEST_MODEL_OPS
 #include QWEN4EXP_TEST_MODEL_TRAITS
@@ -317,10 +318,14 @@ struct ExecutorTestAccess {
           c.AttentionQDim(), 0);
     probe(il, Executor::kLoraAttnQ, attn.attn_q, c.head_dim, exec.s_.attn_gate,
           c.AttentionQDim(), 0);
-    probe(il, Executor::kLoraAttnK, attn.attn_k, c.head_dim, cache.k_cache,
-          c.AttentionKvDim(), c.head_dim);
-    probe(il, Executor::kLoraAttnV, attn.attn_v, c.head_dim, cache.v_cache,
-          c.AttentionKvDim(), c.head_dim);
+    // The session's K/V caches are void*: this test keeps the model's default
+    // binary16 rows, so name that element type for the probe.
+    probe(il, Executor::kLoraAttnK, attn.attn_k, c.head_dim,
+          static_cast<const __half*>(cache.k_cache), c.AttentionKvDim(),
+          c.head_dim);
+    probe(il, Executor::kLoraAttnV, attn.attn_v, c.head_dim,
+          static_cast<const __half*>(cache.v_cache), c.AttentionKvDim(),
+          c.head_dim);
     const auto& gdn = weights.layers[0];
     const unsigned channels = c.SsmConvChannels(),
                    pitch = channels + c.SsmValueDim();
@@ -661,7 +666,7 @@ struct ExecutorTestAccess {
   static void CheckRoutedRoutes(
       Executor& exec, const hip::DeviceLoraPlan& full,
       std::span<const test::dense_lora::Adapter> adapters) {
-    using test::dense_lora::Require;
+    using test::dense_lora::DownloadRows, test::dense_lora::Require;
     const auto& c = exec.config();
     const std::uint32_t used = c.num_experts_used, ff = c.expert_ff,
                         hidden = c.hidden_size;
@@ -687,20 +692,6 @@ struct ExecutorTestAccess {
     struct Run {
       std::vector<std::int32_t> ids;
       std::vector<float> weights, x, down, out;
-    };
-    const auto widen = [](const void* device, std::size_t n, bool half) {
-      std::vector<float> v(n);
-      if (half) {
-        std::vector<__half> h(n);
-        HIP_CHECK(hipMemcpy(h.data(), device, n * sizeof(__half),
-                            hipMemcpyDeviceToHost));
-        std::transform(h.begin(), h.end(), v.begin(),
-                       [](__half e) { return __half2float(e); });
-      } else {
-        HIP_CHECK(hipMemcpy(v.data(), device, n * sizeof(float),
-                            hipMemcpyDeviceToHost));
-      }
-      return v;
     };
     std::string error;
     const auto run = [&](const DeviceLayer& l, Route route,
@@ -735,12 +726,14 @@ struct ExecutorTestAccess {
       Run result{std::vector<std::int32_t>(slots), {}, {}, {}, {}};
       HIP_CHECK(hipMemcpy(result.ids.data(), base.ids,
                           slots * sizeof(std::int32_t), hipMemcpyDeviceToHost));
-      result.weights = widen(base.weights, slots, false);
-      result.x = widen(*half ? static_cast<const void*>(base.up_e)
-                             : static_cast<const void*>(base.gate_e),
-                       slots * ff, *half);
-      result.down = widen(base.down_e, slots * hidden, *half);
-      result.out = widen(output.data(), std::size_t{n} * hidden, false);
+      result.weights = DownloadRows(base.weights, {slots, 1}, false);
+      result.x = DownloadRows(*half ? static_cast<const void*>(base.up_e)
+                                    : static_cast<const void*>(base.gate_e),
+                              {slots, ff}, *half);
+      // Prefill without an adapter leaves gaps between its F16 expert rows.
+      result.down = DownloadRows(
+          base.down_e, {slots, hidden, *half ? exec.expert_stride_ : 0}, *half);
+      result.out = DownloadRows(output.data(), {n, hidden}, false);
       return result;
     };
     struct Term {
@@ -3188,13 +3181,19 @@ int main(int argc, char** argv) {
   std::vector<std::string> env_args;
   if (argc == 1) {
     const std::string prefix = QWEN4EXP_TEST_MODEL_ENV;
-    for (const char* name : {"_MODEL", "_MTP_MODEL", "_DFLASH_MODEL"}) {
-      const char* value = std::getenv((prefix + name).c_str());
-      if (!value && std::string_view(name) == "_DFLASH_MODEL")
+    // Each role's variable, else its entry in the GUFO_MODELS_DIR store.
+    const std::pair<const char*, const char*> roles[] = {
+        {"_MODEL", QWEN4EXP_TEST_STORE_MODEL},
+        {"_MTP_MODEL", QWEN4EXP_TEST_STORE_MTP},
+        {"_DFLASH_MODEL", QWEN4EXP_TEST_STORE_DFLASH}};
+    for (const auto& [name, stored] : roles) {
+      std::string value =
+          gufo::testing::ModelPath(stored, (prefix + name).c_str()).string();
+      if (value.empty() && std::string_view(name) == "_DFLASH_MODEL")
         value = "-";
-      if (!value) {
-        std::cerr << prefix << "_MODEL and " << prefix
-                  << "_MTP_MODEL are not set; skipping\n";
+      if (value.empty()) {
+        std::cerr << "neither GUFO_MODELS_DIR nor " << prefix << "_MODEL and "
+                  << prefix << "_MTP_MODEL name the model; skipping\n";
         return 77;
       }
       env_args.push_back(value);

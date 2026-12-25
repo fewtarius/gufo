@@ -526,7 +526,6 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   // Allocate host capacity and coverage first; any refusal leaves execution
   // valid. Guard all ranges while the original state is still readable.
   state.session->tokens_.reserve(target);
-  state.session->logits_.reserve(model_->VocabSize());
   std::vector<Coverage> coverage(descriptors_.size());
   state.GuardAll();
   Check(hipStreamSynchronize(model_->executor_->stream()));
@@ -602,7 +601,7 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   state.session->lookup_.Clear();
   state.session->tokens_.resize(target);
   state.session->ForgetDraftVocab();
-  state.session->logits_.resize(model_->VocabSize());
+  (void)state.session->MutableLogits();
   return taken;
 }
 
@@ -648,6 +647,12 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
   const auto bytes = component.descriptor.state_bytes;
   switch (component.part) {
     case ContinuationPart::kLogits:
+      // BeginSharedRestore binds the destination once, before piecewise loads.
+      // Capture must complete the retained row without rebinding it.
+      if (!state.checkpoint && !loading) {
+        if (std::string error; !session.CompleteLogits(&error))
+          throw std::runtime_error("qwen4exp logits capture failed: " + error);
+      }
       add(state.checkpoint ? const_cast<float*>(state.checkpoint->logits.data())
                            : session.logits_.data(),
           bytes, true);
@@ -1113,6 +1118,7 @@ bool ContinuationAdapter::Validate(
   // this session to the factor its positions need.
   model_->executor_->AdoptYarnFactor(native, 1.0F);
   session.hidden_base_ = metadata.hidden_base;
+  session.RestoreCatchUp();
   // The drafter restarts at the frontier, from its cached window when the
   // restore brought one (rebuilt before its next use).
   session.d2_.first = session.d2_.valid = metadata.target;

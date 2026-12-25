@@ -17,7 +17,7 @@ capture.
 | Greedy completion, F16 against q8_0, same request | Identical text |
 
 The first three are checked by
-[the K/V storage test](../../../../tests/models/qwen/hip/attention/kv_storage_ops_test.cpp)
+[the K/V storage test](../../../../src/models/qwen/tests/hip/attention/kv_storage_ops_test.cpp)
 and run on every build. The fourth is the existing FP16 coverage, which the
 q8_0 work did not touch. The fifth is a single-request control, not a
 sweep.

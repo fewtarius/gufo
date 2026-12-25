@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -38,7 +39,8 @@ def jobs(plan, shard_id=None):
     """(selection, correctness groups, run timing, run GPU tests) per model; a shard runs only its part."""
     if shard_id is None:
         return [(selection, [group for group in plan['groups'] if group['profile'].split('/')[0] == selection['id']],
-                 selection['category'] != 'loom' and not selection.get('new'), bool(selection.get('ctest')))
+                 selection['category'] != 'loom' and not selection.get('new') and not selection.get('gpu_tests_only'),
+                 bool(selection.get('ctest')))
                 for selection in plan['models']]
     shard = next((row for row in plan.get('shards', []) if row['id'] == shard_id), None)
     if shard is None:
@@ -51,12 +53,34 @@ def jobs(plan, shard_id=None):
 CTEST = HERE.parents[1] / 'tools/ci/ctest_bundle.py'
 
 
-def ctest_args(selection, bundle, assets, output):
-    """ctest_bundle.py run for the model's labels; model paths come from its pinned assets."""
+def model_store(model, assets, root):
+    """A models directory laid out as `gufo model` installs the model.
+
+    External-model tests find their weights at $GUFO_MODELS_DIR/<store id>/<entry>
+    (tests/support/model_path.hpp). The store entry holds the files of the
+    target's asset with those of the drafter's beside them; links to the pinned
+    assets stand in for them. The target's file wins where both repositories
+    carry one (a README, say).
+    """
+    entry = root / model['store']
+    entry.mkdir(parents=True, exist_ok=True)
+    for asset in dict.fromkeys(filter(None, (model['asset'], model.get('draft_asset')))):
+        for path in sorted(Path(assets[asset]).iterdir()):
+            if not path.name.startswith('.') and not (entry / path.name).exists():
+                (entry / path.name).symlink_to(path.resolve(), target_is_directory=path.is_dir())
+    return root
+
+
+def ctest_args(selection, bundle, assets, output, store=None):
+    """ctest_bundle.py run for the model's labels; model paths come from its pinned assets.
+
+    `store`: an empty directory for the `store` value, outside the uploaded results.
+    """
     model = registry()['models'][selection['id']]
     paths = {'target': lambda: Path(assets[model['asset']]) / model['target'],
              'draft': lambda: Path(assets[model['draft_asset']]) / model['draft'],
-             'asset': lambda: Path(assets[model['asset']])}
+             'asset': lambda: Path(assets[model['asset']]),
+             'store': lambda: model_store(model, assets, store)}
     args = [sys.executable, str(CTEST), 'run', '--bundle', str(bundle), '--output', str(output)]
     for label in selection['ctest']['labels']:
         args += ['--label', label]
@@ -112,8 +136,10 @@ def execute(plan, binary, baseline, assets_path, output, report, logs, shard_id=
                 if ctest_bundle is None:
                     raise ValueError('The plan selects GPU tests but no --ctest-bundle was given')
                 destination = output / (key + '.ctest')
-                args = ctest_args(selection, ctest_bundle, assets, destination)
-                with (output / (key + '.ctest.log')).open('w') as log:
+                # The store's links stay out of the uploaded results.
+                with tempfile.TemporaryDirectory(prefix='gufo-models-') as store, \
+                        (output / (key + '.ctest.log')).open('w') as log:
+                    args = ctest_args(selection, ctest_bundle, assets, destination, Path(store))
                     subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, timeout=3 * 3600)
                 path = destination / 'results.json'
                 observed = json.loads(path.read_text()) if path.exists() else {
@@ -123,6 +149,10 @@ def execute(plan, binary, baseline, assets_path, output, report, logs, shard_id=
                                             if field in row} for row in observed['tests']]}
                 if observed.get('error'):
                     item['ctest']['error'] = observed['error']
+                elif (selection.get('gpu_tests_only') and observed['status'] == 'passed'
+                      and not any(row['status'] == 'passed' for row in observed['tests'])):
+                    # Nothing else checks this model, so skipped tests are no evidence.
+                    item['ctest'].update(status='error', error='Every selected GPU test was skipped')
                 write(report / (key + '.ctest.json'), observed)
             except Exception:
                 item['ctest'] = {'labels': selection['ctest']['labels'], 'status': 'error',

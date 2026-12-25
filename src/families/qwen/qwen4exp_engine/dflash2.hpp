@@ -57,17 +57,24 @@ public:
   /// "hc_mixed").
   enum class Feature { kStreamMean, kMixedRead };
 
-  /// The target tensors the drafter shares (device pointers, Q8_0 rows of
-  /// `width`, the target's hidden size and the drafter's).
+  /// The target tensors the drafter shares (device pointers, rows of
+  /// `width`, the target's hidden size and the drafter's): the token
+  /// embedding as the trunk keeps it (BF16 or Q8_0) and the output head
+  /// (Q6_K or Q8_0).
   struct Target {
     const void* token_embd = nullptr;
     const void* output = nullptr;
+    bool embd_bf16 = false;
+    bool head_q6k = false;
     int width = 0;
     int layers = 0;  ///< trunk layers: the target layers lie below
     int vocab = 0;
     /// The draft vocabulary's leading head rows (draft_vocab.hpp; 0: none):
     /// a subset Request scores them and its session's table.
     int prefix = 0;
+    /// `output` becomes a planar head (qwen4exp_mmq_{q8_0p,q6_Kp}_convert)
+    /// once Open returns: the drafter rescores its rows in that layout.
+    bool output_planar = false;
   };
   /// Rows of a session's draft vocabulary table.
   static constexpr std::size_t kTableRows = 1024;
@@ -137,10 +144,12 @@ public:
   /// the candidates come from the draft vocabulary (Target::prefix and the
   /// session's table) instead of the whole head; a batch scores the whole
   /// head unless every request may take the subset (a sampled request shares
-  /// a batch only with requests of its own `subset`). `top` is each
-  /// position's largest candidate probability, fixed before its draw: a
-  /// sampled width may depend on it but not on `confidence` (the drawn
-  /// token's), or the verified tokens stop following the target.
+  /// a batch only with requests of its own `subset`). `top` is the
+  /// drafter's probability of each position's best candidate, before the
+  /// sampling controls (top-p leaves most positions a single candidate, sure
+  /// or not) and before its draw: a sampled width may depend on it but not on
+  /// `confidence` (the drawn token's), or the verified tokens stop following
+  /// the target.
   struct Request {
     State* st = nullptr;
     std::int32_t anchor = 0;

@@ -1,7 +1,6 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <future>
 #include <map>
 #include <new>
@@ -20,6 +19,7 @@
 #endif
 
 #include "src/runtime/cache/retention.hpp"
+#include "tests/runtime/cache/corrupt_file.hpp"
 #include "tests/runtime/cache/tiered_fixture.hpp"
 
 namespace {
@@ -49,19 +49,6 @@ using namespace gufo::cache;
 using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
-// Overwrites the first byte of a payload file in place. The store skips the
-// checksum of a file it verified while its inode, size, mtime and ctime are
-// unchanged, and Linux stamps those times from a coarse clock, so a write in
-// the same tick as the file's last change can leave them all equal. Moving
-// mtime forward makes the store check the file again.
-void Corrupt(const fs::path& path) {
-  {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.put('\xff');
-  }
-  fs::last_write_time(path,
-                      fs::last_write_time(path) + std::chrono::seconds(1));
-}
 void DeeperDiskAndRAMEviction() {
   TieredFixture f;
   f.Append(3, 0);
@@ -670,6 +657,92 @@ void DiskMaxAgeRetiresByLastStoreOrRestore() {
   pin = {};
   assert(recovered.RetireUnusedFor(kMaxAge) == 1);
   assert(recovered.Size() == 0 && f.disk.Stats().managed_bytes == 0);
+}
+// Every tracked checkpoint enters and leaves through the observer once, with
+// its tokens and use stamps; installing it reports what is already tracked.
+void CatalogObserverSeesTrackedCheckpoints() {
+  using std::chrono::hours;
+  using std::chrono::seconds;
+  using std::chrono::system_clock;
+  struct Recorder final : DiskCatalogObserver {
+    std::vector<std::pair<std::uint64_t, std::vector<Token>>> tracked;
+    std::vector<std::pair<std::uint64_t, DiskRemoval>> removed;
+    std::vector<std::pair<std::uint64_t, std::int64_t>> touched;
+    void Tracked(const DiskDescription& description,
+                 std::span<const Token> tokens,
+                 std::int64_t) noexcept override {
+      tracked.emplace_back(description.Manifest().checkpoint.value,
+                           std::vector<Token>(tokens.begin(), tokens.end()));
+    }
+    void Removed(const DiskDescription& description,
+                 DiskRemoval reason) noexcept override {
+      removed.emplace_back(description.Manifest().checkpoint.value, reason);
+    }
+    void Touched(CheckpointId id, std::int64_t used_at) noexcept override {
+      touched.emplace_back(id.value, used_at);
+    }
+  } recorder;
+  TieredFixture f;
+  const system_clock::time_point start{seconds{1'800'000'000}};
+  auto now = start;
+  DiskCatalog catalog(f.ledger, f.disk, f.index, UINT64_MAX, SIZE_MAX, nullptr,
+                      [&now] { return now; });
+  std::vector<std::vector<Token>> prompts;
+  const auto publish = [&](unsigned tokens) {
+    f.Append(tokens, tokens / 2);
+    auto checkpoint = f.Capture();
+    prompts.emplace_back(checkpoint->Tokens().begin(),
+                         checkpoint->Tokens().end());
+    (void)f.Publish(*checkpoint, false);
+    catalog.Track(checkpoint->Id());
+    return checkpoint->Id();
+  };
+  const auto first = publish(8);
+  catalog.SetObserver(&recorder);
+  assert(recorder.tracked.size() == 1 &&
+         recorder.tracked[0].first == first.value &&
+         recorder.tracked[0].second == prompts[0]);
+  now = start + hours{30};
+  const auto second = publish(4);
+  assert(recorder.tracked.size() == 2 &&
+         recorder.tracked[1].first == second.value &&
+         recorder.tracked[1].second == prompts[1]);
+  catalog.Touch(second);
+  const auto at = std::chrono::duration_cast<seconds>(now.time_since_epoch());
+  assert(recorder.touched.size() == 1 &&
+         recorder.touched[0] == std::pair(second.value, at.count()));
+  assert(catalog.RetireUnusedFor(hours{24}) == 1);
+  assert(recorder.removed.size() == 1 &&
+         recorder.removed[0] == std::pair(first.value, DiskRemoval::kExpired));
+  assert(catalog.EvictOne());
+  assert(recorder.removed.size() == 2 &&
+         recorder.removed[1] == std::pair(second.value, DiskRemoval::kEvicted));
+  catalog.SetObserver(nullptr);
+  (void)publish(4);
+  assert(recorder.tracked.size() == 2);
+  // Installing an observer replays the shortest checkpoints first, so a
+  // child stored before its parent still follows it.
+  assert(f.adapter.Invalidate(*f.slot));
+  const auto store = [&](std::size_t count) {
+    auto history = ExecutionHistory::Cold(f.ledger, f.adapter.Components(),
+                                          f.adapter.CompatibilityIdentity());
+    std::vector<Token> tokens(count);
+    std::iota(tokens.begin(), tokens.end(), 900);
+    const auto checkpoint = CaptureCold(f, history, tokens);
+    (void)f.Publish(*checkpoint, false);
+    catalog.Track(checkpoint->Id());
+    return checkpoint->Id();
+  };
+  const auto deep = store(12), shallow = store(4);
+  assert(deep.value < shallow.value);
+  recorder.tracked.clear();
+  catalog.SetObserver(&recorder);
+  assert(recorder.tracked.size() == 3);
+  assert(recorder.tracked.front().first == shallow.value);
+  assert(std::ranges::is_sorted(recorder.tracked, {}, [](const auto& entry) {
+    return entry.second.size();
+  }));
+  catalog.SetObserver(nullptr);
 }
 void DiskReuseExpiresAfterAByteTurnoverAndSurvivesRestart() {
   for (const std::uint64_t turnover : {1U, 1U << 20}) {
@@ -2746,6 +2819,7 @@ int main(int argc, char** argv) {
   SharedRestoreLendsNothing();
   DiskUseHistorySurvivesCatalogRestart();
   DiskMaxAgeRetiresByLastStoreOrRestore();
+  CatalogObserverSeesTrackedCheckpoints();
   DiskReuseExpiresAfterAByteTurnoverAndSurvivesRestart();
   AUsedFrontierIsNotAnOptionalVictim();
   DiskEvictionNeedsNoLedgerHeadroom();

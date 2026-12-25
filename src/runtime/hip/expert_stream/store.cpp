@@ -36,6 +36,7 @@
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/admission_query.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
+#include "src/runtime/hip/expert_stream/read_pool.hpp"
 #include "src/runtime/hip/managed_alloc.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -251,7 +252,6 @@ constexpr uint64_t kReadBytes = 1ull << 20;
  * seed and prefetch keep 1 MiB and its fewer uploads. */
 constexpr uint64_t kBurstReadBytes = 512ull << 10;
 constexpr uint64_t kBurstBytes = 128ull << 20;
-constexpr uint32_t kReadWorkers = 32;
 
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 /* Eviction candidates kept per size class: the kVictims lowest keep values
@@ -304,6 +304,12 @@ struct Entry {
   double protect = 1;
 };
 
+/* Whether a batch counts as a default prompt pass (Policy::narrow_rows). */
+bool narrow_pass(const Policy& policy, uint32_t n_tokens) {
+  return n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows &&
+         uint64_t{n_tokens} * 4 >= policy.narrow_rows;
+}
+
 double protect_of(double uses, double max_class) {
   if (uses < 1.0)
     return 1.0;
@@ -335,17 +341,6 @@ struct TailSource {
   uint64_t stride = 0;
 };
 
-struct ReadTask {
-  platform::PlatformFile file;
-  platform::PlatformFile direct;
-  uint64_t offset;
-  uint64_t bytes;
-  uint8_t* destination;
-  /* Prefetch bookkeeping of the owning job; null for demand reads. */
-  std::atomic<uint64_t>* job_bytes = nullptr;
-  std::atomic<bool>* job_failed = nullptr;
-};
-
 /* A recorded router prediction: the ids live in caller-owned pinned memory
  * and are valid until the event is waited on and the job submitted. */
 struct Prediction {
@@ -358,383 +353,6 @@ struct Prediction {
 
 void PredictWork(Store::Impl* store);
 void WarmWork(Store::Impl* store);
-
-/* A background read job submitted between demand phases. Workers run its
- * tasks whenever no demand phase is active; the next prepare of the same
- * layer adopts the still-unrun tasks of the experts it routes into its
- * phase, any other prepare drops the job after the in-flight tasks drain.
- * Tasks are grouped per expert so adoption can skip unrouted experts:
- * waiting for a wrong prediction would cost the phase its whole read. */
-struct PrefetchJob {
-  std::vector<ReadTask> tasks;
-  std::vector<uint32_t> task_begin;  // first task per expert
-  std::vector<uint32_t> task_count;  // tasks per expert
-  std::vector<uint32_t> row_of;      // compact stage row per expert
-  std::vector<uint32_t> experts;     // experts the completed job stages
-  std::atomic<uint64_t> bytes{0};
-  std::atomic<bool> failed{false};
-  uint32_t layer = 0;
-  uint64_t window = 0;  // the prediction window it was built for
-  /* A prefill-scale prediction; only a batch-scale prepare adopts it, so a
-   * decode step never inherits a whole-prompt expert set. */
-  bool wide = false;
-  size_t taken = 0;  // tasks already handed to workers
-};
-
-/* The queue is sorted before dispatch. Workers read independent ranges into
- * their own pinned buffers and upload on their own streams, so the copies
- * overlap the legacy stream's kernels instead of queueing behind them; each
- * upload is awaited before its buffer is reused. Demand phases always
- * preempt the background prefetch sweep, which resumes between phases. No
- * work outlives Execute, so stage buffers and shard descriptors stay
- * valid. */
-class ReadPool {
-public:
-  ReadPool(const std::array<uint8_t*, kReadWorkers>& buffers, int device)
-      : buffers_(buffers), device_(device) {
-    bool streams_ok = true;
-    for (uint32_t i = 0; i < kReadWorkers && streams_ok; ++i)
-      streams_ok = hipStreamCreateWithFlags(
-                       &streams_[i], hipStreamNonBlocking) == hipSuccess &&
-                   hipEventCreateWithFlags(&events_[i],
-                                           hipEventDisableTiming) == hipSuccess;
-    if (!streams_ok) {
-      ReleaseResources();
-      throw std::runtime_error("expert read pool streams");
-    }
-    try {
-      for (uint32_t i = 0; i < kReadWorkers; ++i)
-        threads_.emplace_back([this, i] { Work(i); });
-    } catch (...) {
-      Stop();
-      throw;
-    }
-  }
-  ~ReadPool() {
-    Stop();
-    ReleaseResources();
-  }
-
-  /* Runs one demand phase for `layer`: resolves any background job (adopting
-   * a same-layer, healthy job whose reads the batch will consume, parking a
-   * next-layer job for after the phase, dropping anything overtaken), lets
-   * `build` assemble the task list around the adopted job, then keeps the
-   * workers on it while the caller's overlap callback runs. `adopt_wide`
-   * gates prefill-scale jobs, which a small batch must drop instead of
-   * reading a whole prompt's experts. */
-  /* Resolves the background job before a demand phase of `layer` is
-   * planned: quiesces its tasks and adopts a healthy same-layer job (a wide
-   * one only when adopt_wide), parks a next-layer job to resume after the
-   * phase, and drops anything overtaken. Callers need the adopted job's row
-   * assignment to build the weight table, which is why this is separate
-   * from RunPhase. A job submitted between Resolve and RunPhase runs as
-   * background after the phase and is simply double-read if it targeted
-   * this layer — harmless, and rarer than the prediction it loses. Jobs are
-   * matched by prediction window: `window` is the phase's own (kNoWindow
-   * when nothing may be adopted), `next` the one its prepare opened. */
-  std::shared_ptr<PrefetchJob> Resolve(uint64_t window, uint64_t next,
-                                       bool adopt_wide,
-                                       uint64_t* dropped_bytes) {
-    std::unique_lock lock(mutex_);
-    // One thread stops the background job at a time: a submission that is
-    // replacing it finishes first. Two waiters would race on pf_idle_: if the
-    // submission woke first it restarted the workers with pf_stop_ cleared,
-    // so they never signalled this wait again (a hang); if this wait woke
-    // first it reset pf_, which the submission then dereferenced.
-    pf_idle_.wait(lock, [this] { return !resolving_; });
-    if (!pf_run_)
-      return nullptr;
-    std::shared_ptr<PrefetchJob> job;
-    pf_stop_ = true;
-    resolving_ = true;
-    pf_idle_.wait(lock, [this] { return pf_inflight_ == 0; });
-    pf_run_ = false;
-    pf_stop_ = false;
-    resolving_ = false;
-    pf_->taken = pf_next_;
-    if (pf_->window == window && !pf_->failed.load() &&
-        (adopt_wide || !pf_->wide))
-      job = pf_;  // its un-run, routed tasks join the phase
-    else if (pf_->window == next && !pf_->failed.load())
-      parked_ = pf_;  // the next window's half is free; resume after
-    else
-      *dropped_bytes += pf_->bytes.load();
-    pf_.reset();
-    pf_next_ = 0;
-    return job;
-  }
-
-  bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
-                bool (*overlap)(void*, const Overlap*), void* overlap_context,
-                const Overlap& info) {
-    /* A phase runs once per layer of every pass and decode step, so it wakes
-     * only as many workers as it has tasks: waking all 32 for a few reads
-     * queued them on the mutex ahead of the thread that launches the model's
-     * kernels, and cost a 400-row UD-IQ2_XXS prompt pass after a 12K-token
-     * prompt 5% against 16 workers (now level). It ends once its tasks
-     * finished and no prefetch task is in flight: a worker busy with one
-     * joins the phase when that task ends. */
-    {
-      std::lock_guard lock(mutex_);
-      demand_ = &tasks;
-      demand_next_ = 0;
-      demand_done_ = 0;
-      phase_failed_.store(false);
-      ++wake_;
-    }
-    for (size_t i = 0, n = std::min(tasks.size(), threads_.size()); i < n; ++i)
-      start_.notify_one();
-    const bool overlap_ok = !overlap || overlap(overlap_context, &info);
-    {
-      const auto wait_start = std::chrono::steady_clock::now();
-      std::unique_lock lock(mutex_);
-      done_.wait(lock, [this] { return PhaseDone(); });
-      last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now() - wait_start)
-                          .count();
-      demand_ = nullptr;
-      /* After the phase: a job submitted mid-phase runs next; otherwise the
-       * parked next-window job resumes. Both target `next`; anything else
-       * was overtaken by events and is not queued in the first place. */
-      std::shared_ptr<PrefetchJob> resume;
-      if (pending_ && pending_->window == next)
-        resume = std::move(pending_);
-      else if (parked_ && parked_->window == next)
-        resume = std::move(parked_);
-      pending_.reset();
-      parked_.reset();
-      if (resume) {
-        pf_ = std::move(resume);
-        pf_next_ = pf_->taken;  // a parked job resumes where it stopped
-        pf_run_ = true;
-        ++wake_;
-      }
-    }
-    /* Also wakes the workers the phase left asleep, whose older wake count
-     * lets them join the resumed job: without them a cold 1500-token prompt
-     * prefetched less and ran 12% slower. */
-    start_.notify_all();
-    return overlap_ok && !phase_failed_.load();
-  }
-
-  /* Under mutex_ during a phase: its tasks finished, and no prefetch task
-   * runs. */
-  bool PhaseDone() const {
-    return demand_done_ == demand_->size() && pf_inflight_ == 0;
-  }
-
-  /* Time the last phase blocked on its reads after the overlapped work. */
-  uint64_t last_wait_ns() const { return last_wait_ns_; }
-
-  /* `expected` is the prediction window of the next prepare. Checked under
-   * the lock a prepare's Resolve takes after advancing it, so a job that an
-   * evaluation overtook while it was built never starts: its half may hold
-   * the rows the current layer's kernels are reading. */
-  bool SubmitPrefetch(std::shared_ptr<PrefetchJob> job,
-                      const std::atomic<uint64_t>& expected) {
-    std::unique_lock lock(mutex_);
-    // A submission racing a phase's job resolution is simply dropped: the
-    // prediction is best effort, and adopting half-resolved state is unsound.
-    if (stopping_ || resolving_ || !job || job->tasks.empty() ||
-        job->window != expected.load(std::memory_order_acquire))
-      return false;
-    if (demand_) {
-      // Submitted mid-phase: run right after it, replacing any queued job
-      // (a queued job has not run, so nothing is wasted).
-      pending_ = std::move(job);
-      return true;
-    }
-    if (pf_run_) {
-      pf_stop_ = true;
-      resolving_ = true;
-      pf_idle_.wait(lock, [this] { return pf_inflight_ == 0; });
-      pf_stop_ = false;
-      resolving_ = false;
-      orphaned_.fetch_add(pf_->bytes.load());
-    }
-    pf_ = std::move(job);
-    pf_next_ = 0;
-    pf_run_ = true;
-    ++wake_;
-    start_.notify_all();
-    pf_idle_.notify_all();  // a Resolve may wait for this replacement
-    return true;
-  }
-
-  /* Stops and drops the background job, queued or running, so the caller
-   * may move slots while no phase runs (Store::Release); prefetch is best
-   * effort. Its bytes count as displaced (TakeOrphaned). No submission may
-   * race it. */
-  void Cancel() {
-    std::unique_lock lock(mutex_);
-    pf_idle_.wait(lock, [this] { return !resolving_; });
-    if (pf_run_) {
-      pf_stop_ = true;
-      resolving_ = true;
-      pf_idle_.wait(lock, [this] { return pf_inflight_ == 0; });
-      pf_run_ = false;
-      pf_stop_ = false;
-      resolving_ = false;
-    }
-    for (const auto* job : {&pf_, &pending_, &parked_})
-      if (*job)
-        orphaned_.fetch_add((*job)->bytes.load());
-    pf_.reset();
-    pending_.reset();
-    parked_.reset();
-    pf_next_ = 0;
-    pf_idle_.notify_all();
-  }
-
-  /* Bytes of jobs displaced before any phase consumed them; the store folds
-   * them into its statistics from its own thread. */
-  uint64_t TakeOrphaned() { return orphaned_.exchange(0); }
-
-  /* Idle for the caller's fast path: no phase is running and no prefetch
-   * task is queued or in flight. A job whose tasks all completed still
-   * waits for the next phase to resolve it. */
-  bool Idle() {
-    std::lock_guard lock(mutex_);
-    return !demand_ && !pending_ && pf_inflight_ == 0 &&
-           (!pf_run_ || pf_next_ >= pf_->tasks.size());
-  }
-
-  uint64_t direct_reads() const { return direct_reads_.load(); }
-  uint64_t buffered_reads() const { return buffered_reads_.load(); }
-
-private:
-  void ReleaseResources() {
-    for (uint32_t i = 0; i < kReadWorkers; ++i) {
-      if (events_[i])
-        (void)hipEventDestroy(events_[i]);
-      if (streams_[i])
-        (void)hipStreamDestroy(streams_[i]);
-      events_[i] = nullptr;
-      streams_[i] = nullptr;
-    }
-  }
-  void Stop() {
-    {
-      std::lock_guard lock(mutex_);
-      stopping_ = true;
-    }
-    start_.notify_all();
-    for (std::thread& thread : threads_)
-      if (thread.joinable())
-        thread.join();
-  }
-
-  bool RunTask(const ReadTask& task, uint32_t index) {
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(buffers_[index]);
-    auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
-                                              kDirectAlign * kDirectAlign);
-    uint64_t skip = 0;
-    const bool direct =
-        read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
-    if (direct)
-      ++direct_reads_;
-    else {
-      skip = 0;
-      ++buffered_reads_;
-    }
-    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
-      return false;
-    {
-      // Device work of this thread's own: a remap barrier elsewhere waits
-      // for it and holds the next upload back (RemapBarrier).
-      const mem::DeviceWorkScope device_work;
-      if (hipMemcpyAsync(task.destination, buffer + skip, task.bytes,
-                         hipMemcpyHostToDevice,
-                         streams_[index]) != hipSuccess ||
-          hipEventRecord(events_[index], streams_[index]) != hipSuccess ||
-          hipEventSynchronize(events_[index]) != hipSuccess)
-        return false;
-    }
-    if (task.job_bytes)
-      task.job_bytes->fetch_add(task.bytes);
-    return true;
-  }
-
-  void Work(uint32_t index) {
-    const bool device_ok = hipSetDevice(device_) == hipSuccess;
-    uint64_t seen = 0;
-    for (;;) {
-      std::unique_lock lock(mutex_);
-      start_.wait(lock, [&] { return stopping_ || wake_ != seen; });
-      if (stopping_)
-        return;
-      seen = wake_;
-      lock.unlock();
-      for (;;) {
-        const ReadTask* task = nullptr;
-        bool demand = false;
-        {
-          std::lock_guard lock(mutex_);
-          if (stopping_)
-            return;
-          if (demand_) {
-            if (demand_next_ < demand_->size()) {
-              task = &(*demand_)[demand_next_++];
-              demand = true;
-            } else {
-              /* Leave the phase once: a worker that joined it from a
-               * prefetch task still holds an older wake count and would
-               * otherwise wake for this phase again. */
-              seen = wake_;
-              break;
-            }
-          } else if (pf_run_ && !pf_stop_ && pf_next_ < pf_->tasks.size()) {
-            task = &pf_->tasks[pf_next_++];
-            demand = false;
-            ++pf_inflight_;
-          } else {
-            break;
-          }
-        }
-        const bool ok = device_ok && RunTask(*task, index);
-        std::lock_guard lock(mutex_);
-        if (demand) {
-          // Adopted prefetch tails carry job pointers but belong to the
-          // phase, so their failure ends the evaluation like a demand read.
-          if (!ok)
-            phase_failed_.store(true);
-          ++demand_done_;
-          if (PhaseDone())
-            done_.notify_one();
-        } else {
-          --pf_inflight_;
-          if (!ok && task->job_failed)
-            task->job_failed->store(true);
-          if (demand_ && PhaseDone())
-            done_.notify_one();
-          if (pf_stop_ && pf_inflight_ == 0)
-            pf_idle_.notify_all();
-        }
-      }
-    }
-  }
-
-  std::array<uint8_t*, kReadWorkers> buffers_;
-  int device_;
-  std::vector<std::thread> threads_;
-  std::array<hipStream_t, kReadWorkers> streams_{};
-  std::array<hipEvent_t, kReadWorkers> events_{};
-  std::mutex mutex_;
-  std::condition_variable start_, done_, pf_idle_;
-  const std::vector<ReadTask>* demand_ = nullptr;
-  size_t demand_next_ = 0;
-  size_t demand_done_ = 0;  // the phase's tasks finished
-  std::atomic<bool> phase_failed_{false};
-  std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
-  bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
-  size_t pf_next_ = 0;
-  uint32_t pf_inflight_ = 0;
-  uint64_t last_wait_ns_ = 0;
-  uint64_t wake_ = 0;
-  bool stopping_ = false;
-  std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
-  std::atomic<uint64_t> orphaned_{0};
-};
 
 }  // namespace
 
@@ -1174,7 +792,8 @@ struct Store::Impl {
    * 8-9% slower on DeepSeek V4.1 Flash), and plain keep values kept most of
    * them through decode (decode +2% instead of +7%). A batch's protected
    * hits are handled at pop time (the protection differs per prepare). */
-  void rebuild_victims(uint32_t own) {
+  void rebuild_victims(uint32_t own, uint32_t skip_layer = kNoLayer,
+                       const std::vector<uint8_t>* skip_hits = nullptr) {
     VictimList& list = victims[own];
     list.class_bound = class_bound;
     list.built_layer = prepare_layer;
@@ -1188,7 +807,8 @@ struct Store::Impl {
       for (uint32_t i = 0; i < slots.size(); ++i) {
         const Slot& s = slots[i];
         if (s.layer == kNoSlot ||
-            (larger ? s.size_class <= own : s.size_class != own))
+            (larger ? s.size_class <= own : s.size_class != own) ||
+            (skip_hits && s.layer == skip_layer && (*skip_hits)[s.expert]))
           continue;
         const Entry& e = entry(s.layer, s.expert);
         /* Decode weighs an expert held in a larger class's slot by the
@@ -1251,6 +871,7 @@ struct Store::Impl {
         return slot;
       }
     bool rebuilt = false;
+    bool filtered = false;
     for (;;) {
       VictimList& list = victims[own];
       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
@@ -1274,9 +895,17 @@ struct Store::Impl {
         slots[victim].layer = slots[victim].expert = kNoSlot;
         return victim;
       }
-      if (rebuilt)
-        return kNoSlot;
-      // A fresh list ran out of usable entries: one rebuild, then give up.
+      if (!rebuilt)
+        continue;
+      if (!filtered) {
+        /* When kVictims or more tied slots (e.g. cold-start age 0) all belong
+         * to the current layer's protected hits, exclude them and rescan once
+         * instead of falling back to emergency heap allocations. */
+        rebuild_victims(own, layer, &hits);
+        filtered = true;
+        continue;
+      }
+      return kNoSlot;
     }
   }
 
@@ -1546,6 +1175,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
       src.bytes = piece.bytes;
       max_bytes[p] = std::max(max_bytes[p], src.bytes);
       combined += src.bytes;
+      store->stats.total_expert_bytes += src.bytes * store->n_expert;
     }
     // Slot bases stay 256-byte aligned, as the chunk allocations are.
     combined = (combined + 255) / 256 * 256;
@@ -2061,13 +1691,19 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
   return tasks;
 }
 
-/* The compact prefetch stage is bought when prefetch first starts, or by
- * Fit. `stage_bytes`, when given, receives its size, bought now or before. */
-bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
+/* Bytes of each piece in one row of the prefetch stage. */
+std::array<uint64_t, kMaxPieces> stage_piece_bytes(const Store::Impl* store) {
   std::array<uint64_t, kMaxPieces> bytes{};
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     for (uint32_t layer = 0; layer < store->n_layer; ++layer)
       bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
+  return bytes;
+}
+
+/* The compact prefetch stage is bought when prefetch first starts, or by
+ * Fit. `stage_bytes`, when given, receives its size, bought now or before. */
+bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
+  const std::array<uint64_t, kMaxPieces> bytes = stage_piece_bytes(store);
   if (stage_bytes) {
     *stage_bytes = 0;
     for (uint32_t p = 0; p < store->n_pieces; ++p)
@@ -2427,8 +2063,10 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   ++store->tick;
   if (layer == 0) {
     store->stats.tokens += n_tokens;
-    if (n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows)
+    if (narrow_pass(policy, n_tokens)) {
+      ++store->stats.narrow_passes;
       store->stats.narrow_tokens += n_tokens;
+    }
   }
   const uint64_t now = store->clock[layer];
   std::vector<uint8_t>& missing = store->missing;
@@ -2681,8 +2319,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       return abandon();
     }
     store->stats.read_wait_ns += store->readers->last_wait_ns();
-    const bool narrow =
-        n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows;
+    const bool narrow = narrow_pass(policy, n_tokens);
     if (narrow) {
       store->stats.narrow_read_wait_ns += store->readers->last_wait_ns();
       store->stats.narrow_bytes_read += demand_bytes;
@@ -2930,6 +2567,28 @@ uint64_t Store::FloorBytes() const {
 
 bool Store::InDeviceMemory() const {
   return impl_->dedicated_heap;
+}
+
+uint64_t Store::PendingStageBytes() const {
+  uint64_t total = 0;
+  if (!impl_->stage_pairs)
+    for (const uint64_t bytes : stage_piece_bytes(impl_.get()))
+      total += bytes * impl_->policy.prefetch_stage_rows;
+  return total;
+}
+
+std::optional<uint64_t> SmallHeapFreeBytes() {
+  size_t heap_free = 0, heap_total = 0;
+  if (!platform::DevicePagesUseHostMemory())
+    return std::nullopt;
+  if (mem::MemGetInfo(&heap_free, &heap_total) != hipSuccess) {
+    (void)hipGetLastError();
+    return std::nullopt;
+  }
+  const auto host = platform::QueryHostMemory();
+  if (!host || mem::HeapCoversHost(heap_total, host->total_bytes))
+    return std::nullopt;
+  return heap_free;
 }
 
 uint64_t Store::AvailableBytes() const {

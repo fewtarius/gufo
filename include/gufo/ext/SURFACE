@@ -15,10 +15,12 @@ include/gufo/ext/embeddings.hpp
 include/gufo/ext/experimental/admission_query.hpp
 include/gufo/ext/experimental/arch.hpp
 include/gufo/ext/experimental/audio_generation.hpp
+include/gufo/ext/experimental/audio_resample.hpp
 include/gufo/ext/experimental/context_fit.hpp
 include/gufo/ext/experimental/cpu_topology.hpp
 include/gufo/ext/experimental/device_error.hpp
 include/gufo/ext/experimental/device_lora.hpp
+include/gufo/ext/experimental/dflash2_drafter.hpp
 include/gufo/ext/experimental/dispatch_telemetry.hpp
 include/gufo/ext/experimental/expert_stream.hpp
 include/gufo/ext/experimental/frame_postprocess.hpp
@@ -148,10 +150,12 @@ src/families/qwen/npu/qwen3_prefill.hpp
 src/families/qwen/qwen4exp_engine/dflash2.hpp
 src/families/qwen/qwen4exp_engine/dflash2_policy.hpp
 src/families/qwen/qwen4exp_engine/engine.hpp
+src/families/qwen/qwen4exp_engine/mask_builder.hpp
 src/families/qwen/qwen4exp_engine/mtp_costs.hpp
 src/families/qwen/qwen4exp_engine/mtp_policy.hpp
 src/families/qwen/qwen4exp_engine/primitives.hpp
 src/families/qwen/qwen4exp_engine/runner.hpp
+src/families/qwen/qwen4exp_engine/screened_row.hpp
 src/families/qwen/qwen4exp_engine/stages.hpp
 src/families/qwen/qwen4exp_engine/weight_source.hpp
 src/families/qwen/qwen4exp_kernels/hc_mix.hpp
@@ -170,6 +174,7 @@ src/families/qwen/vision/encoder.hpp
 src/families/qwen/vision/image_cache.hpp
 src/families/qwen/vision/prompt.hpp
 src/formats/audio_decode/cpp/audio.hpp
+src/formats/audio_decode/cpp/resample.hpp
 src/formats/gguf/cpp/gguf_identity.hpp
 src/formats/gguf/cpp/gguf_reader.hpp
 src/formats/image/image.hpp
@@ -269,6 +274,7 @@ src/runtime/sampling/sampling.hpp
 src/runtime/sampling/text_sampling_defaults.hpp
 src/runtime/sched/cancellable_gate.hpp
 src/runtime/sched/profile.hpp
+src/runtime/speculative/dflash2/dflash2_drafter.hpp
 src/runtime/speculative/draft_backend.hpp
 src/runtime/speculative/prompt_lookup.hpp
 src/runtime/speculative/speculative_verifier.hpp

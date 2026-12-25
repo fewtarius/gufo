@@ -64,12 +64,15 @@ SpeculativeSettings ResolveSpeculativeSettings(
   return settings;
 }
 
-std::string ImpliedSpeculativeBackend(const std::string& dflash_model_path,
+std::string ImpliedSpeculativeBackend(const std::string& mtp_model_path,
+                                      const std::string& dflash_model_path,
                                       const std::string& dspark_model_path) {
   if (!dspark_model_path.empty())
     return "dspark";
   if (!dflash_model_path.empty())
     return "dflash2";
+  if (!mtp_model_path.empty())
+    return "mtp";
   return "";
 }
 
@@ -162,6 +165,30 @@ void ApplySpeculativeSettings(const SpeculativeSettings& settings,
     config->dflash_policy =
         ext::ParseTextDFlashDraftPolicy(settings.draft_policy);
   }
+}
+
+std::string SpeculationLogFields(const ext::TextSpeculativeConfig& config,
+                                 std::optional<std::uint32_t> runner_limit) {
+  std::string backend = "off";
+  switch (config.backend) {
+    case ext::TextSpeculativeBackend::kDFlash:
+      backend = "dflash2";
+      break;
+    case ext::TextSpeculativeBackend::kDSpark:
+      backend = "dspark";
+      break;
+    case ext::TextSpeculativeBackend::kMtp:
+      backend = "mtp";
+      break;
+    case ext::TextSpeculativeBackend::kDisabled:
+      if (runner_limit.value_or(0) != 0)
+        backend = "package";
+      break;
+  }
+  return "speculative=" + backend + " draft_limit=" +
+         std::to_string(runner_limit.value_or(config.max_draft_tokens)) +
+         (config.draft_policy.empty() ? std::string()
+                                      : " draft_policy=" + config.draft_policy);
 }
 
 }  // namespace gufo::server

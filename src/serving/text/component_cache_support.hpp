@@ -6,9 +6,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -18,11 +23,15 @@
 #include <vector>
 
 #include "src/ext/host_budget.hpp"
+#include "src/runtime/cache/checkpoint_events.hpp"
+#include "src/runtime/cache/component_resources.hpp"
 #include "src/runtime/cache/disk_catalog.hpp"
 #include "src/runtime/cache/retention.hpp"
 #include "src/runtime/logging/logging.hpp"
+#include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/serving/text/component_text_cache.hpp"
+#include "src/serving/text/selection_partitions.hpp"
 
 namespace gufo::server::component_cache_detail {
 
@@ -159,6 +168,123 @@ inline std::size_t FixedCheckpointBytes(
   return bytes;
 }
 
+// The most tokens a checkpoint can hold within `budget`. An upper bound: it
+// ignores the metadata the ledger already charges and other conversations.
+inline std::size_t CoveredTokens(
+    std::span<const cache::ComponentDescriptor> components,
+    std::size_t budget) {
+  const auto fixed = FixedCheckpointBytes(components);
+  std::size_t per_token = 0;
+  for (const auto& d : components)
+    if (d.kind == cache::ComponentKind::kAppendRows)
+      per_token += d.row_bytes;
+  if (budget <= fixed)
+    return 0;
+  return per_token ? (budget - fixed) / per_token
+                   : std::numeric_limits<std::size_t>::max();
+}
+
+// A checkpoint larger than the RAM budget is captured for disk only, so an
+// explicit budget that cannot hold one of the whole context stops holding
+// a long conversation's checkpoints in RAM past `covered_tokens`. Rows grow
+// with the conversation; private states and windows are a fixed charge.
+// `covered_tokens` is an upper bound: it ignores the metadata the ledger
+// already charges and assumes one conversation, whatever `--sessions` is.
+inline void WarnBudgetBelowContext(
+    std::span<const cache::ComponentDescriptor> components, std::size_t budget,
+    std::size_t context) {
+  const auto fixed = FixedCheckpointBytes(components);
+  std::size_t per_token = 0;
+  for (const auto& d : components)
+    if (d.kind == cache::ComponentKind::kAppendRows)
+      per_token += d.row_bytes;
+  if (!per_token || !context)
+    return;
+  const auto covered = CoveredTokens(components, budget);
+  if (covered >= context)
+    return;
+  Logger::Warn(
+      "cache",
+      "schema=component-cache-v1 event=ram_budget_below_context "
+      "option=--cache-ram-bytes budget_bytes=" +
+          std::to_string(budget) +
+          " covered_tokens=" + std::to_string(covered) +
+          " context_tokens=" + std::to_string(context) +
+          " bytes_per_token=" + std::to_string(per_token) +
+          " needed_bytes=" + std::to_string(fixed + context * per_token));
+}
+
+// Whether evicting `checkpoint` can give sessions a page back
+// (ComponentCacheResources::returns_page).
+inline bool ReturnsPage(const cache::Checkpoint& checkpoint,
+                        const std::function<bool(const void*)>& returns_page) {
+  const auto returned = [&](const cache::Payload& payload) {
+    // Rows not copied out of their slot yet hold backing for the copy.
+    if (payload.BorrowedFrom())
+      return true;
+    const auto owner = payload.Owner();
+    return owner && returns_page(owner.get());
+  };
+  return std::ranges::any_of(checkpoint.Components(), [&](const auto& c) {
+    return (c.private_state && returned(*c.private_state)) ||
+           (c.tail && returned(*c.tail)) ||
+           std::ranges::any_of(c.chunks, [&](const auto& chunk) {
+             return returned(chunk.Storage());
+           });
+  });
+}
+
+// Idle sessions' accounts, each with the tokens whose pages it keeps.
+using SessionTails =
+    std::vector<std::pair<std::shared_ptr<mem::StateAccount>, std::size_t>>;
+
+// Tokens past its live frontier whose pages an idle session keeps; null when
+// it keeps every page. A starved pool needs them all. While the cache's pages
+// are lent, the rows sessions map ahead stay (the models' 8192): each turn
+// would only map them again.
+inline std::optional<std::size_t> IdleSpareTokens(
+    const cache::ComponentCacheResources& resources) {
+  if (resources.state_starved && resources.state_starved())
+    return 0;
+  if (resources.lent_backing_bytes && resources.lent_backing_bytes())
+    return 8192;
+  return std::nullopt;
+}
+
+// Returns the pages past those tokens to the state page pool, or to the cache
+// when it lent them.
+inline void TrimTails(const SessionTails& tails) {
+  const auto start = Clock::now();
+  std::size_t bytes = 0, sessions = 0;
+  for (const auto& [account, tokens] : tails) {
+    if (account->mapped_bytes() <= account->BytesFor(tokens))
+      continue;
+    const auto released = account->TrimTo(tokens);
+    bytes += released;
+    sessions += released != 0;
+  }
+  if (bytes)
+    Logger::Info("memory",
+                 "event=session_tails_released bytes=" + std::to_string(bytes) +
+                     " sessions=" + std::to_string(sessions) + " ms=" +
+                     std::to_string(std::chrono::duration<double, std::milli>(
+                                        Clock::now() - start)
+                                        .count()));
+}
+
+// Backing bytes that captures hold. Without the RAM cache only captures on
+// their way to disk hold any.
+inline std::size_t StagedBytes(const cache::ResourceLedger& ledger) {
+  const auto snapshot = ledger.Snapshot();
+  std::size_t held = 0;
+  for (const auto category : {cache::ResourceCategory::kBackingAssigned,
+                              cache::ResourceCategory::kBackingMaterialized,
+                              cache::ResourceCategory::kPrivateState,
+                              cache::ResourceCategory::kPrivateTail})
+    held += snapshot.bytes[static_cast<std::size_t>(category)];
+  return held;
+}
+
 // Keeps published chunks on disk for the captures that inherit them: pins on
 // published checkpoints, and the coverage of a still-queued capture they
 // inherit from. Under the serving mutex.
@@ -273,8 +399,208 @@ private:
   std::size_t capacity_, size_{};
 };
 
+// No default case, so -Wswitch names a reason added without a string.
+inline const char* RemovalReason(cache::RetentionReason reason) noexcept {
+  switch (reason) {
+    case cache::RetentionReason::kByteCapacity:
+      return "byte_capacity";
+    case cache::RetentionReason::kRecordCapacity:
+      return "record_capacity";
+    case cache::RetentionReason::kExactReplacement:
+      return "replaced";
+    case cache::RetentionReason::kEditedTail:
+      return "edited_tail";
+    case cache::RetentionReason::kInvalid:
+      return "invalid";
+    case cache::RetentionReason::kShutdown:
+      return "shutdown";
+    case cache::RetentionReason::kExplicit:
+      return "explicit";
+    // Reasons of admissions and refusals, which remove nothing.
+    case cache::RetentionReason::kCaptured:
+      return "captured";
+    case cache::RetentionReason::kCaptureFailure:
+      return "capture_failure";
+    case cache::RetentionReason::kCancelled:
+      return "cancelled";
+  }
+  return "unknown";
+}
+
+inline const char* RemovalReason(cache::DiskRemoval reason) noexcept {
+  switch (reason) {
+    case cache::DiskRemoval::kExpired:
+      return "expired";
+    case cache::DiskRemoval::kInvalid:
+      return "invalid";
+    case cache::DiskRemoval::kReplaced:
+      return "replaced";
+    case cache::DiskRemoval::kEvicted:
+      return "evicted";
+  }
+  return "unknown";
+}
+
+inline std::uint64_t PayloadBytes(const cache::Checkpoint& checkpoint) {
+  std::uint64_t bytes = 0;
+  for (const auto& component : checkpoint.Components()) {
+    for (const auto& chunk : component.chunks)
+      bytes += chunk.Storage().Bytes();
+    if (component.tail)
+      bytes += component.tail->Bytes();
+    if (component.private_state)
+      bytes += component.private_state->Bytes();
+  }
+  return bytes;
+}
+
+// A checkpoint that was not queued for writing to disk.
+inline void LogPersistenceSkipped(const char* reason, std::size_t tokens,
+                                  const char* source,
+                                  cache::CheckpointId id = {},
+                                  cache::CheckpointId pending = {}) noexcept {
+  try {
+    auto line = std::string(
+                    "schema=component-cache-v1 event=persistence_skipped "
+                    "reason=") +
+                reason + " tokens=" + std::to_string(tokens) +
+                " source=" + source;
+    if (id.value)
+      line += " checkpoint_id=" + std::to_string(id.value);
+    if (pending.value)
+      line += " pending_checkpoint_id=" + std::to_string(pending.value);
+    Logger::Info("cache", line);
+  } catch (...) {
+  }
+}
+
+inline const char* PersistenceError(const std::exception& error) noexcept {
+  return dynamic_cast<const std::bad_alloc*>(&error) ? "allocation" : "error";
+}
+
+// Reports both tiers' checkpoints to the --cache-events log
+// (cache::CheckpointEventLog::Active). `model` and `digest` are the cache's
+// stock identity and digest, read once checkpoints exist.
+class CheckpointReporter final : public cache::DiskCatalogObserver {
+public:
+  CheckpointReporter(std::shared_ptr<cache::CheckpointEventLog> log,
+                     const cache::Identity& model,
+                     const cache::CompatibilityDigest& digest)
+      : model_(model),
+        digest_(digest),
+        source_(std::move(log), cache::RandomContentKey()) {}
+  void SetKey(const cache::ContentKey& key) { source_.SetKey(key); }
+  void Describe(cache::CheckpointId id, const cache::InputIdentity& input) {
+    const std::lock_guard lock(inputs_mutex_);
+    if (inputs_.size() == kDescribed)
+      inputs_.pop_front();
+    inputs_.emplace_back(id.value,
+                         std::make_shared<const cache::InputIdentity>(input));
+  }
+  void Emit(const cache::RetentionEvent& e) noexcept {
+    const auto ram = cache::CheckpointTier::kRam;
+    switch (e.action) {
+      case cache::RetentionAction::kAdmitted:
+        if (e.admitted)
+          if (const auto partition = SelectionPartitions::DigestOf(
+                  model_, digest_, e.admitted->Compatibility()))
+            source_.Stored(
+                ram, e.admitted->Id().value,
+                {*partition, e.admitted->Tokens(), e.admitted->Input(),
+                 e.admitted->Purpose(), PayloadBytes(*e.admitted), 0,
+                 InputAt(e.admitted->Id())});
+        break;
+      case cache::RetentionAction::kRemoved:
+        source_.Removed(ram, e.checkpoint.value, RemovalReason(e.reason));
+        break;
+      case cache::RetentionAction::kTouched:
+        source_.Touched(ram, e.checkpoint.value);
+        break;
+      case cache::RetentionAction::kRefused:
+        break;
+    }
+  }
+  void Tracked(const cache::DiskDescription& description,
+               std::span<const cache::Token> tokens,
+               std::int64_t used_at) noexcept override {
+    const auto& manifest = description.Manifest();
+    source_.Stored(
+        cache::CheckpointTier::kDisk, manifest.checkpoint.value,
+        {manifest.compatibility, tokens, manifest.input, manifest.purpose,
+         PayloadBytes(manifest), used_at, InputAt(manifest.checkpoint)});
+  }
+  void Removed(const cache::DiskDescription& description,
+               cache::DiskRemoval reason) noexcept override {
+    source_.Removed(cache::CheckpointTier::kDisk,
+                    description.Manifest().checkpoint.value,
+                    RemovalReason(reason));
+  }
+  void Touched(cache::CheckpointId id, std::int64_t used_at) noexcept override {
+    source_.Touched(cache::CheckpointTier::kDisk, id.value, used_at);
+  }
+
+private:
+  // The identities Describe() told for checkpoint `id`; empty when none.
+  [[nodiscard]] std::function<std::span<const std::uint8_t>(cache::Rows)>
+  InputAt(cache::CheckpointId id) noexcept {
+    const std::lock_guard lock(inputs_mutex_);
+    const auto it = std::ranges::find(
+        inputs_, id.value, [](const auto& entry) { return entry.first; });
+    if (it == inputs_.end())
+      return {};
+    try {
+      return [input = it->second](cache::Rows count) {
+        // Generated tokens keep the prompt's identity.
+        return input->At(std::min(count, input->TokenCount()));
+      };
+    } catch (const std::bad_alloc&) {
+      return {};
+    }
+  }
+  const cache::Identity& model_;
+  const cache::CompatibilityDigest& digest_;
+  cache::CheckpointEventSource source_;
+  // Checkpoints and manifests keep only the identity at their own boundary,
+  // so the latest captures with inputs are remembered here until they are
+  // stored. Captures run outside the cache's lock.
+  static constexpr std::size_t kDescribed = 64;
+  std::mutex inputs_mutex_;
+  std::deque<
+      std::pair<std::uint64_t, std::shared_ptr<const cache::InputIdentity>>>
+      inputs_;
+};
+
+// Logs retention and, with --cache-events, reports checkpoints. One pointer
+// beside the vtable: the cache's own charged size barely changes when off.
 class Events final : public cache::RetentionEventSink {
 public:
+  static constexpr const char* kKeyFile = "cache-events.key";
+  Events(const cache::Identity& model,
+         const cache::CompatibilityDigest& digest) {
+    if (auto log = cache::CheckpointEventLog::Active())
+      reporter_ =
+          std::make_unique<CheckpointReporter>(std::move(log), model, digest);
+  }
+  // Keys content ids with the disk cache's persistent key, so they survive a
+  // restart, and reports the disk tier's checkpoints from now on.
+  void Observe(cache::DiskCatalog& catalog,
+               const std::filesystem::path& directory) {
+    if (!reporter_)
+      return;
+    reporter_->SetKey(cache::LoadContentKey(directory / kKeyFile));
+    catalog.SetObserver(reporter_.get());
+  }
+  // Tells the input identities along checkpoint `id`, captured just now, so
+  // its parent can be found before an input it added. Best effort.
+  void Describe(cache::CheckpointId id,
+                const cache::InputIdentity& input) noexcept {
+    if (!reporter_ || input.Complete().empty())
+      return;
+    try {
+      reporter_->Describe(id, input);
+    } catch (...) {
+    }
+  }
   void Emit(const cache::RetentionEvent& e) noexcept override {
     try {
       Logger::Info(
@@ -289,7 +615,12 @@ public:
               " ledger_bytes=" + std::to_string(e.ledger_bytes));
     } catch (...) {
     }
+    if (reporter_)
+      reporter_->Emit(e);
   }
+
+private:
+  std::unique_ptr<CheckpointReporter> reporter_;
 };
 
 // The terms behind a claimed host ceiling (the last ceiling sample), with the
@@ -322,6 +653,7 @@ inline std::string BackingFields(
          std::to_string(resources.committed_backing_bytes()) +
          " backing_surrendered_bytes=" +
          bytes(resources.surrendered_backing_bytes) +
+         " backing_lent_bytes=" + bytes(resources.lent_backing_bytes) +
          " backing_capacity_bytes=" + bytes(resources.backing_capacity_bytes) +
          " backing_limited=" + (limit ? limit : "none");
 }
@@ -342,6 +674,83 @@ inline std::string HostReserveMessage(std::size_t sessions,
          ". Use fewer --sessions, a smaller --context, a smaller "
          "--cache-ram-reserve-bytes, or --cache-ram-bytes off to serve "
          "without RAM checkpoints";
+}
+
+inline std::string BorrowFields(std::size_t borrowable,
+                                const mem::UsableBorrow& usable) {
+  return " borrowable_bytes=" + std::to_string(borrowable) +
+         " usable_borrow_bytes=" + std::to_string(usable.bytes) +
+         " host_free_floor_bytes=" +
+         std::to_string(usable.host_free_floor_bytes);
+}
+
+// Adds the cache's lender grant and removes it if construction unwinds before
+// the cache takes ownership of it.
+class LenderGrantGuard {
+public:
+  ~LenderGrantGuard() {
+    if (owned_ && bytes_)
+      mem::StateLedger::Process().RemoveLenderGrant(bytes_);
+  }
+  void Add(std::size_t grant) {
+    bytes_ = grant;
+    if (grant) {
+      mem::StateLedger::Process().AddLenderGrant(grant);
+      owned_ = true;
+    }
+  }
+  void Disarm() noexcept { owned_ = false; }
+
+private:
+  std::size_t bytes_{};
+  bool owned_{};
+};
+
+[[noreturn]] inline void RefuseRamAdmission(std::size_t sessions,
+                                            std::size_t requested,
+                                            std::size_t available,
+                                            const mem::UsableBorrow& usable) {
+  const auto sample = ext::SampleHostMemory();
+  Logger::Warn("cache",
+               "schema=component-cache-v1 event=ram_cache_refused sessions=" +
+                   std::to_string(sessions) + " usable_borrow_bytes=" +
+                   std::to_string(usable.bytes) + " host_free_floor_bytes=" +
+                   std::to_string(usable.host_free_floor_bytes) + " " +
+                   ext::DescribeHostMemory(sample));
+  // The reserve the refusal is judged against is the one the sample caps.
+  throw std::runtime_error(HostReserveMessage(sessions, requested, available,
+                                              ext::HostReserveBytes(sample)));
+}
+
+// A positive budget whose backing committed less than its prepared reserve at
+// load still serves; captures grow it once host memory frees. Name why it came
+// up short, leaving only refusals freed memory cannot cure.
+inline void LogDeferredBacking(const cache::ComponentCacheResources& resources,
+                               std::size_t budget, std::size_t borrowable,
+                               const mem::UsableBorrow& usable) {
+  if (!budget || !resources.committed_backing_bytes)
+    return;
+  const auto capacity = resources.backing_capacity_bytes
+                            ? resources.backing_capacity_bytes()
+                            : budget;
+  const auto prepared = std::min(cache::kPreparedBackingBytes, capacity);
+  const auto committed = resources.committed_backing_bytes();
+  if (committed >= prepared)
+    return;
+  const char* reason = resources.backing_load_limit
+                           ? resources.backing_load_limit()
+                       : resources.backing_limit ? resources.backing_limit()
+                                                 : nullptr;
+  Logger::Warn(
+      "cache",
+      "schema=component-cache-v1 event=backing_deferred budget_bytes=" +
+          std::to_string(budget) +
+          " committed_bytes=" + std::to_string(committed) + " prepared_bytes=" +
+          std::to_string(prepared) + BorrowFields(borrowable, usable) +
+          " reason=" + (reason ? reason : "none") + " " +
+          ext::DescribeHostMemory(ext::SampleHostMemory()) +
+          ", the cache grows once the host frees memory; use "
+          "--cache-ram-bytes off to disable it");
 }
 
 inline void LogRestoreFailure(std::size_t tokens,

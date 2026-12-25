@@ -12,7 +12,9 @@ gufo bench --model "$MODEL" --n-prompt 2048 --n-gen 128
 
 `--n-prompt`, `--n-gen` and `--n-depth` (tokens already in the context) take
 comma-separated lists: each prompt length and each generation length is a
-separate test, run at each depth. Also:
+separate test, run at each depth. An installed model's ID drafts with its
+installed drafter; add `--speculative off` to measure one token per step.
+Also:
 
 - `--repetitions N`: measure each combination N times, 1 by default.
 - `--concurrency n,n,...`: simultaneous requests, 1 to 8. Prefill speed is
@@ -21,7 +23,8 @@ separate test, run at each depth. Also:
   measure their concurrent requests with the serving benchmark.
 - `--validate-prefill N`: also prefill the first N prompt tokens in one batch
   and one token at a time, compare the logits, and fail when they disagree.
-- `--verbose`: print timings in detail, with the latency breakdown.
+- `--verbose`: print timings in detail, with the latency breakdown. NemoChonk
+  Nano, Inkling 2 Mini and Loom packages print the engine's log instead.
 
 `gufo eval` sends a pinned set of questions to a running server and grades the
 answers, to check that a setup gives correct results as well as fast ones.

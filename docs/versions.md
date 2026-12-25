@@ -38,11 +38,11 @@ Until a release is tagged, `stable` is the newest qualified state and
 | Channel | Tags | Contents |
 | --- | --- | --- |
 | [This fork](https://github.com/fewtarius/gufo/tags) | `vX.Y.Z` | Source at that revision |
-| [Upstream releases](https://github.com/gufo-org/gufo/releases) | `vX.Y.Z` | Upstream source, Debian package and Windows ZIP |
-| [APT repository](https://github.com/gufo-org/apt#install) | `X.Y.Z-1` | Upstream releases, as the `gufo` Debian package for Debian 13 |
+| [Upstream releases](https://github.com/gufo-org/gufo/releases) | `vX.Y.Z` | Upstream source, the Debian packages, the Linux archive and the Windows ZIP |
+| [APT repository](https://github.com/gufo-org/apt#install) | `X.Y.Z-1`, `X.Y.Z-1deb14` | Upstream releases, as the `gufo` package for Debian 13 and Debian 14 |
 | [AUR package](https://aur.archlinux.org/packages/gufo) | `X.Y.Z-1` | Upstream releases, as the community-maintained `gufo` package, updated after each release is published; a recipe fix raises the last number |
 | Container images | `X.Y.Z`, `X.Y`, `latest` | Upstream builds only; they do not contain this fork's models |
-| Container images | `edge`, `sha-<revision>` | Upstream development builds, updated continuously |
+| Container images | `edge` | Upstream development builds, updated daily |
 | Nix flake | `github:fewtarius/gufo/vX.Y.Z` | The fork at that tag |
 
 A released version never changes. The container images and the Debian package

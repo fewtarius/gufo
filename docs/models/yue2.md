@@ -17,12 +17,9 @@ YuE2 needs two directories: the model and an audio decoder. `YuE2-Vae` is the
 decoder for listening; `YuE2-Vae-legacy` is the one behind the published
 WildSongBench scores.
 
-```sh
-gufo model install yue2-3b          # or yue2-3b-legacy
-```
-
-The install puts the decoder in the model's `vae` directory, where Gufo looks
-for it. To download by hand instead:
+The first `gufo serve` of `yue2-3b` or `yue2-3b-legacy`
+[downloads](README.md#model-files) both and puts the decoder in the model's
+`vae` directory, where Gufo looks for it. To download by hand instead:
 
 ```sh
 hf download m-a-p/YuE2-3B --revision 8f24312f187763b9854adeec87e437e2b03bbff1 \
@@ -94,8 +91,8 @@ quality; see the [implementation notes](../internal/models/yue2/README.md) and
 
 ## Performance
 
-As of December 12, 2026, on Strix Halo under Linux, a 43.6-second song from a
-supplied 227-token score takes 24.0 s: 12.6 s for the semantic tokens, 10.4 s
+As of December 24, 2026, on Strix Halo under Linux, a 43.6-second song from a
+supplied 227-token score takes 23.8 s: 12.3 s for the semantic tokens, 10.5 s
 for the acoustic solve and 0.8 s for the decoder. Planning a score first adds
 the planning stage, about 20 s for a 930-token score. See the
 [benchmarks](https://gufo.blog/benchmarks/yue2).

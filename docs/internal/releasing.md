@@ -101,14 +101,74 @@ merges stay separable from fork work.
 `main` does not exist in this repository. Upstream history is reachable through
 the `upstream` remote, and a mirror branch only invited the two to disagree.
 
-## Extension API
+## Extension API versioning
 
-The extension API is versioned separately from Gufo and does not follow these
-tags. Its version is `0.MINOR.REVISION`: a revision only adds, and a minor bump
-may break source compatibility. CMake derives the revision from the active
-series in `include/gufo/ext/api-series.json` plus the count of records under
-`include/gufo/ext/changes/<major>.<minor>/`; a change to a public contract adds a
-record. The extension API and the experimental `extensions` flake argument sit
-outside Gufo's release surface, so an extension API break alone needs no `!`,
-while a CLI, HTTP or public flake break does. See
-[the extension API](../extension-api.md#versions) for what that promises.
+The extension API is versioned separately and sits outside Gufo's release
+surface: an extension API break alone doesn't need `!`, while a CLI, HTTP or
+public flake break does. The flake's experimental `extensions` argument is
+outside the surface too.
+
+The version is `0.MINOR.REVISION`. A revision only adds; a minor bump may break
+source compatibility. Extensions request a floor within one minor series. After
+1.0, minor bumps are additive and breaking changes bump the major, with an
+adapter for the previous major for at least 60 days where feasible and
+configure-time deprecation reports. Compatibility means rebuilding from source;
+there is no binary ABI promise. Experimental hooks graduate only by explicit
+review after 60 unchanged days. API 1.0 stays gated by the RFC criteria (the
+measured text surface, an external pilot, a pinned external compatibility
+fixture, five additive features and a real 60-day period); no 1.0 claim is made
+today.
+
+**Change records.** Every declaration or contract change in the
+[SURFACE](../../include/gufo/ext/SURFACE) closure (forwarded core and cache
+headers included), the manifest schema or the public CMake contracts needs the
+`ext-api` label and one new, descriptively named record under
+`include/gufo/ext/changes/<major>.<minor>/`, as the
+[record instructions](../../include/gufo/ext/changes/README.md) describe.
+Paths reachable only through the no-promise headers under
+`include/gufo/ext/experimental/` and `include/gufo/ext/families/`, listed in
+[NO_PROMISE](../../include/gufo/ext/NO_PROMISE), stay in `SURFACE` but need no
+label or record and don't advance the revision; a path a versioned header also
+reaches keeps the rule. All `SURFACE` paths still feed the extension build ID,
+so a module rebuilds when any of them changes.
+A fix inside `cmake/GufoExtension.cmake` or `cmake/GufoExtensionDiscovery.cmake`
+that changes no contract takes the `ext-api-not-affected` label instead, with
+the reason in the PR body; it adds no record and keeps the revision.
+Records are never edited, renamed or removed. In-tree extensions are fixed in
+the same pull request.
+
+**Revision.** [api-series.json](../../include/gufo/ext/api-series.json) sets
+`major`, `minor` and `revision_base`; the revision is `revision_base` plus the
+number of records in the active series, excluding `baseline.md`. CMake
+generates the version header from it, also without Git metadata. Two parallel
+additive pull requests each add a record, and merging both advances the revision
+twice with no shared counter to reconcile. Branch revisions are provisional: an
+extension that needs an unmerged API pins that Gufo revision and picks its floor
+after the merge. A breaking change explicitly advances the series in
+`api-series.json` and adds a record in the new series; that transition is
+reviewed, never inferred.
+
+```sh
+python3 tools/ci/check-extension-api.py --write        # after header or include changes
+python3 tools/ci/check-extension-api.py --changelog /tmp/gufo-extension-api-changes.md
+```
+
+In pull requests, CI runs `check-extension-api.py --base <base-sha> --labels
+<labels>`. Its token check counts inline bodies, initializers and CMake and
+schema statements; comments and whitespace don't trigger it.
+
+## Extension selection in builds
+
+| Build | Selection |
+| --- | --- |
+| `nix build` (`.#default`), CMake presets, Devlab | Discovery: every supported in-tree extension |
+| `.#release`, the release-tag Windows ZIP | `GUFO_EXTENSIONS_FROM_LOCK=ON`: exactly [extensions.lock](../../extensions.lock) |
+| Toolboxes images | The default package with the release version; `gufo.override { extensionsFromLock = true; }` would select the lock |
+
+The lock is an exact name list, family dependencies included, validated in
+every configure. Hosted CPU checks build a real lock-mode executable and reject
+artifact-key, option-name and model-ID collisions between shipped and unshipped
+extensions. They don't establish HIP behavior or performance: when a change
+affects providers, run the functional, numerical and performance gates on the
+shipped lock-mode HIP build as well. [Extension build](extension-build.md)
+describes selection in full.

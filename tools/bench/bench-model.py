@@ -17,9 +17,8 @@ Single-user depths below --min-depth (default 4096) are skipped: depth 0 is the
 first request after a load and its timing is not reliable.
 
 Only models with docs/internal/models/<model>/artifacts/bench.json have a
-model-bench runner. Companion and studio models (ASR, TTS, image, embedding,
-reranking) also write their samples under OUT/bench/samples/; they need ffmpeg
-on PATH; the dev shell (`nix develop`) has it.
+model-bench runner. ASR, TTS, image and decision models also write their samples
+under OUT/bench/samples/; they need ffmpeg on PATH; the dev shell (`nix develop`) has it.
 
 Examples:
   tools/bench/bench-model.py qwen4-35b-a3b --variants q4
@@ -61,7 +60,12 @@ WEIGHTS = {
         "q4": {"gguf": "qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf", "draft": "qwen27-q4/*DFlash2*.gguf"},
         "q8": {"gguf": "qwen27-q8/*Q8*.gguf", "draft": "qwen27-q8/*DFlash2*.gguf"}},
     # extension models (--model-dir): keyed by their bench.json `model.docs`
-    "lfm3": {"default": {"gguf": "lfm3-1.7b/LFM3-1.7B-Q8_0.gguf"}},
+    "lfm3": {"default": {"gguf": "lfm3-1.7b/LFM3-1.7B-Q8_0.gguf", "draft": "lfm3-1.7b/*DFlash2*.gguf"}},
+    "lfm3-vl": {"default": {"gguf": "lfm3-vl-2b/LFM3-VL-2B-Q8_0.gguf",
+                            "mmproj": "lfm3-vl-2b/mmproj-LFM3-VL-2B-BF16.gguf",
+                            "draft": "lfm3-vl-2b/*DFlash2*.gguf"}},
+    "d1-omni-2b": {"default": {"weights": "d1-omni-2b/d1-Omni-2B-Q8_0.gguf",
+                               "mmproj": "d1-omni-2b/mmproj-d1-Omni-2B-BF16.gguf"}},
     # companion and studio models: snapshot directories (`weights`); `asr` times live captions
     "qwen3-asr": {"default": {"weights": "qwen3-asr"}},
     "qwen3-tts": {

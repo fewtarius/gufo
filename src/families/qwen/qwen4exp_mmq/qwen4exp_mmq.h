@@ -3,6 +3,14 @@
 #include <hip/hip_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+
+// Whether slot rows of k values have a down view, the kernels that read them
+// in expert order: Flash-Next (640) and Qwen4-35B-A3B (512). The 320 rows of a
+// Flash-Next TP rank have none.
+constexpr bool qwen4exp_mmq_moe_down_view(int k) {
+  return k == 640 || k == 512;
+}
+
 extern "C" {
 int qwen4exp_mmq_init(int device);
 
@@ -93,9 +101,9 @@ int qwen4exp_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
                                  uint32_t* counters, int M, int K, float margin,
                                  hipStream_t stream);
 
-// qwen4exp_mmq_q4_K_sketch_vec_preq for N (1-8) caller-quantized rows at
-// K = 2048, row t's logits at out + t * out_stride: each row gets its one-row
-// launch's logits. counters holds qwen4exp_mmq_q4_K_sketch_counters() words,
+// qwen4exp_mmq_q4_K_sketch_vec_preq for N (1-8) caller-quantized rows, row
+// t's logits at out + t * out_stride: each row gets its one-row launch's
+// logits. counters holds qwen4exp_mmq_q4_K_sketch_counters() words,
 // zero between launches.
 int qwen4exp_mmq_q4_K_sketch_rows_preq(const void* codes, const void* scales,
                                        const float* row_scales, const void* W,
@@ -106,16 +114,137 @@ int qwen4exp_mmq_q4_K_sketch_rows_preq(const void* codes, const void* scales,
 // Device counter words of the Q4_K draft head sketch.
 int qwen4exp_mmq_q4_K_sketch_counters(void);
 
+// The planar Q8_0 output head (q8_planar.hpp, head_screen.hip.cpp): an M x K
+// Q8_0 head (M >= 256 a multiple of its group rows, at most 8; K a multiple
+// of 256 up to 4096; 128-byte aligned) in its own bytes, laid out so that
+// its screen reads half of them.
+// 0 when qwen4exp_mmq_q8_0p_convert takes the Q8_0 head W; 1 when a scale
+// leaves no room for the layout's codes (negative, non-finite or at least
+// 2^-7) or the shape does not fit; < 0 on a HIP failure. Synchronizes
+// `stream`.
+int qwen4exp_mmq_q8_0p_convertible(const void* W, int M, int K,
+                                   hipStream_t stream);
+// Rewrites W in place as a planar head and returns 0, or returns
+// qwen4exp_mmq_q8_0p_convertible's nonzero status, leaving it unchanged.
+// Synchronizes `stream`.
+int qwen4exp_mmq_q8_0p_convert(void* W, int M, int K, hipStream_t stream);
+// qwen4exp_mmq_q8_0_dense_vec_preq (ungated) over a planar head: the same
+// logits bit for bit, for N of 1 to 48 or a multiple of 32.
+int qwen4exp_mmq_q8_0p_dense_vec_preq(const void* W, const void* X_q8,
+                                      float* out, int M, int N, int K,
+                                      hipStream_t stream);
+// Head row `row` as K / 32 Q8_0 blocks at dst.
+int qwen4exp_mmq_q8_0p_row_to_q8_0(const void* W, int M, int K, int row,
+                                   void* dst, hipStream_t stream);
+// The two-bit sketch of a planar head (head_sketch.hpp), which its screen
+// scans instead of the head's upper bits. Returns 0, 1 when the head has none
+// (values that are not finite, or only tiny ones), or < 0; its size is 0 for a
+// shape without one (K other than 2048 and 2560). Synchronizes
+// `stream`.
+size_t qwen4exp_mmq_head_sketch_bytes(int M, int K);
+int qwen4exp_mmq_q8_0p_head_sketch(const void* W, int M, int K, void* sketch,
+                                   hipStream_t stream);
+int qwen4exp_mmq_q6_Kp_head_sketch(const void* W, int M, int K, void* sketch,
+                                   hipStream_t stream);
+
+// The screened head: for each of N (1-8) caller-quantized rows, the head rows
+// that can be among its selection's `top` largest logits, with their exact
+// qwen4exp_mmq_q8_0p_dense_vec_preq logits.
+//
+// One input row's selection. `quiet` and `allowed` number row masks (M bits
+// each, whole words) of `masks`, or are -1. The rows whose bit is set in
+// `quiet` (penalized tokens: a penalty lowers a logit by at most `penalty`,
+// INFINITY for any amount) count towards `top` with their logit less
+// `penalty`; those whose bit is clear in `allowed` (tokens a grammar
+// excludes) are left out altogether. `top` is clamped to 1 to
+// qwen4exp_mmq_q8_0p_screen_max_top().
+typedef struct {
+  uint32_t top;
+  int32_t quiet;
+  int32_t allowed;
+  float span;
+  float penalty;
+} qwen4exp_mmq_screen_selection;
+// A kept row and its logit.
+typedef struct {
+  uint32_t row;
+  float value;
+} qwen4exp_mmq_screen_entry;
+// Entries of one input row in `kept`: a header whose value is the threshold,
+// then, in no particular order, every row that is not left out and whose
+// logit is finite and at least the threshold. When the last entry is written
+// some may be missing. The threshold is at most the larger of the `top`-th
+// largest logit that counts and the largest one less `span`, and -inf when
+// neither is there.
+enum { QWEN4EXP_MMQ_SCREEN_KEPT = 2048 };
+// Device bytes of the scratch, zeroed once before the first launch.
+size_t qwen4exp_mmq_q8_0p_screen_scratch_bytes(void);
+// The largest `top` a screened head serves.
+int qwen4exp_mmq_q8_0p_screen_max_top(void);
+// kept[t * QWEN4EXP_MMQ_SCREEN_KEPT]: input row t's entries, in device or
+// mapped host memory; the launch leaves unused entries as they are. `bounds`
+// is scratch of N * M floats. `selections` (N of them) and `masks` are device
+// memory read when the launch runs: one captured graph serves every
+// selection. `sketch` is the head's sketch, or null to scan the head itself.
+int qwen4exp_mmq_q8_0p_screen_head_preq(
+    const void* W, const void* sketch, const void* X_q8, float* bounds,
+    void* scratch, int M,
+    int N, int K, const qwen4exp_mmq_screen_selection* selections,
+    const unsigned* masks, qwen4exp_mmq_screen_entry* kept,
+    hipStream_t stream);
+
+// logits[i]: head row rows[i]'s qwen4exp_mmq_q8_0p_dense_vec_preq logit for
+// one caller-quantized row, for i < count; `rows` and `logits` may be mapped
+// host memory.
+int qwen4exp_mmq_q8_0p_head_rows_preq(const void* W, const void* X_q8, int M,
+                                      int K, const int32_t* rows, int count,
+                                      float* logits, hipStream_t stream);
+
+// The planar Q6_K output head (q6k_planar.hpp, q6k_head_screen.hip.cpp): an
+// M x 2048 Q6_K head (M >= 256 a multiple of 8, 128-byte aligned, gfx1151)
+// in its own bytes, laid out so that its screen skips the codes' lower bits.
+// 1 when qwen4exp_mmq_q6_Kp_convert takes such a head, else 0.
+int qwen4exp_mmq_q6_Kp_convertible(const void* W, int M, int K);
+// Rewrites W in place as a planar head; synchronizes `stream`.
+int qwen4exp_mmq_q6_Kp_convert(void* W, int M, int K, hipStream_t stream);
+// qwen4exp_mmq_q6_K_head_wmma_preq over a planar head: the same logits bit
+// for bit, for N of 1 to qwen4exp_mmq_q6_K_head_rows().
+int qwen4exp_mmq_q6_Kp_head_preq(const void* W, const void* X_q8, float* out,
+                                 int M, int N, int K, hipStream_t stream);
+// qwen4exp_mmq_q8_0p_screen_head_preq over a planar Q6_K head, with the same
+// scratch and limits.
+int qwen4exp_mmq_q6_Kp_screen_head_preq(
+    const void* W, const void* sketch, const void* X_q8, float* bounds,
+    void* scratch, int M,
+    int N, int K, const qwen4exp_mmq_screen_selection* selections,
+    const unsigned* masks, qwen4exp_mmq_screen_entry* kept,
+    hipStream_t stream);
+
+// qwen4exp_mmq_q8_0p_head_rows_preq over a planar Q6_K head.
+int qwen4exp_mmq_q6_Kp_head_rows_preq(const void* W, const void* X_q8, int M,
+                                      int K, const int32_t* rows, int count,
+                                      float* logits, hipStream_t stream);
+
 // Gate/up of 9-64 tokens over expert groups the caller already wrote from
 // ids (RouterBatch; moe_route.hpp's layout, counters included). x_q8, when
 // set, is x quantized as quantize_row_q8_1 does it. Same results as
-// qwen4exp_mmq_moe_gated_vec.
+// qwen4exp_mmq_moe_gated_vec. For gfx1151 Q4_K/Q5_K 512 x 2048 with eight
+// slots, 4-8 tokens take RouterFused's narrow layout instead: one record
+// per slot (expert, mask per token), then a count and its anchor indices.
 int qwen4exp_mmq_moe_gated_vec_routed(int weight_type, const void* gate,
                                       const void* up, const float* x,
                                       const void* x_q8, const int32_t* ids,
                                       int32_t* groups, float* out, int m,
                                       int k, int tokens, int experts,
                                       int experts_used, hipStream_t stream);
+// gfx1151 Wave32, 4..8 tokens with 8 slots each, Q5_K/Q6_K 512 -> 2048.
+// scratch: 576 bytes per slot. groups: aligned int4 array, count in x of
+// record zero, then (expert, first slot, low slot mask, high slot mask).
+int qwen4exp_mmq_moe_down_vec_masks(int weight_type, const void* W,
+                                    const float* x, void* scratch,
+                                    const int32_t* groups, float* out,
+                                    int slots, hipStream_t stream);
+
 // The down projection of `slots` one-expert rows (qwen4exp_mmq_moe_vec with
 // one expert per row) with the slot order and runs the caller already wrote
 // from ids: order holds sorted_ids[slots], slot_of_rank[slots], runs.
@@ -142,8 +271,9 @@ int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
 // One token's routed gate/up (qwen4exp_mmq_moe_gated_vec_preq, SwiGLU rows in
 // gate_out) and down projection (qwen4exp_mmq_moe_vec's expert-ordered route
 // over those rows, into down_out) in two launches: the gated launch also
-// quantizes the down input. m must be a multiple of 512; counters holds
-// experts_used * m / 32 zeroed words and is left zero.
+// quantizes the down input. m must have a down view
+// (qwen4exp_mmq_moe_down_view); counters holds experts_used * m / 32 zeroed
+// words and is left zero.
 int qwen4exp_mmq_moe_gated_down_vec(int gate_type, const void* gate,
                                const void* up, const void* x_q8,
                                const int32_t* ids, float* gate_out,

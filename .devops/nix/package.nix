@@ -6,6 +6,7 @@
   runCommand,
   pkg-config,
   makeWrapper,
+  removeReferencesTo,
   icu,
   # Only for revisions before the Rust PNG encoder (the CI timing baseline).
   libpng,
@@ -47,6 +48,10 @@
   # With `checked`: CTest labels whose test executables the package also
   # builds and bundles (tools/ci/ctest_bundle.py), for Devlab's GPU runners.
   ctestLabels ? [ ],
+  # With `checked`: build every test target as well, the compile check of the
+  # GPU tests that no hosted job runs. CI builds it in its own job, so the
+  # checked package that Devlab waits for does not wait for test objects.
+  buildTests ? false,
   # GPU code objects in the binary; the HIP runtime loads the one that matches
   # the device. rocmPackages must carry kernels for every target listed.
   gpuTargets ? [ "gfx1151" ],
@@ -63,7 +68,7 @@ let
   });
   # The CI timing baseline builds an older revision with this definition; before
   # the Cargo workspace, the lockfile sat next to the PNG decoder.
-  cargoSetup = import ./rust-cargo.nix {
+  cargo = import ./rust-cargo.nix {
     inherit lib rustPlatform;
     lockFile =
       if builtins.pathExists (sourceRoot + "/Cargo.lock") then
@@ -71,6 +76,7 @@ let
       else
         sourceRoot + "/src/core/png_decode/Cargo.lock";
   };
+  cargoSetup = cargo.setup;
   # The CI timing baseline builds an older revision with this definition;
   # before the Rust audio decoder, EmbeddingGemma 2 linked libsndfile and soxr.
   hasRustAudio = builtins.pathExists (sourceRoot + "/src/formats/audio_decode/Cargo.toml");
@@ -109,6 +115,16 @@ let
   hasExtensions = builtins.pathExists (sourceRoot + "/extensions.lock");
   # Revisions before extension modules have no SDK to install.
   hasExtensionSdk = builtins.pathExists (sourceRoot + "/cmake/GufoExtensionSdk.cmake");
+  # Revisions before compressed, DWARF-free device code have no check for it.
+  hasDeviceCodeCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-device-code.py");
+  hasReleaseBuildCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-release-build.py");
+  # The check and the bundle reader it imports; the production source has no tools.
+  deviceCodeCheck = lib.cleanSourceWith {
+    src = sourceRoot + "/tools/ci";
+    name = "device-code-check";
+    filter = path: _type:
+      builtins.elem (baseNameOf path) [ "check-device-code.py" "check-kernel-resources.py" ];
+  };
   # The NPU designs build as a derivation of their own from this sourceRoot
   # (the CI timing baseline overrides it), so the package build does not
   # recompile them for every source change. Older revisions compile them in
@@ -167,6 +183,7 @@ let
 in
 assert lib.versions.majorMinor rocmPackages.clr.version == "10.1";
 assert ctestLabels == [ ] || checked;
+assert !buildTests || checked;
 stdenv.mkDerivation ({
   pname = if checked then "gufo-checked" else "gufo";
   version = packageVersion;
@@ -183,6 +200,7 @@ stdenv.mkDerivation ({
     ninja
     pkg-config
     makeWrapper
+    removeReferencesTo
     rustToolchain
     rocmPackages.clr
     # cmake/hip_ccache_device.py, the HIP compiler launcher under ccache.
@@ -227,6 +245,9 @@ stdenv.mkDerivation ({
     "-DGUFO_FFPROBE_EXECUTABLE=${ffmpeg-headless}/bin/ffprobe"
     "-DCMAKE_HIP_COMPILER=${rocmPackages.llvm.clang}/bin/clang"
     "-DCMAKE_HIP_ARCHITECTURES=${lib.concatStringsSep ";" gpuTargets}"
+    # Shipped packages carry no DWARF in GPU code objects; the checked one
+    # keeps it, like the gpu-test preset.
+    "-DGUFO_DEVICE_DEBUG_INFO=${if checked then "ON" else "OFF"}"
   ] ++ lib.optional (xrt != null) "-DXRT_DIR=${xrt}/opt/xilinx/xrt/share/cmake/XRT"
   ++ lib.optional (npuDesigns != null) "-DGUFO_NPU_PREBUILT_DESIGNS=${npuDesigns}/share/gufo/npu"
   ++ lib.optional (iron != null && npuDesigns == null) "-DGUFO_IRON_PYTHON=${iron}/bin/python3"
@@ -273,8 +294,21 @@ stdenv.mkDerivation ({
     fi
   '';
 
+  # The vendored crate sources must never reach a runtime closure (panic
+  # locations name them unless remapped, see rust-cargo.nix).
+  disallowedRequisites = lib.optional (cargo.vendor != null) cargo.vendor;
+
   doInstallCheck = true;
-  postFixup = ''
+  postFixup = lib.optionalString (loomRuntime != null) ''
+    # The loom extension compiles in the build tree's libloom_text_embed
+    # (GUFO_LOOM_BUILD_LIBRARY) as a fallback after the installed lib/gufo
+    # copy; the package needs only its own copy.
+    remove-references-to -t ${loomRuntime} $out/bin/gufo
+  '' + lib.optionalString (loomRuntime != null && ctestLabels != [ ]) ''
+    # Bundled test executables that link the extensions carry the same
+    # fallback; Devlab runs them from the unpacked bundle, never the build tree.
+    find $out/libexec/gufo-tests -type f -exec remove-references-to -t ${loomRuntime} {} +
+  '' + ''
     # HIP loads ROCr transitively. Select the patched ABI-compatible runtime
     # without rebuilding the unchanged HIP/BLAS compiler and kernel libraries.
     # XRT locates its amdxdna plugin beside libxrt_coreutil, which the NPU
@@ -301,6 +335,20 @@ stdenv.mkDerivation ({
     test ! -e $out/bin/gufo-kernel-bench
     test -f $out/share/licenses/gufo/LICENSE
     test -f $out/share/licenses/gufo/third-party/LICENSE.ds4
+  '' + lib.optionalString (!checked && hasDeviceCodeCheck) ''
+    # Shipped GPU code: compressed offload bundles, no DWARF.
+    python3 ${deviceCodeCheck}/check-device-code.py $out \
+      --bundler ${rocmPackages.llvm.clang}/bin/clang-offload-bundler
+  '' + lib.optionalString (releaseVersion != null && !checked && hasReleaseBuildCheck) ''
+    # Shipped programs: no assertions or debug checks.
+    python3 ${sourceRoot + "/tools/ci/check-release-build.py"} $out/bin
+  '' + lib.optionalString (loomRuntime != null) ''
+    # The package carries its own libloom_text_embed (see postFixup); the
+    # extension SDK, which pins the build inputs, may name the Loom runtime.
+    if grep -rlaF ${loomRuntime} $out; then
+      echo "$out refers to ${loomRuntime}" >&2
+      exit 1
+    fi
   '' + lib.optionalString (npuDesigns != null) ''
     # Timing baselines may predate the generated manifest.
     if test -f npu-artifacts.txt; then
@@ -331,7 +379,7 @@ stdenv.mkDerivation ({
   '';
 
   passthru = {
-    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels gpuTargets;
+    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels buildTests gpuTargets;
     extensionMetadata = import ./extension-metadata.nix {
       inherit lib sourceRoot extensions extensionsFromLock;
     };
@@ -353,14 +401,18 @@ stdenv.mkDerivation ({
   };
 } // lib.optionalAttrs checked {
   # BUILD_TESTING=ON adds every test target to `all`; build only what the
-  # package installs, and install without building `all`.
+  # package installs, and install without building `all`, unless `buildTests`
+  # asks for every test target.
   buildPhase = ''
     runHook preBuild
+  '' + (if buildTests then ''
+    targets=(all)
+  '' else ''
     targets=(gufo)
     if ninja -t targets all | grep -q '^gufo_npu_xrt:'; then
       targets+=(gufo_npu_xrt)
     fi
-  '' + lib.optionalString (ctestLabels != [ ]) ''
+  '') + lib.optionalString (ctestLabels != [ ]) ''
     tests=$(python3 ../tools/ci/ctest_bundle.py targets --build . \
       ${lib.concatMapStringsSep " " (label: "--label ${lib.escapeShellArg label}") ctestLabels})
     targets+=($tests)

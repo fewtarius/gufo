@@ -41,7 +41,18 @@
       "title": "Qwen-Image-2.1-Turbo",
       "category": "image",
       "asset": "image-turbo",
-      "service": "image"
+      "service": "image",
+      "ctest": [
+        {
+          "labels": [
+            "qwen-image-gpu"
+          ],
+          "rules": [
+            "image",
+            "shared-qwen-eager"
+          ]
+        }
+      ]
     },
     "qwen-image": {
       "title": "Qwen-Image-2.1",
@@ -56,12 +67,14 @@
       "priority": 20,
       "paths": [
         "src/models/qwen_image_21/**",
-        "tests/models/qwen_image_21/**",
         "tools/models/qwen_image_21/**",
         "src/serving/*/image*",
         "src/serving/*/sdapi*",
+        "src/serving/api/router/src/painter.rs",
         "src/protocol/image_request/**",
-        "tests/functional/image_service.py"
+        "tests/functional/image_service.py",
+        "src/ext/image.hpp",
+        "src/cli/dispatch/src/serve/image.rs"
       ],
       "owners": [
         "image"

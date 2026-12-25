@@ -35,7 +35,6 @@ gufo_extension_target(
     cache_adapter.cpp
     runner.cpp
     provider.cpp
-    dflash2.cpp
     vision/vision_image.cpp
     vision/mmproj_gguf.cpp
   LINK_LIBRARIES
@@ -50,8 +49,6 @@ if(TARGET gufo_inkling2_hip)
     SOURCES
       hip/kernels.hip
       hip/fast.hip
-      hip/q8_ops.hip
-      hip/dflash2.hip
       vision/vision_encoder.hip
   )
   target_compile_options(gufo_inkling2_hip PRIVATE
@@ -123,9 +120,9 @@ gufo_extension_target(
     gufo_inkling2_hip
 )
 gufo_extension_target(
-  NAME inkling2_dflash2_kernels_test
+  NAME inkling2_dflash2_dense_test
   SOURCES
-    tests/spec/dflash2_kernels_test.cpp
+    tests/spec/dflash2_dense_test.cpp
   LINK_LIBRARIES
     gufo_inkling2_hip
     hip::host
@@ -160,11 +157,11 @@ endif()
 
 if(TARGET inkling2_probe_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
-  set_tests_properties(inkling2.probe PROPERTIES LABELS inkling2)
+  set_tests_properties(inkling2.probe PROPERTIES LABELS "cpu;inkling2")
 endif()
 if(TARGET inkling2_policy_test)
   add_test(NAME inkling2.policy COMMAND inkling2_policy_test)
-  set_tests_properties(inkling2.policy PROPERTIES LABELS inkling2)
+  set_tests_properties(inkling2.policy PROPERTIES LABELS "cpu;inkling2")
 endif()
 if(TARGET inkling2_kv_q8_test)
   add_test(NAME inkling2.kv_q8 COMMAND inkling2_kv_q8_test)
@@ -172,5 +169,9 @@ if(TARGET inkling2_kv_q8_test)
 endif()
 if(TARGET inkling2_text_test)
   add_test(NAME inkling2.text COMMAND inkling2_text_test)
-  set_tests_properties(inkling2.text PROPERTIES LABELS inkling2 SKIP_RETURN_CODE 77)
+  set_tests_properties(inkling2.text PROPERTIES LABELS "cpu;inkling2")
+  add_test(NAME inkling2.text_model
+    COMMAND inkling2_text_test --external-model)
+  set_tests_properties(inkling2.text_model PROPERTIES
+    LABELS "cpu;inkling2;external-model" SKIP_RETURN_CODE 77)
 endif()

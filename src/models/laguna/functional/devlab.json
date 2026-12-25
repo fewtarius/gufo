@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "fork-laguna",
+      "priority": 20,
+      "paths": [
+        "src/models/laguna/**"
+      ],
+      "owners": []
+    }
+  ]
+}

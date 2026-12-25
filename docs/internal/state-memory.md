@@ -88,6 +88,27 @@ what it reclaimed (at least 32 MiB, at most 512 MiB), it stops reclaiming for
 host. Cache no one reads again, such as a file read once before load, stays
 evicted and its pages stay in the pool.
 
+A pool below 256 free pages with no free block, no page to borrow and no room
+to reclaim is **starved** (`PagePoolStats::starved`): it retries every 250 ms,
+and writers make pages on their own threads.
+
+Sessions that do not share a cap keep every page they mapped, also those only
+an older, longer conversation used. On a short host many of those pages are
+the RAM cache's, **lent** to the session (see [below](#ram-cache-on-state-pages)):
+after five 150K-token prompts, Flash-Next sessions held 7.2 GB of an 8 GiB
+cache, and later 15K-token conversations found no room for a checkpoint
+(#2351). So the idle scheduler returns pages past each live frontier, by the
+rules of the first step of a [reclaim](#shared-session-state): a session
+without a live frontier keeps its pages, and so do rows a disk write still
+reads. No conversation is lost.
+
+- While the pool is starved, all of them go.
+- While any cache page is lent, those past the 8,192 rows sessions map ahead
+  go. A normal turn stays within them, so it has nothing to unmap or map again.
+
+Lent pages return to the cache, the others to the pool.
+`event=session_tails_released` logs the bytes, sessions and time.
+
 A page recycled from a released region is zeroed before reuse, as new pages
 are: tile reads masked past a frontier must never meet NaN patterns.
 
@@ -143,22 +164,35 @@ committed: the driver fills page tables on fault, and a first touch on a
 capture path cost up to 10 ms.
 
 The cache's **own grant** is what it would get without borrowing. On top of
-it, the cache may **borrow** the outstanding state, up to its cap. It commits
-2 GiB while loading and then grows as captures need it, as before. A segment
-takes state pages only from free 2 MiB blocks (`/proc/buddyinfo`) above the
-**free floor** (`mem::HostFreeFloorBytes()`: the background floor plus 4 GiB),
-so no cache page is made by compaction. A segment that cannot take
-state pages that way takes pinned host pages instead, within the cache's own
-grant, as before: page cache left by other files can hold free pages below
-the floor for a whole run, and the cache must still grow as far as without
-state pages. Only state pages are lent. When a region needs pages and
+it, the cache may **borrow** the outstanding state, up to its cap. The cache
+commits 2 GiB while loading and then grows as captures need it, as before.
+When the host cannot back borrowed state pages at load, the cache still
+loads: if it committed less than its prepared reserve it logs one
+`event=backing_deferred` warning, and a later capture grows the backing once
+host memory frees. A segment takes
+state pages only from free 2 MiB blocks (`/proc/buddyinfo`) above the
+**free floor** (`mem::HostFreeFloorBytes()`: the background floor plus
+`max(4 GiB, HostReserveBytes())`), so no cache page is made by compaction;
+while serving, `mem::HostFreeBytes()` and
+`mem::CanCreatePagesWithoutReclaim()` enforce that. A segment that cannot
+take state pages that way takes pinned host pages instead, within the cache's
+own grant, as before: page cache left by other files can hold free pages
+below the floor for a whole run, and the cache must still grow as far as
+without state pages; the refusal is then reported with reason
+`host_free_floor`, not the pinned check's `host_reserve`. Only state pages
+are lent. When a region needs pages and
 none can be made that way, the pool thread **lends** whole free cache pages to
 it instead: it evicts checkpoints by the cache's pressure order until enough
 2 MiB pages are free, then maps them into the region (cleared first). It
 skips the checkpoints an in-flight RAM restore found: the restore pins their
-pages, so evicting them frees nothing and costs the restore (#1432). The
-cache keeps its own mapping of a lent page, unused, and the page returns to it
-when the region releases it. Lending is a map: it never unmaps (which waits
+pages, so evicting them frees nothing and costs the restore (#1432). It also
+skips those whose payloads all sit where sessions cannot get them: in pinned
+segments, or in [shared pages](#shared-pages) a session still maps, as those of
+its own live conversation. When nothing is lendable it evicts nothing. Before,
+a pool below its low watermark emptied the cache every 250 ms without gaining a
+page, and each new checkpoint went with it (#2351). The cache keeps its own
+mapping of a lent page, unused, and the page returns to it when the region
+releases it. Lending is a map: it never unmaps (which waits
 for the device), unregisters (about 100 ms per 128 MiB, with a device drain)
 or creates a page under pressure.
 
@@ -175,8 +209,9 @@ them as outstanding a second time: every other budget sees what it saw before
 the cache borrowed. Pages within the own grant count as ordinary usage, as
 before.
 
-The load log reports `borrowable_bytes` and `own_grant_bytes` on the cache's
-`configured` event and `backing=state_pages` on `backing_prepared`. Without
+The load log reports `borrowable_bytes`, `usable_borrow_bytes` and
+`own_grant_bytes` on the cache's `configured` event and `backing=state_pages`
+on `backing_prepared`. Without
 virtual memory management, exportable pages or a CPU reservation of the range
 (Windows today), the cache keeps pinned host pages and does not borrow.
 
@@ -604,6 +639,16 @@ because unpinned registered pages evict for longer under compaction. Kernels
 take `hipHostGetDevicePointer`: on Windows the device address differs from the
 host pointer. Never register, unregister or free pinned host memory while serving under
 memory pressure: each costs 60-547 ms of queue evictions per 2 GiB.
+
+Never give `hipMemcpy` a pageable buffer of 1 MiB or more in a server. HIP
+registers the pages for the copy and leaves them registered afterwards, so
+the kernel evicts the GPU queues whenever it later moves or reclaims them, even
+file pages nothing reads any more. Upload tensors of a mapped file with
+`hip::WeightUpload` and stage everything else in `hip::HostAllocations`. A
+buffer only copies touch can pass `hipHostMallocNonCoherent`: with Gufo's
+patched ROCr the fallback is then driver memory, which compaction never moves.
+Containers usually need that fallback: Docker's default seccomp profile blocks
+io_uring, whatever the memlock limit.
 
 ## Restore streams
 

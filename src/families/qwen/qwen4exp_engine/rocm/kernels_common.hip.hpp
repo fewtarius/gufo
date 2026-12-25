@@ -298,7 +298,9 @@ template<bool kMix = true>
 __global__ void HcMixEpilogueF16Kernel(const __half* xn, const float* gate,
                                        const float* inject_w, float* mixed,
                                        __half* mixed_half, void* mixed_q8,
-                                       float* inject, std::uint32_t hidden) {
+                                       float* inject, std::uint32_t hidden,
+                                       std::size_t half_stride = 0,
+                                       std::size_t xn_pad = 0) {
   constexpr std::uint32_t kStreams = 4;
   const std::uint32_t part = blockIdx.x;
   const std::uint32_t t = blockIdx.y;
@@ -327,7 +329,7 @@ __global__ void HcMixEpilogueF16Kernel(const __half* xn, const float* gate,
   for (std::uint32_t s = 0; s < kStreams; ++s) {
     const std::size_t idx = (static_cast<std::size_t>(t) * hc_dim) +
                             (static_cast<std::size_t>(s) * hidden) + i;
-    v[s] = live ? Load4(xn + idx) : float4{0.0F, 0.0F, 0.0F, 0.0F};
+    v[s] = live ? Load4(xn + idx + t * xn_pad) : float4{0.0F, 0.0F, 0.0F, 0.0F};
     if (kMix && live) {
       const float4 g = *reinterpret_cast<const float4*>(gate + idx);
       acc.x += v[s].x * SigmoidF(g.x);
@@ -344,7 +346,8 @@ __global__ void HcMixEpilogueF16Kernel(const __half* xn, const float* gate,
     *reinterpret_cast<float4*>(mixed + static_cast<std::size_t>(t) * hidden +
                                i) = acc;
     if (mixed_half != nullptr) {
-      __half* out = mixed_half + (static_cast<std::size_t>(t) * hidden) + i;
+      __half* out =
+          mixed_half + (static_cast<std::size_t>(t) * half_stride) + i;
       *reinterpret_cast<__half2*>(out) = __floats2half2_rn(acc.x, acc.y);
       *reinterpret_cast<__half2*>(out + 2) = __floats2half2_rn(acc.z, acc.w);
     }
@@ -721,17 +724,36 @@ __device__ __forceinline__ void FusedClear(unsigned* counter) {
 // compact rows [pad_bounds[e] + j*BN, +BN) and scatters them to
 // out[rows_out[c]][row] (F32, or F16 with the SwiGLU applied when `out_half`
 // is given: the up projection then writes the down projection's input).
+
+/// Rows of the 128-row tile that starts at row `first` of its bucket.
+__device__ __forceinline__ int RoutedTileRows(int bucket_rows, int first) {
+  return min(128, bucket_rows - first);
+}
+
+/// Where the paired gate/up projection leaves column `col` of row `t` of the
+/// tile at row `first` when it writes no slots: the compact rows of the down
+/// projection's own tile, as 64-column panels [m / 64][rows][64]. One block
+/// writes, and one K64 stage reads, whole panels.
+__device__ __forceinline__ std::size_t RoutedPanelAt(int bucket_begin,
+                                                     int bucket_rows, int first,
+                                                     int t, int col,
+                                                     std::size_t m) {
+  return static_cast<std::size_t>(bucket_begin + first) * m +
+         static_cast<std::size_t>(
+             col / 64 * RoutedTileRows(bucket_rows, first) + t) *
+             64 +
+         col % 64;
+}
+
 constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 
-/// Lane i receives lane i ^ 16's value (XorLane(v, 16)) without tying the
-/// result to v: every lane is active, so the instruction's old operand is
-/// never read and needs no copy of v.
+/// Lane i receives lane i ^ 16's value (XorLane(v, 16)). Every lane is active,
+/// so fetching inactive lanes changes nothing, but it tells the compiler that
+/// the old value is never read: no register copy precedes the swap.
 __device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
-  std::uint32_t old;
-  asm("" : "=v"(old));
   return static_cast<std::uint32_t>(
-      __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
-                                   0x76543210, 0xfedcba98, false, false));
+      __builtin_amdgcn_permlanex16(0, static_cast<int>(v), 0x76543210,
+                                   0xfedcba98, /*fi=*/true, /*bc=*/false));
 }
 
 /// Four halves from four code bytes: 1024 + q as F16, minus `magic` (1024,
@@ -814,6 +836,95 @@ __device__ __forceinline__ std::uint32_t BatchPosition(
     return *row.start_pos + row.local;
   } else {
     return *start_pos + t;
+  }
+}
+
+/// One workgroup per row. Writes row t's selected complete blocks, in
+/// ascending order, to lists[t * capacity ..] and their number to counts[t].
+/// AttentionKernel would otherwise rebuild this list in every (head, split)
+/// block, walking all of the row's mask words each time.
+/// Invariant: a row has at most `capacity` selected blocks. SelectMarkKernel
+/// marks at most budget = indexer_top_k / compress_ratio blocks per row and
+/// the executor passes that budget as `capacity`, so the guards below never
+/// trigger; they only keep a broken invariant from writing out of bounds.
+template<std::uint32_t kBlock, std::uint32_t kWords>
+__device__ __forceinline__ void CompactSelection(const std::uint32_t* mask,
+                                                 std::uint32_t mask_words,
+                                                 std::uint32_t n_complete,
+                                                 std::uint32_t* lists,
+                                                 std::uint32_t* counts,
+                                                 std::uint32_t capacity) {
+  constexpr std::uint32_t kChunk = kBlock * kWords;
+  constexpr std::uint32_t kWaves = kBlock / 32;
+  __shared__ std::uint32_t wave_total[kWaves];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t i = threadIdx.x;
+  const std::uint32_t lane = i & 31u;
+  const std::uint32_t wave = i >> 5u;
+  // The position comes from the device, the row size from the host: blocks
+  // past mask_words have no mask bits and are not selected.
+  const std::uint32_t n_words = min((n_complete + 31) / 32, mask_words);
+  const std::uint32_t* words = mask + static_cast<std::size_t>(t) * mask_words;
+  std::uint32_t* out = lists + static_cast<std::size_t>(t) * capacity;
+  std::uint32_t written = 0;  // selected blocks of the earlier passes
+  for (std::uint32_t c0 = 0; c0 < n_words; c0 += kChunk) {
+    std::uint32_t bits[kWords];
+    std::uint32_t count = 0;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kWords; ++j) {
+      const std::uint32_t w = c0 + (i * kWords) + j;
+      bits[j] = w < n_words ? words[w] : 0u;
+      // Only complete blocks are listed.
+      if ((w + 1) * 32 > n_complete) {
+        bits[j] &= w * 32 >= n_complete ? 0u : (1u << (n_complete % 32)) - 1u;
+      }
+      count += __popc(bits[j]);
+    }
+    std::uint32_t incl = count;
+    for (std::uint32_t off = 1; off < 32; off <<= 1) {
+      const std::uint32_t v = __shfl_up(incl, off);
+      incl += lane >= off ? v : 0u;
+    }
+    if (lane == 31) {
+      wave_total[wave] = incl;
+    }
+    __syncthreads();
+    std::uint32_t base = 0;
+    std::uint32_t total = 0;
+    if constexpr (kWords == 1) {
+      // The narrow selector uses up to 32 waves. Scan their counts in
+      // parallel rather than accumulating 32 dependent LDS reads.
+      std::uint32_t prefix = lane < kWaves ? wave_total[lane] : 0;
+#pragma unroll
+      for (std::uint32_t off = 1; off < kWaves; off <<= 1) {
+        const auto v = __shfl_up(prefix, off);
+        prefix += lane >= off ? v : 0u;
+      }
+      const auto prev = __shfl(prefix, (wave + 31) % 32);
+      base = wave == 0 ? 0 : prev;
+      total = __shfl(prefix, kWaves - 1);
+    } else {
+      for (std::uint32_t w = 0; w < wave; ++w)
+        base += wave_total[w];
+      for (std::uint32_t w = 0; w < kWaves; ++w)
+        total += wave_total[w];
+    }
+    std::uint32_t slot = written + base + incl - count;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kWords; ++j) {
+      const std::uint32_t w = c0 + (i * kWords) + j;
+      for (std::uint32_t b = bits[j]; b != 0; b &= b - 1) {
+        if (slot < capacity) {
+          out[slot] = (w * 32) + static_cast<std::uint32_t>(__builtin_ctz(b));
+        }
+        ++slot;
+      }
+    }
+    written += total;
+    __syncthreads();  // wave_total is rewritten by the next pass
+  }
+  if (i == 0) {
+    counts[t] = min(written, capacity);
   }
 }
 

@@ -3,6 +3,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/families/qwen/qwen4exp_model/kv_format.hpp"
 #include "src/platform/os/module.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -303,6 +304,7 @@ Session::~Session() {
     return;
   (void)hipFree(rollback_table_);
   (void)hipFree(ring_allocation_);
+  (void)hipFree(screen_inputs_);
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
@@ -588,6 +590,7 @@ void Session::Reset(bool reuse_scratch) {
   mtp_.position = 0;
   mtp_.residual_valid = false;
   mtp_.blocks = 0;
+  projection_epoch_ = 0;
   const Config& c = owner_->config();
   const auto zero = [&](void* pointer, std::size_t bytes) {
     const auto result = hipMemsetAsync(pointer, 0, bytes, owner_->stream());
@@ -647,10 +650,6 @@ Executor::~Executor() {
   }
   if (side_stream_ != nullptr)
     (void)hipStreamDestroy(side_stream_);
-  if (prefetch_stream_ != nullptr)
-    (void)hipStreamDestroy(prefetch_stream_);
-  if (step_stream_ != nullptr)
-    (void)hipStreamDestroy(step_stream_);
   if (beside_stream_ != nullptr)
     (void)hipStreamDestroy(beside_stream_);
   if (stream_ != nullptr) {
@@ -719,6 +718,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
+  int device;
+  hipDeviceProp_t properties;
+  e->halo_wave32_ = hipGetDevice(&device) == hipSuccess &&
+                    hipGetDeviceProperties(&properties, device) == hipSuccess &&
+                    properties.warpSize == 32 &&
+                    gufo::hip::IsStrixHalo(properties.gcnArchName);
+  e->halo_mtp_ = e->halo_wave32_ && e->speculative();
   if (!Check(PrepareW8A8GemmWave64(), "wide Q8 GEMM preparation", error_msg))
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
@@ -746,14 +752,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
              "side stream fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
              "side stream join event", error_msg) ||
-      !Check(hipStreamCreate(&e->prefetch_stream_), "prefetch stream",
-             error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
              "prefetch fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
              "prefetch join event", error_msg) ||
-      !Check(hipStreamCreate(&e->step_stream_), "step prefetch stream",
-             error_msg) ||
       !Check(hipEventCreateWithFlags(&e->step_fork_, hipEventDisableTiming),
              "step prefetch event", error_msg) ||
       !Check(hipStreamCreateWithFlags(&e->beside_stream_, hipStreamNonBlocking),
@@ -988,8 +990,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
-    // The draft token and its confidence (float bits), one host transfer.
-    s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
     s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
@@ -997,9 +997,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
             sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
     s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
     s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    // Final selection consumes intermediate IDs before writing its scores.
-    // Pack those scores behind the 64 returned IDs for one host transfer.
-    s.mtp_scores = reinterpret_cast<float*>(s.mtp_ids + kMtpCandidates);
+    // The draft head's selection writes these from the device
+    // (SelectDraftToken, SelectDraftCandidates).
     if (!Check(e->host_allocations_.Allocate(&e->mtp_token_host_,
                                              2 * sizeof(std::int32_t)),
                "pinned draft token", error_msg) ||
@@ -1009,8 +1008,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
     std::construct_at(e->mtp_candidates_host_);
-    e->mtp_candidates_host_->size =
-        std::min<std::size_t>(c.vocab_size, kMtpCandidates);
     const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
@@ -1040,6 +1037,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
     }
   }
+  if (model.head_planar() && !e->AllocateScreen(a, error_msg))
+    return nullptr;
   for (void* p : a) {
     if (p == nullptr) {
       return nullptr;
@@ -1070,6 +1069,31 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->default_stages_ = options.stages == nullptr ||
                          typeid(*options.stages) == typeid(fn::Stages);
     e->lazy_rollback_ = e->default_stages_;
+    if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
+        c.vocab_size == 248320) {
+      // GreedyMtpPredictions handles at most seven drafts per call.
+      void* mapped = nullptr;
+      if (!Check(e->host_allocations_.Allocate(
+                     &e->greedy_host_, 7 * sizeof(ArgmaxCandidate),
+                     hipHostMallocMapped | hipHostMallocCoherent),
+                 "pinned greedy predictions", error_msg) ||
+          !Check(hipHostGetDevicePointer(&mapped, e->greedy_host_, 0),
+                 "mapped greedy predictions", error_msg))
+        return nullptr;
+      e->greedy_mapped_ = static_cast<ArgmaxCandidate*>(mapped);
+    }
+    if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
+        model.tp_world_size() == 1 && c.hc_count == 4 &&
+        model.token_embd().type == GgmlType::kQ8_0 &&
+        !model.token_embd().format_state) {
+      const auto& fc = model.mtp().nextn_fc_embedding;
+      if (fc.type == GgmlType::kQ8_0 && !fc.format_state && fc.rows == hidden &&
+          fc.cols == hidden) {
+        e->mtp_embeddings_ = f32(e->mtp_embedding_ids_.size() * hidden);
+        if (!e->mtp_embeddings_)
+          return nullptr;
+      }
+    }
     e->stage_impl_.executor = e.get();
     const auto& layers = model.layers();
     e->stage_layers_.reserve(layers.size());
@@ -1224,7 +1248,7 @@ bool Executor::CarveRowScratch(
     return static_cast<std::int32_t*>(bytes(n * sizeof(std::int32_t)));
   };
   s.tokens = i32(T);
-  // Room for rows padded by kHalfRowPad (HalfRowsGemm).
+  // Room for rows padded by kHalfRowPad.
   s.x_half =
       bytes(T * (model.max_half_cols() + kHalfRowPad) * sizeof(std::uint16_t));
   s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
@@ -1234,7 +1258,7 @@ bool Executor::CarveRowScratch(
                       bytes(T * hc_dim * sizeof(std::uint16_t)))
                 : nullptr;
   s.xn = f32(T * hc_dim);
-  s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
+  s.xn_half = static_cast<__half*>(bytes(T * XnHalfStride() * sizeof(__half)));
   s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
   s.lo = f32(T * c.hc_low_rank);
   s.mixed = f32(T * hidden);
@@ -1469,12 +1493,26 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   // backs past the frontier. Pooled keys are regions backed whole, so
   // checkpoints share their pages like the K/V's.
   const SessionStateLayout layout = DeclareSessionState(mode, max_context);
+  if (layout.frontier_bytes) {
+    if (!Check(s->frontier_storage_.Allocate(
+                   &s->pinned_frontier_, layout.frontier_bytes,
+                   hipHostMallocMapped | hipHostMallocCoherent),
+               "pinned session logits", error_msg))
+      return nullptr;
+    if (layout.frontier_bytes > c.vocab_size * sizeof(float)) {
+      void* mapped = nullptr;
+      if (!Check(hipHostGetDevicePointer(&mapped, s->pinned_frontier_, 0),
+                 "mapped session logits", error_msg))
+        return nullptr;
+      s->mapped_frontier_ = static_cast<float*>(mapped);
+    }
+  }
   s->state_ = gufo::mem::SessionState::Create(layout.state, error_msg);
   if (!s->state_)
     return nullptr;
   const auto& state = *s->state_;
   s->account_ = state.account();
-  s->allocated_bytes_ = state.allocated_bytes();
+  s->allocated_bytes_ = state.allocated_bytes() + layout.frontier_bytes;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const auto& ids = layout.layers[il];
     if (c.IsLinearLayer(il)) {
@@ -1543,18 +1581,31 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   }
   const auto& output = model_->draft_source();
   const std::size_t row_bytes = model_->output_row_bytes();
+  // The tables hold Q8_0 rows: a planar head's rows convert back.
+  const bool planar = PlanarHead(output);
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= output.rows) {
       AssignError(error_msg, "draft table token out of range");
       return false;
     }
+    auto* row = session.mtp_.draft_rows + (first + i) * row_bytes;
+    if (planar) {
+      if (qwen4exp_mmq_q8_0p_row_to_q8_0(
+              output.data, static_cast<int>(output.rows),
+              static_cast<int>(output.cols), ids[i], row, stream_) != 0) {
+        AssignError(error_msg, "draft table row failed");
+        return false;
+      }
+    } else if (!Check(hipMemcpyAsync(
+                          row,
+                          static_cast<const std::uint8_t*>(output.data) +
+                              static_cast<std::size_t>(ids[i]) * row_bytes,
+                          row_bytes, hipMemcpyDeviceToDevice, stream_),
+                      "draft table row", error_msg)) {
+      return false;
+    }
     // The ID goes by value, so no host buffer has to outlive the call.
-    if (!Check(hipMemcpyAsync(session.mtp_.draft_rows + (first + i) * row_bytes,
-                              static_cast<const std::uint8_t*>(output.data) +
-                                  static_cast<std::size_t>(ids[i]) * row_bytes,
-                              row_bytes, hipMemcpyDeviceToDevice, stream_),
-               "draft table row", error_msg) ||
-        !Check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(
+    if (!Check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(
                                      session.mtp_.draft_ids + first + i),
                                  ids[i], 1, stream_),
                "draft table id", error_msg))
@@ -1689,16 +1740,17 @@ bool Executor::DraftTableLogits(const Session& session, const float* x,
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,
-                           float* logits, bool use_sketch,
-                           std::string* error_msg) const {
+                           float* logits, std::string* error_msg) const {
   const auto& prefix = model_->draft_output();
   const auto& sketch = model_->draft_sketch();
-  if (use_sketch && sketch.codes != nullptr && prefix.type == GgmlType::kQ4_K &&
+  if (sketch.codes != nullptr && prefix.type == GgmlType::kQ4_K &&
       prefix.format_state == nullptr) {
     // Exact logits for the rows that can hold the argmax, sketch logits for
     // the rest (DeviceModel::SetDraftVocab): the argmax is the dense head's,
     // and the confidence gate sums sketch terms for the tail (0.2% of
-    // measured gate decisions differed from the dense head's).
+    // measured gate decisions differed from the dense head's). A sampled
+    // proposal is drawn from these logits: verification corrects for any
+    // distribution it came from.
     Q8Input q;
     if (!Quantize(x, 1, prefix.cols, &q, error_msg))
       return false;
@@ -1722,7 +1774,7 @@ bool Executor::DraftSketchLogits(const float* x, std::uint32_t rows,
   const auto& prefix = model_->draft_output();
   const auto& sketch = model_->draft_sketch();
   if (sketch.codes == nullptr || prefix.type != GgmlType::kQ4_K ||
-      prefix.format_state != nullptr || prefix.cols != 2048 || rows == 0 ||
+      prefix.format_state != nullptr || rows == 0 ||
       rows + 2 >
           static_cast<std::uint32_t>(qwen4exp_mmq_q4_K_sketch_counters()))
     return true;
@@ -2011,6 +2063,18 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   if (options_.text_lora)
     layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
   if (mode == core::SessionMode::kSpeculative) {
+    if (halo_mtp_ && default_stages_ && has_mtp() &&
+        model_->tp_world_size() == 1 && c.vocab_size == 248320) {
+      const auto& head = model_->output_q6k();
+      const bool direct = !head.empty() && head.cols == c.hidden_size &&
+                          head.rows == c.vocab_size &&
+                          !model_->output().format_state;
+      static_assert(kMaxFrontierRows == kVecBatch);
+      const auto rows =
+          std::min(direct ? std::min(kVecBatch, max_speculative()) : 1u,
+                   frontier_rows_cap_);
+      layout.frontier_bytes = rows * c.vocab_size * sizeof(float);
+    }
     // Wide copy verification keeps every verified trunk hidden row for the
     // draft catch-up (target_hidden); h is the draft block's own row.
     layout.mtp_target_hidden = state.Fixed(
@@ -2065,7 +2129,8 @@ std::size_t Executor::SessionBytes(core::SessionMode mode,
                                    std::optional<KvFormat> format) const {
   const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
                                                : gufo::mem::StateBytes::kSize;
-  return DeclareSessionState(mode, max_context, format).state.Bytes(count) +
+  const auto layout = DeclareSessionState(mode, max_context, format);
+  return layout.state.Bytes(count) + layout.frontier_bytes +
          RollbackBytes(rollback_depth);
 }
 

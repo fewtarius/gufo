@@ -4,14 +4,16 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/ci'))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/ci'))
 SPEC = importlib.util.spec_from_file_location(
-    'ctest_bundle', Path(__file__).resolve().parents[2] / 'tools/ci/ctest_bundle.py')
+    'ctest_bundle', ROOT / 'tools/ci/ctest_bundle.py')
 bundle = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bundle)
 
@@ -23,22 +25,22 @@ def prop(name, value):
 class CollectTest(unittest.TestCase):
     def tree(self, root):
         source, build = root / 'source', root / 'source/build'
-        (source / 'tests/models/ds41/fixtures').mkdir(parents=True)
-        (source / 'tests/models/ds41/fixtures/official.json').write_text('{}')
+        (source / 'src/models/ds41/tests/fixtures').mkdir(parents=True)
+        (source / 'src/models/ds41/tests/fixtures/official.json').write_text('{}')
         (source / 'tests/fixtures').mkdir(parents=True)
         (source / 'tests/fixtures/goldens.json').write_text('[]')
         (source / 'tests/fixtures/unrelated.json').write_text('[]')
-        (build / 'tests/models/ds41').mkdir(parents=True)
+        (build / 'src/models/ds41/tests').mkdir(parents=True)
         for name in ('ds41_quality_test', 'ds41_cli_test'):
-            (build / 'tests/models/ds41' / name).write_bytes(b'ELF ' + name.encode())
+            (build / 'src/models/ds41/tests' / name).write_bytes(b'ELF ' + name.encode())
         (build / 'compile_commands.json').write_text(json.dumps([
-            {'output': 'tests/models/ds41/CMakeFiles/ds41_quality_test.dir/quality_test.cpp.o',
-             'command': f'g++ -DGUFO_DS41_OFFICIAL_FIXTURE=\\"{source}/tests/models/ds41/fixtures/official.json\\" '
+            {'output': 'src/models/ds41/tests/CMakeFiles/ds41_quality_test.dir/quality_test.cpp.o',
+             'command': f'g++ -DGUFO_DS41_OFFICIAL_FIXTURE=\\"{source}/src/models/ds41/tests/fixtures/official.json\\" '
                         f'-DGUFO_CHAT_TEMPLATE_HF_GOLDENS=\\"{source}/tests/fixtures/goldens.json\\" -c x.cpp'},
             {'output': 'tests/other/CMakeFiles/other_test.dir/other.cpp.o',
              'command': f'g++ -DOTHER=\\"{source}/tests/fixtures/unrelated.json\\" -c y.cpp'}]))
-        executable = str(build / 'tests/models/ds41')
-        (build / 'tests/models/ds41/CTestTestfile.cmake').write_text(
+        executable = str(build / 'src/models/ds41/tests')
+        (build / 'src/models/ds41/tests/CTestTestfile.cmake').write_text(
             f'add_test([=[ds41.chat]=] "{executable}/ds41_cli_test" "--sampled-chat")\n'
             f'set_tests_properties([=[ds41.chat]=] PROPERTIES LABELS "ds41")\n')
         tests = [
@@ -67,7 +69,7 @@ class CollectTest(unittest.TestCase):
             self.assertEqual((dspark['args'], dspark['timeout_s']), (['--dspark'], 1800.0))
             self.assertEqual((chat['executable'], chat['args']), ('libexec/gufo-tests/ds41_cli_test', ['--sampled-chat']))
             self.assertEqual(sorted(manifest['fixtures']),
-                             ['tests/fixtures/goldens.json', 'tests/models/ds41/fixtures/official.json'])
+                             ['src/models/ds41/tests/fixtures/official.json', 'tests/fixtures/goldens.json'])
             self.assertTrue((root / 'out/share/gufo/ctest/source/tests/fixtures/goldens.json').is_file())
             self.assertFalse((root / 'out/share/gufo/ctest/source/tests/fixtures/unrelated.json').exists())
             self.assertEqual(sorted(path.name for path in (root / 'out/libexec/gufo-tests').iterdir()),
@@ -82,6 +84,44 @@ class CollectTest(unittest.TestCase):
             with patch.object(bundle.subprocess, 'check_output', return_value=json.dumps({'tests': tests})):
                 with self.assertRaisesRegex(ValueError, 'ds41.target: unsupported CTest properties WILL_FAIL'):
                     bundle.collect(build, source, ['ds41'], root / 'out')
+
+
+@unittest.skipUnless(shutil.which('ctest'), 'needs ctest')
+class DoctestSuiteTest(unittest.TestCase):
+    """CTest itself reads suites registered by cmake/GufoDiscoverTests.cmake."""
+
+    def select(self, build, script):
+        values = {'PREFIX': 'suite_test', 'LABELS': 'ds41', 'EXECUTABLE': build / 'suite_test',
+                  'DIRECTORY': build, 'LIST': build / 'suite_test_cases.cmake'}
+        include = build / 'suite_test_cases_include.cmake'
+        include.write_text(''.join(f'set(GUFO_DISCOVER_{key} [==[{value}]==])\n' for key, value in values.items())
+                           + f'include([==[{ROOT}/cmake/GufoDiscoverTests.cmake]==])\n')
+        (build / 'CTestTestfile.cmake').write_text(f'include("{include}")\n')
+        if script:
+            values['EXECUTABLE'].write_text('#!/bin/sh\n' + script)
+            values['EXECUTABLE'].chmod(0o755)
+        return [(test['name'], executable.name) for test, executable in bundle.selected(build, ['ds41'])]
+
+    def test_a_suite_is_selected_before_and_after_its_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            self.assertEqual(self.select(build, None), [('suite_test.NOT_BUILT', 'suite_test')])
+            self.assertEqual(self.select(build, 'echo one; echo two\n'),
+                             [('suite_test.one', 'suite_test'), ('suite_test.two', 'suite_test')])
+
+    def test_a_suite_whose_cases_cannot_be_listed_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, 'suite_test.DISCOVERY_FAILED: CTest has no command'):
+                self.select(Path(directory).resolve(), 'exit 3\n')
+
+
+class PresetTest(unittest.TestCase):
+    def test_a_filter_that_selects_nothing_fails(self):
+        presets = {row['name']: row for row in json.loads((ROOT / 'CMakePresets.json').read_text())['testPresets']}
+        for name, preset in presets.items():
+            while 'execution' not in preset and 'inherits' in preset:
+                preset = presets[preset['inherits']]
+            self.assertEqual(preset.get('execution', {}).get('noTestsAction'), 'error', name)
 
 
 class RunTest(unittest.TestCase):

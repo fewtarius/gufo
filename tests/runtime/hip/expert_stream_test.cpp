@@ -215,8 +215,11 @@ constexpr uint64_t kAmpleGrant = uint64_t{1} << 40;
 // Fit fills the cache; the checks of cold misses, admission and eviction
 // start from an empty one that misses refill.
 bool FitEmpty(Store& store) {
+  const uint64_t stage = store.PendingStageBytes();
   if (!store.Fit(kAmpleGrant))
     return false;
+  Check(stage > 0 && store.PendingStageBytes() == 0,
+        "Fit buys the prefetch stage it reported");
   (void)store.Release(UINT64_MAX);
   return store.Restore() > 0 && store.GetStats().cache_bytes == 0;
 }
@@ -547,6 +550,51 @@ void EvictionWeighsBytes(int32_t* routes) {
   before = hits();
   Check(run.Run(0, {1, 1}) && hits() == before,
         "eviction-bytes decode evicts the class's colder expert");
+}
+
+void ColdTiesAdmitMisses(int32_t* routes) {
+  // Right after the seed every cached expert has age 0, so a victim list (the
+  // kVictims lowest keep values, ties kept in slot order) holds the lowest
+  // slots. Experts this size fill a 128 MiB chunk with 130 slots, so those
+  // are layer 0's seeded experts, as with DeepSeek V4.1 Flash's 18 MiB
+  // UD-Q4_K_XL experts. A first prompt batch on layer 0 that hits all of
+  // them still admits its misses, taking layer 1's slots, instead of reading
+  // them into emergency rows it never caches.
+  constexpr uint64_t kPiece = 1032192;  // 128 MiB / 130, a 256-byte multiple
+  constexpr uint32_t kHits = 130, kOther = 30;
+  Model m(160, 8, {{kPiece}, {kPiece}});
+  Check(m.ok, "cold-ties fixture");
+  if (!m.ok)
+    return;
+  Policy policy;
+  policy.cache_limit_bytes = (kHits + kOther) * m.Slot(0);
+  policy.recent_rows = 1;        // the 18-row batch is a prompt batch
+  policy.demand_stage_rows = 4;  // its 8 misses take slots, not stage rows
+  policy.log_tag = "expert_stream_test";
+  policy.ranking_source = "test ranking";
+  for (uint32_t e = 0; e < kHits; ++e)
+    policy.ranking.push_back({0, e, 1000u - e});
+  for (uint32_t e = 0; e < kOther; ++e)
+    policy.ranking.push_back({1, e, 100u - e});
+  auto store = Store::Create(m.layout, policy);
+  Check(store != nullptr, "cold-ties create");
+  if (!store)
+    return;
+  Runner run{m, *store, routes};
+  Check(store->Fit(kAmpleGrant) &&
+            store->GetStats().cache_bytes == policy.cache_limit_bytes,
+        "cold-ties fit seeds both layers");
+  // 17 rows hit every seeded expert of layer 0 (the first six twice); the
+  // final row misses experts 130-137, which the batch admits.
+  std::vector<int32_t> rows;
+  for (uint32_t i = 0; i < 17 * 8; ++i)
+    rows.push_back(static_cast<int32_t>(i % kHits));
+  for (uint32_t e = kHits; e < kHits + 8; ++e)
+    rows.push_back(static_cast<int32_t>(e));
+  Check(run.Run(0, rows), "cold-ties prompt");
+  const uint64_t before = store->GetStats().hits;
+  Check(run.Run(0, rows) && store->GetStats().hits == before + rows.size(),
+        "cold-ties prompt admits its misses");
 }
 
 void CycleShiftKeepsLaterLayer(int32_t* routes) {
@@ -1089,12 +1137,15 @@ int main() {
   int32_t* routes = nullptr;
   if (hipMalloc(&routes, 64 * 8 * sizeof(int32_t)) != hipSuccess)
     return 1;
+  Check(!DevicePages() || !gufo::expert_stream::SmallHeapFreeBytes(),
+        "a heap that holds the cache is not a small one");
   FusedLayout(routes);
   OnePieceLayout(routes);
   ReleaseKeepsHottest(routes);
   EvictionKeepsClass(routes);
   EvictionFollowsBatch(routes);
   EvictionWeighsBytes(routes);
+  ColdTiesAdmitMisses(routes);
   CycleShiftKeepsLaterLayer(routes);
   CycleShiftRebuildsPerLayer(routes);
   RankedExpertSurvives(routes);

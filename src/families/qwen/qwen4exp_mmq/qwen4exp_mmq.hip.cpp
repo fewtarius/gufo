@@ -559,7 +559,7 @@ static int moe_vector_projection(int weight_type, const void* W,
       !gated && !W_b && !X_q8 &&
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
        type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
-      (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
+      qwen4exp_mmq_moe_down_view(K) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
   const size_t group_bytes =
@@ -591,10 +591,19 @@ static int moe_vector_projection(int weight_type, const void* W,
                 : nullptr;
   int32_t* const slot_of_rank = by_expert ? sorted_ids + n_tokens : nullptr;
   int32_t* const down_runs = by_expert ? slot_of_rank + n_tokens : nullptr;
+  // Both K-quant down kernels use the same slot order and run boundaries.
+  // Leave caller-provided routes and forced benchmark paths untouched.
+  const bool fuse_runs =
+      by_expert && !routes &&
+      (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && K == 512 &&
+      M == 2048 && n_tokens >= 16 && n_tokens <= 64 && g_moe_down_route == -1 &&
+      ggml_hip_info().devices[dev].cc == GGML_HIP_CC_OFFSET_AMD + 0x1151 &&
+      ggml_hip_info().devices[dev].warp_size == 32;
   if (by_expert) {
     quantize_row_q8_1_by_expert_hip(X_f32, ids, (void*)src1_q8_1_ptr,
                                     sorted_ids, slot_of_rank, K, K,
-                                    ne10_padded, n_tokens, stream);
+                                    ne10_padded, n_tokens, stream,
+                                    fuse_runs ? down_runs : nullptr);
     err = hipGetLastError();
     if (err != hipSuccess) {
       fprintf(stderr, "%s: quantize_row_q8_1_by_expert_hip failed: %s\n", tag,
@@ -641,7 +650,7 @@ static int moe_vector_projection(int weight_type, const void* W,
       mul_mat_vec_moe_down_runs_dispatch(W, type, input, sorted_ids,
                                          slot_of_rank, down_runs, out_f32, K,
                                          M, n_tokens, input_stride, stream,
-                                         routes != nullptr)) {
+                                         routes != nullptr || fuse_runs)) {
     err = hipGetLastError();
     if (err != hipSuccess) {
       fprintf(stderr, "%s: down run launch failed: %s\n", tag,
@@ -810,7 +819,7 @@ extern "C" int qwen4exp_mmq_q4_K_sketch_rows_preq(
     const void* W, const void* X_q8, float* out_f32, uint32_t* counters, int M,
     int N, int K, int out_stride, float margin, hipStream_t stream) {
   if (!codes || !scales || !row_scales || !W || !X_q8 || !out_f32 ||
-      !counters || M <= 0 || K != 2048 || N <= 0 ||
+      !counters || M <= 0 || K <= 0 || K % QK_K != 0 || K > 3072 || N <= 0 ||
       N > kMmvqSketchMaxRows || out_stride < M) {
     fprintf(stderr,
             "qwen4exp_mmq_q4_K_sketch_rows_preq: bad arguments M=%d N=%d K=%d\n",
@@ -853,7 +862,16 @@ extern "C" int qwen4exp_mmq_moe_gated_vec_routed(
     int weight_type, const void* gate, const void* up, const float* x,
     const void* x_q8, const int32_t* ids, int32_t* groups, float* out, int m,
     int k, int tokens, int experts, int experts_used, hipStream_t stream) {
-  if (!groups || tokens <= MMVQ_MAX_BATCH_SIZE) {
+  const bool narrow = tokens >= 4 && tokens <= MMVQ_MAX_BATCH_SIZE &&
+                      m == 512 && k == 2048 && experts_used == 8 &&
+                      (weight_type == GGML_TYPE_Q4_K ||
+                       weight_type == GGML_TYPE_Q5_K);
+  if (narrow) {
+    const auto& device = ggml_hip_info().devices[ggml_hip_get_device()];
+    if (device.cc != GGML_HIP_CC_OFFSET_AMD + 0x1151 || device.warp_size != 32)
+      return -1;
+  }
+  if (!groups || (tokens <= MMVQ_MAX_BATCH_SIZE && !narrow)) {
     fprintf(stderr, "qwen4exp_mmq_moe_gated_vec_routed: bad arguments\n");
     return -1;
   }
@@ -886,7 +904,7 @@ extern "C" int qwen4exp_mmq_moe_gated_down_vec(
   if (!gate || !up || !x_q8 || !ids || !gate_out || !down || !down_out ||
       !counters || m <= 0 || k <= 0 || experts_used <= 1 ||
       experts_used > 32 || experts_used > experts ||
-      m % MATRIX_ROW_PADDING != 0 || k % ggml_blck_size(gtype) != 0 ||
+      !qwen4exp_mmq_moe_down_view(m) || k % ggml_blck_size(gtype) != 0 ||
       m % ggml_blck_size(dtype) != 0 ||
       (gtype != GGML_TYPE_Q4_K && gtype != GGML_TYPE_Q5_K &&
        gtype != GGML_TYPE_Q6_K && gtype != GGML_TYPE_Q8_0) ||

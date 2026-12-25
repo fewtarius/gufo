@@ -37,8 +37,10 @@ SpeculativeSettings ResolveSpeculativeSettings(
     const SpeculativeFlags& flags);
 
 /// The backend a draft model given without `--speculative` selects: "dspark"
-/// for `--dspark-model`, else "dflash2" for `--dflash-model`, else none ("").
-std::string ImpliedSpeculativeBackend(const std::string& dflash_model_path,
+/// for `--dspark-model`, else "dflash2" for `--dflash-model`, else "mtp" for
+/// `--mtp-model`, else none ("").
+std::string ImpliedSpeculativeBackend(const std::string& mtp_model_path,
+                                      const std::string& dflash_model_path,
                                       const std::string& dspark_model_path);
 
 /// The configuration a runner loads with for `backend` ("" or "off" disables
@@ -76,6 +78,13 @@ void RequireDraftModel(std::string_view backend,
 /// Stores `settings` in `config`, including the DFlash2 policy they name.
 void ApplySpeculativeSettings(const SpeculativeSettings& settings,
                               ext::TextSpeculativeConfig* config);
+
+/// The load log's speculation fields, `speculative=... draft_limit=...`, for a
+/// model loaded with `config`. `runner_limit` is the runner's own
+/// `TextRunnerDescriptor::draft_limit`: with no backend selected, a runner that
+/// drafts with the drafter its model package brings reads `package`.
+std::string SpeculationLogFields(const ext::TextSpeculativeConfig& config,
+                                 std::optional<std::uint32_t> runner_limit);
 
 }  // namespace gufo::server
 

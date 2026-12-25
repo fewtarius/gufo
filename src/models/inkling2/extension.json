@@ -156,14 +156,14 @@
       ],
       "role": "test"
     },
-    "inkling2_kv_q8_test": {
+    "inkling2_dflash2_dense_test": {
       "requires": [
         "hip",
         "testing"
       ],
       "role": "test"
     },
-    "inkling2_dflash2_kernels_test": {
+    "inkling2_kv_q8_test": {
       "requires": [
         "hip",
         "testing"
@@ -198,21 +198,15 @@
   "tests": [
     {
       "target": "inkling2_probe_test",
-      "ctest": "inkling2\\.probe",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "inkling2\\.probe"
     },
     {
       "target": "inkling2_text_test",
-      "ctest": "inkling2\\.text",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "inkling2\\.text"
     },
     {
       "target": "inkling2_policy_test",
-      "ctest": "inkling2\\.policy",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "inkling2\\.policy"
     }
   ],
   "test_labels": [

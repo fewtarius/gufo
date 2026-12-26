@@ -554,10 +554,11 @@ bool W8A8GemmImpl(const void* w, const void* x_tiled, float* out,
     const std::size_t tiled = W8A8TailSplit(batch, k);
     const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
                     static_cast<unsigned int>((m + kBM - 1) / kBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel < kBM, kBN, kPlanar ? 4 : 2,
-                        4, 2, false, false, kPlanar >),
-                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
-                       m, k);
+    // BK 4 stages twice the K blocks per LDS round and halves the syncs:
+    // Laguna's Q8_0 projections measured 1366 -> 1385 tok/s pp2048.
+    hipLaunchKernelGGL(
+        (W8A8BlockedWmmaGEMMKernel<kBM, kBN, 4, 4, 2, false, false, kPlanar>),
+        grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
     LaunchW8A8Tail<false, kPlanar>(w, x_tiled, out, tiled, batch, m, k, stream);
   } else if (kPlanar && batch == 1 && k <= kW8A8TailMaxK) {
     // One row: the tail kernel's waves stream a planar row's lines.

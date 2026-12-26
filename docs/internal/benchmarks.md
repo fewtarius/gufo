@@ -644,8 +644,8 @@ which machine produced it.
 | GPU | Radeon 8060S, `gfx1151`, 40 CUs | Radeon 780M, `gfx1103`, 8 CUs |
 | RAM seen by the OS | 124.9 GiB | 25.2 GiB |
 | Firmware VRAM carveout | 512 MiB | 6,144 MiB |
-| GTT window | 114,688 MiB | 20,480 MiB |
-| Pool HIP reports to a loader | 114,688 MiB | 20,480 MiB (24,576 MiB on December 26, 2026) |
+| GTT window | 114,688 MiB | 24,576 MiB |
+| Pool HIP reports to a loader | 114,688 MiB | 24,576 MiB |
 
 Both are unified-memory parts, so device memory and system RAM are the same
 DRAM reached two ways. The pool a loader sees and that `mem_info_gtt_total`
@@ -654,9 +654,13 @@ reservation. A model larger than the whole pool can be admitted and then read
 pages that are not backed, which surfaces as non-finite logits rather than an
 allocation error.
 
+The Flip KB reported a 20,480 MiB GTT window for the tables recorded before
+December 26, 2026, and 24,576 MiB on that date. Each handheld table states the
+pool its run saw.
+
 Each device measures its own depth ladder, because the pool bounds the context
 each one can hold. The handheld tables (`single-ar-handheld` and its loading and
-memory companions) use the contexts and depths the 20 GiB pool supports. A page
+memory companions) use the contexts and depths the pool supports. A page
 carries both devices by naming an artifact directory in the marker:
 `<!-- bench:single-ar-handheld@phoenix -->` renders the handheld measurement of
 the same table on the Phoenix platform.

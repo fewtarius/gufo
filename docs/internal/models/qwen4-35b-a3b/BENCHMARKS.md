@@ -462,8 +462,11 @@ HIP reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
 | UD-IQ4_XS | 16,384 | 588.95 ± 15.79 | 22.96 ± 0.01 | |
 | UD-IQ4_XS | 32,768 | 563.62 ± 0.79 | 22.76 ± 0.00 | |
 
-Load 6.67 s. The file is 29.84 GiB, larger than the pool the loader sees, and
-loads and serves through the expert streaming path. Before `a2785e43` the
-upload re-encoded the routed IQ4_XS experts to Q4_K: load was 355 s and tg128
-23.14 tok/s at depth 0, with 523-607 tok/s of prefill over the same ladder.
+Load 6.67 s. The two shards total 29.84 GiB, more than the 24,576 MiB pool HIP
+reports, and the loader admits it by keeping the n-gram table on the NVMe
+device (`ngram_table table_bytes=11520258048 resident=false`,
+`host_needed_bytes=31203521736`) and 19.13 GiB of weights resident
+(`resident_weights_bytes=20539060224`). Before `a2785e43` the upload re-encoded
+the routed IQ4_XS experts to Q4_K: load was 355 s and tg128 23.14 tok/s at
+depth 0, with 523-607 tok/s of prefill over the same ladder.
 

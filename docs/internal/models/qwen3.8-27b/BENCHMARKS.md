@@ -592,7 +592,8 @@ reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
 | UD-Q4_K_XL | 16,384 | 91.98 ± 0.77 | 3.71 ± 0.05 | |
 
 Load 5.19 s. The memory plan served context 18,432 with 2,275 MiB scratch,
-1,303 MiB state and 1,152 MiB KV, leaving 4,519 MiB of the pool free, the
-shortest fit of the four models measured here. Dense decode reads the whole
-16.35 GiB file on every token, so the 4.3 tok/s is the bandwidth ceiling.
+1,303 MiB state and 1,152 MiB KV, leaving 4,519 MiB of the pool free: the most
+headroom of the three memory plans recorded here. Dense decode reads the whole
+16.35 GiB file on every token, which is 70 GiB/s at 4.32 tok/s and at the
+board's memory bandwidth ceiling.
 

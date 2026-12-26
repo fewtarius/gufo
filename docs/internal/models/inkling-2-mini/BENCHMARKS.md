@@ -499,10 +499,10 @@ HIP reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
 | UD-Q4_K_XL | 0 | 692.59 ± 6.33 | 20.79 ± 0.05 | 22.06 |
 | UD-Q4_K_XL | 8,192 | 574.84 ± 16.16 | 18.15 ± 0.00 | |
 
-Load 7.10 s. The load clamps the context to 32,768 from a native 1,048,576,
-because the 16.42 GiB of weights leave 2.81 GiB. Depth 16,384 does not
-measure: the 709 MB prefix snapshot is refused for byte capacity with the host
-free floor reached, and the bench then stops with `benchmark needs 16384 tokens
-of context, but the prompt cache held 0`. The DSpark drafter was not in this
-run.
+Load 7.10 s. The load clamps the context to 32,768 from a native 1,048,576:
+the 16.42 GiB of weights leave 2.81 GiB free (`free_bytes=3019407360`). Depth
+16,384 does not measure. Its 709 MB prefix snapshot is refused for byte
+capacity, the cache's 1.5 GiB RAM budget having been deferred by the host free
+floor, and the bench stops with `benchmark needs 16384 tokens of context, but
+the prompt cache held 0`. The DSpark drafter was not in this run.
 

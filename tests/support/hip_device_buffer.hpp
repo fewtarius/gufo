@@ -1,6 +1,7 @@
 #ifndef GUFO_TESTS_SUPPORT_HIP_DEVICE_BUFFER_HPP_
 #define GUFO_TESTS_SUPPORT_HIP_DEVICE_BUFFER_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <span>
@@ -13,6 +14,44 @@
 #include "src/runtime/hip/hip_utils.hpp"
 
 namespace gufo::test {
+
+/// Page-locked host storage, the host side of a copy.
+///
+/// Pageable host memory that is freed and reallocated at the same address is
+/// not reliably readable by a GPU copy on these UMA parts: a copy faults on a
+/// page inside the buffer, or returns contents a kernel had already replaced.
+/// Two tests hit this before it was pinned down (the HC mixer's readback and
+/// the matrix-core decode's cache upload), both with a buffer the allocator
+/// had recycled. Pinned memory keeps its mapping for as long as it lives, so
+/// it is what every copy stages through.
+template<typename T>
+class HostBuffer {
+public:
+  explicit HostBuffer(std::size_t size) : size_(size) {
+    if (size_ != 0) {
+      HIP_CHECK(
+          hipHostMalloc(reinterpret_cast<void**>(&data_), size_ * sizeof(T)));
+    }
+  }
+
+  ~HostBuffer() {
+    if (data_ != nullptr) {
+      (void)hipFreeHost(data_);
+    }
+  }
+
+  HostBuffer(const HostBuffer&) = delete;
+  HostBuffer& operator=(const HostBuffer&) = delete;
+
+  [[nodiscard]] T* data() noexcept { return data_; }
+  [[nodiscard]] const T* data() const noexcept { return data_; }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] std::size_t bytes() const noexcept { return size_ * sizeof(T); }
+
+private:
+  T* data_{nullptr};
+  std::size_t size_{0};
+};
 
 /// Small move-only owner for test-only HIP allocations.
 template<typename T>
@@ -66,19 +105,23 @@ public:
     if (values.size() != size_) {
       std::abort();
     }
-    if (!values.empty()) {
-      HIP_CHECK(hipMemcpy(data_, values.data(), size_ * sizeof(T),
-                          hipMemcpyHostToDevice));
+    if (values.empty()) {
+      return;
     }
+    HostBuffer<T> staged(size_);
+    std::copy(values.begin(), values.end(), staged.data());
+    HIP_CHECK(
+        hipMemcpy(data_, staged.data(), staged.bytes(), hipMemcpyHostToDevice));
   }
 
   [[nodiscard]] std::vector<T> CopyToHost() const {
-    std::vector<T> values(size_);
-    if (!values.empty()) {
-      HIP_CHECK(hipMemcpy(values.data(), data_, size_ * sizeof(T),
-                          hipMemcpyDeviceToHost));
+    if (size_ == 0) {
+      return {};
     }
-    return values;
+    HostBuffer<T> staged(size_);
+    HIP_CHECK(
+        hipMemcpy(staged.data(), data_, staged.bytes(), hipMemcpyDeviceToHost));
+    return std::vector<T>(staged.data(), staged.data() + size_);
   }
 
 private:

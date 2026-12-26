@@ -66,6 +66,22 @@ GUFO_MODELS_DIR=/var/lib/gufo/models \
   ctest --preset gpu-full -L external-model --output-on-failure
 ```
 
+## Host buffers on UMA parts
+
+A GPU copy that reads or writes pageable host memory is not reliable on the
+RDNA 3.5 UMA parts. When the allocator recycles a freed buffer's address, a
+copy can fault on a page inside the buffer (`Memory access fault by GPU node-1
+... Reason: Page not present`) or return contents a kernel had already
+replaced. Both look like a kernel bug and neither is: the kernel completes, and
+the fault is reported asynchronously, after the synchronisation that would have
+caught a kernel error.
+
+`gufo::test::DeviceBuffer` (`tests/support/hip_device_buffer.hpp`) stages every
+copy through `gufo::test::HostBuffer`, which is page-locked, so a test that
+loads and reads back through `DeviceBuffer` is immune. A test that calls
+`hipMemcpy` itself does the staging by hand: put the host side in a
+`HostBuffer` and copy to or from that, not to or from a `std::vector`.
+
 ## Rust components
 
 Each Rust component is a crate in the Cargo workspace of the root

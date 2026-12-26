@@ -14,6 +14,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "tests/families/qwen/qwen4exp/qwen4exp_test_ops.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -28,41 +29,6 @@ void CheckHip(hipError_t error, const char* operation) {
                              hipGetErrorString(error));
   }
 }
-
-// Host-pinned storage for an output the test reads back and compares. Reading a
-// device allocation back was unreliable on this UMA part: the download
-// sometimes returned contents a kernel had already replaced, and the symptom
-// moved to a different side output when one buffer's allocation changed, while
-// atomic counters in both writers showed every element stored exactly once.
-// Pinned memory is the memory the GPU wrote, so the comparison sees the
-// arithmetic instead of the copy path.
-template<typename V>
-class HipHostBuffer {
-public:
-  explicit HipHostBuffer(std::size_t count) : count_(count) {
-    void* allocation = nullptr;
-    CheckHip(hipHostMalloc(&allocation, bytes(), hipHostMallocDefault),
-             "hipHostMalloc");
-    data_ = static_cast<V*>(allocation);
-  }
-  ~HipHostBuffer() {
-    if (data_ != nullptr) {
-      (void)hipFreeHost(data_);
-    }
-  }
-
-  HipHostBuffer(const HipHostBuffer&) = delete;
-  HipHostBuffer& operator=(const HipHostBuffer&) = delete;
-
-  [[nodiscard]] V* get() noexcept { return data_; }
-  [[nodiscard]] std::size_t bytes() const noexcept {
-    return count_ * sizeof(V);
-  }
-
-private:
-  V* data_{nullptr};
-  std::size_t count_{0};
-};
 
 template<typename T>
 class HipBuffer {
@@ -113,17 +79,19 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed,
 }
 
 void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
-  CheckHip(hipMemcpy(destination->get(), source.data(), destination->bytes(),
+  gufo::test::HostBuffer<float> staged(source.size());
+  std::copy(source.begin(), source.end(), staged.data());
+  CheckHip(hipMemcpy(destination->get(), staged.data(), destination->bytes(),
                      hipMemcpyHostToDevice),
            "upload");
 }
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
-  std::vector<float> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
+  gufo::test::HostBuffer<float> staged(count);
+  CheckHip(hipMemcpy(staged.data(), source->get(), source->bytes(),
                      hipMemcpyDeviceToHost),
            "download");
-  return values;
+  return std::vector<float>(staged.data(), staged.data() + count);
 }
 
 // Fusing the projection must preserve every downstream representation,
@@ -159,9 +127,11 @@ void CheckFusedProjection(std::uint32_t tokens) {
   HipBuffer<__half> d_low(low.size()), d_norm(norm.size());
   HipBuffer<float> d_inject_w(kStreams * kDim);
   HipBuffer<float> d_gate(norm.size()), d_ref(mixed_count), d_out(mixed_count);
-  HipHostBuffer<__half> d_ref_half(mixed_count), d_out_half(mixed_count);
-  HipHostBuffer<std::uint8_t> d_ref_q8(q8_bytes), d_out_q8(q8_bytes);
-  HipHostBuffer<float> d_ref_inject(inject_count), d_out_inject(inject_count);
+  gufo::test::HostBuffer<__half> d_ref_half(mixed_count),
+      d_out_half(mixed_count);
+  gufo::test::HostBuffer<std::uint8_t> d_ref_q8(q8_bytes), d_out_q8(q8_bytes);
+  gufo::test::HostBuffer<float> d_ref_inject(inject_count),
+      d_out_inject(inject_count);
   CheckHip(hipMemcpy(d_up.get(), weights.data(), d_up.bytes(),
                      hipMemcpyHostToDevice),
            "up weights");
@@ -172,23 +142,23 @@ void CheckFusedProjection(std::uint32_t tokens) {
                      hipMemcpyHostToDevice),
            "normalized streams");
   Upload(&d_inject_w, MakeValues(kStreams * kDim, 0xDEADBEEFU, 0.1F));
-  CheckHip(hipMemset(d_ref_q8.get(), 0, q8_bytes), "clear reference Q8");
-  CheckHip(hipMemset(d_out_q8.get(), 0, q8_bytes), "clear fused Q8");
+  CheckHip(hipMemset(d_ref_q8.data(), 0, q8_bytes), "clear reference Q8");
+  CheckHip(hipMemset(d_out_q8.data(), 0, q8_bytes), "clear fused Q8");
   if (!q::DenseF16Gemm(d_up.get(), d_low.get(), d_gate.get(), tokens, kDim,
                        kRank, nullptr)) {
     throw std::runtime_error("HC reference projection rejected");
   }
   q::HcMixEpilogueVec4F16(d_norm.get(), d_gate.get(), d_inject_w.get(),
-                          d_ref.get(), d_ref_half.get(), d_ref_q8.get(),
-                          d_ref_inject.get(), tokens, kHidden, nullptr);
-  const auto exact = [](auto& reference, auto& actual, const char* name) {
-    std::vector<std::uint8_t> a(reference.bytes()), b(actual.bytes());
-    CheckHip(
-        hipMemcpy(a.data(), reference.get(), a.size(), hipMemcpyDeviceToHost),
-        "reference download");
-    CheckHip(hipMemcpy(b.data(), actual.get(), b.size(), hipMemcpyDeviceToHost),
+                          d_ref.get(), d_ref_half.data(), d_ref_q8.data(),
+                          d_ref_inject.data(), tokens, kHidden, nullptr);
+  const auto exact = [](const void* reference, const void* actual,
+                        std::size_t bytes, const char* name) {
+    gufo::test::HostBuffer<std::uint8_t> a(bytes), b(bytes);
+    CheckHip(hipMemcpy(a.data(), reference, a.bytes(), hipMemcpyDeviceToHost),
+             "reference download");
+    CheckHip(hipMemcpy(b.data(), actual, b.bytes(), hipMemcpyDeviceToHost),
              "fused download");
-    if (a != b) {
+    if (std::memcmp(a.data(), b.data(), a.bytes()) != 0) {
       throw std::runtime_error(std::string("HC fusion changed ") + name);
     }
   };
@@ -200,26 +170,30 @@ void CheckFusedProjection(std::uint32_t tokens) {
     const unsigned outputs = std::min(iteration, 7U);
     if (!q::HcMixF16Gemm(d_up.get(), d_low.get(), d_norm.get(),
                          outputs & 4 ? d_inject_w.get() : nullptr, d_out.get(),
-                         outputs & 1 ? d_out_half.get() : nullptr,
-                         outputs & 2 ? d_out_q8.get() : nullptr,
-                         outputs & 4 ? d_out_inject.get() : nullptr, tokens,
+                         outputs & 1 ? d_out_half.data() : nullptr,
+                         outputs & 2 ? d_out_q8.data() : nullptr,
+                         outputs & 4 ? d_out_inject.data() : nullptr, tokens,
                          kHidden, kRank, nullptr)) {
       throw std::runtime_error("HC fused projection rejected");
     }
-    exact(d_ref, d_out, "F32 mixed row");
+    exact(d_ref.get(), d_out.get(), d_ref.bytes(), "F32 mixed row");
     if (outputs & 1)
-      exact(d_ref_half, d_out_half, "F16 mixed row");
+      exact(d_ref_half.data(), d_out_half.data(), d_ref_half.bytes(),
+            "F16 mixed row");
     if (outputs & 2)
-      exact(d_ref_q8, d_out_q8, "Q8 mixed row");
+      exact(d_ref_q8.data(), d_out_q8.data(), d_ref_q8.bytes(), "Q8 mixed row");
     if (outputs & 4)
-      exact(d_ref_inject, d_out_inject, "inject partials");
+      exact(d_ref_inject.data(), d_out_inject.data(), d_ref_inject.bytes(),
+            "inject partials");
   }
   if (!q::HcMixF16Gemm(d_up.get(), d_low.get(), d_norm.get(), d_inject_w.get(),
-                       nullptr, d_out_half.get(), nullptr, d_out_inject.get(),
+                       nullptr, d_out_half.data(), nullptr, d_out_inject.data(),
                        tokens, kHidden, kRank, nullptr))
     throw std::runtime_error("HC F16-only projection rejected");
-  exact(d_ref_half, d_out_half, "F16-only mixed row");
-  exact(d_ref_inject, d_out_inject, "F16-only inject partials");
+  exact(d_ref_half.data(), d_out_half.data(), d_ref_half.bytes(),
+        "F16-only mixed row");
+  exact(d_ref_inject.data(), d_out_inject.data(), d_ref_inject.bytes(),
+        "F16-only inject partials");
   std::cerr << "HC projection fusion exact at " << tokens << " tokens\n";
 }
 

@@ -82,29 +82,15 @@ std::vector<float> Run(const Shape& shape, const std::vector<float>& q,
   }
   const std::size_t row_scratch =
       gufo::hip::detail::DecodeAttentionScratchElements(shape.heads, kHeadDim);
-  gufo::test::DeviceBuffer<__half> d_k(k.size()), d_v(v.size());
-  gufo::test::DeviceBuffer<float> d_q(positions * attn_width),
-      d_gate(positions * attn_width), d_out(positions * attn_width),
-      d_scratch(positions * row_scratch);
-  HIP_CHECK(hipMemcpy(d_k.data(), k.data(), k.size() * sizeof(__half),
-                      hipMemcpyHostToDevice));
-  HIP_CHECK(hipMemcpy(d_v.data(), v.data(), v.size() * sizeof(__half),
-                      hipMemcpyHostToDevice));
-  HIP_CHECK(hipMemcpy(d_q.data(), q.data(),
-                      positions * attn_width * sizeof(float),
-                      hipMemcpyHostToDevice));
-  HIP_CHECK(hipMemcpy(d_gate.data(), gate.data(),
-                      positions * attn_width * sizeof(float),
-                      hipMemcpyHostToDevice));
+  gufo::test::DeviceBuffer<__half> d_k(k), d_v(v);
+  gufo::test::DeviceBuffer<float> d_q(q), d_gate(gate),
+      d_out(positions * attn_width), d_scratch(positions * row_scratch);
   if (!gufo::hip::LaunchQwenWmmaDecodeAttention(
           d_q.data(), d_gate.data(), d_k.data(), d_v.data(), d_out.data(), 0,
           start_pos, positions, context, shape.heads, shape.kv_heads, kHeadDim,
           nullptr, {d_scratch.data(), positions * row_scratch}))
     Fail("the matrix-core decode attention rejected a supported shape");
-  std::vector<float> out(positions * attn_width);
-  HIP_CHECK(hipMemcpy(out.data(), d_out.data(), out.size() * sizeof(float),
-                      hipMemcpyDeviceToHost));
-  return out;
+  return d_out.CopyToHost();
 }
 
 // Peaked cases scale the queries up and plant, per KV head, a sink key at
@@ -147,11 +133,11 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
   }
 
   // Worst ratio of a head's largest error to its largest output magnitude.
-  const auto worst_for_row = [&](std::uint32_t row,
+  const auto worst_for_row = [&](const float* q_row, const float* gate_row,
+                                 std::uint32_t pos,
                                  const std::vector<float>& out,
                                  std::uint32_t out_row, double* error_out,
                                  double* magnitude_out) {
-    const std::uint32_t pos = start_pos + row;
     double worst_ratio = 0.0;
     double worst_error = 0.0;
     double worst_magnitude = 0.0;
@@ -159,7 +145,7 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
       double max_error = 0.0;
       double magnitude = 0.0;
       const std::uint32_t kv_head = head / (heads / kv_heads);
-      const float* qh = &q[row * attn_width + head * kHeadDim];
+      const float* qh = q_row + head * kHeadDim;
       std::vector<double> scores(pos + 1);
       double max_score = -INFINITY;
       for (std::uint32_t key = 0; key <= pos; ++key) {
@@ -179,7 +165,8 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
           acc += scores[key] *
                  __half2float(values[key * kv_width + kv_head * kHeadDim + d]);
         const std::size_t at = out_row * attn_width + head * kHeadDim + d;
-        const double want = acc / sum / (1.0 + std::exp(-gate[at]));
+        const double want =
+            acc / sum / (1.0 + std::exp(-gate_row[head * kHeadDim + d]));
         max_error = std::max(max_error, std::fabs(want - out[at]));
         magnitude = std::max(magnitude, std::fabs(want));
       }
@@ -204,11 +191,16 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
   for (std::uint32_t row = 0; row < positions; ++row) {
     double error = 0.0;
     double magnitude = 0.0;
-    const double ratio = worst_for_row(row, batched, row, &error, &magnitude);
-    if (!(ratio <= kTolerance))
+    const double ratio =
+        worst_for_row(&q[row * attn_width], &gate[row * attn_width],
+                      start_pos + row, batched, row, &error, &magnitude);
+    if (!(ratio <= kTolerance)) {
+      std::cerr << "row " << row << " pos " << (start_pos + row) << ": ratio "
+                << ratio << " error " << error << " of " << magnitude << '\n';
       Fail(
           "a head of the matrix-core decode attention is far from the "
           "reference");
+    }
     if (ratio >= worst_ratio) {
       worst_ratio = ratio;
       worst_error = error;
@@ -228,7 +220,8 @@ void RunCase(const Shape& shape, std::uint32_t start_pos,
       double alone_error = 0.0;
       double alone_magnitude = 0.0;
       const double alone_ratio =
-          worst_for_row(row, alone, 0, &alone_error, &alone_magnitude);
+          worst_for_row(q_row.data(), gate_row.data(), start_pos + row, alone,
+                        0, &alone_error, &alone_magnitude);
       const float* got = &batched[row * attn_width];
       std::size_t differing = 0;
       double worst = 0.0;

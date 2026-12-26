@@ -21,7 +21,10 @@
 
 #include "gufo/ext/component_cache_resources.hpp"
 #include "gufo/ext/experimental/admission_query.hpp"
+#include "gufo/ext/experimental/context_fit.hpp"
 #include "gufo/ext/experimental/device_lora.hpp"
+#include "gufo/ext/experimental/heap_placement.hpp"
+#include "gufo/ext/experimental/state_memory.hpp"
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
@@ -1208,6 +1211,54 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                " does not match the model's " +
                std::to_string(model->config().context_length);
     return nullptr;
+  }
+  // Pick the largest context the device can hold. The weights are resident
+  // now, so what is left of the device heap is what a session's state can
+  // use. Without this the native window is taken at face value and a model
+  // whose K/V cache does not fit is refused by the runner's own state claim
+  // instead of served at a context that works.
+  //
+  // An explicit --context is the operator's decision to honour or to refuse,
+  // never to reduce silently.
+  if (options.max_context == 0) {
+    const std::uint32_t native = max_context;
+    const auto mode = use_mtp || use_dflash
+                          ? gufo::core::SessionMode::kSpeculative
+                          : gufo::core::SessionMode::kAutoregressive;
+    if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
+      // Priced the way the claim prices it (the heap less deferred scratch)
+      // and then held back by the dispatch reserve, as the qwen and inkling2
+      // clamps are: the claim re-reads the heap once the load has finished,
+      // and a clamp that lands on the claim's own limit is refused by a few
+      // megabytes of drift.
+      const std::uint64_t deferred = model->DeferredScratchBytes();
+      const std::uint64_t free =
+          memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
+      const std::uint64_t budget = gufo::hip::HeapBudget(free);
+      const auto footprint = [&](std::uint32_t context) {
+        return model->SessionBytes(mode, context);
+      };
+      const auto fit = gufo::hip::FitContext(native, budget, footprint);
+      // The cache layer reports a context under the floor by failing its own
+      // allocation, so a heap that carries nothing keeps the floor rather
+      // than the 0 FitContext reports.
+      const std::uint32_t chosen =
+          fit.clamped
+              ? (fit.context != 0 ? fit.context : gufo::hip::kMinClampContext)
+              : native;
+      if (chosen != native) {
+        server::Logger::Info(
+            "loader",
+            "event=context_clamped native=" + std::to_string(native) +
+                " chosen=" + std::to_string(chosen) +
+                " reason=kv_cache_exceeds_free_device_memory free_mib=" +
+                std::to_string(memory->free_bytes / (1024 * 1024)) +
+                " budget_mib=" + std::to_string(budget / (1024 * 1024)) +
+                " needed_mib=" +
+                std::to_string(footprint(chosen) / (1024 * 1024)));
+        max_context = chosen;
+      }
+    }
   }
   try {
     models::qwen::vision::PrepareForServing(model->VisionEncoder());

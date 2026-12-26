@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 #include "tests/support/parallel_for.hpp"
 
 namespace d2 = gufo::models::qwen4exp::d2;
@@ -51,6 +52,22 @@ void Hip(hipError_t e) {
     std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(e));
     std::exit(1);
   }
+}
+
+// Every copy stages its host side through page-locked memory: a copy that
+// touches pageable host memory faults or returns stale contents on these UMA
+// parts when the allocator recycles a buffer's address
+// (docs/internal/testing.md).
+void UploadBytes(void* device, const void* host, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  std::memcpy(staged.data(), host, bytes);
+  Hip(hipMemcpy(device, staged.data(), bytes, hipMemcpyHostToDevice));
+}
+
+void DownloadBytes(void* host, const void* device, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  Hip(hipMemcpy(staged.data(), device, bytes, hipMemcpyDeviceToHost));
+  std::memcpy(host, staged.data(), bytes);
 }
 
 float H2F(const std::uint8_t* p) {
@@ -233,17 +250,21 @@ double CheckGemv(int type, int m, int k, int rows, std::mt19937& rng,
   Hip(hipMalloc(&dw, w.size()));
   Hip(hipMalloc(reinterpret_cast<void**>(&dx), x.size() * 2));
   Hip(hipMalloc(reinterpret_cast<void**>(&dy), ref.size() * 4));
-  Hip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+  UploadBytes(dw, w.data(), w.size());
+  ;
+  UploadBytes(dx, x.data(), x.size() * 2);
+  ;
   if (type == 10) {
     const auto tiled = TileQ2K(w, m, k, false);
-    Hip(hipMemcpy(dw, tiled.data(), w.size(), hipMemcpyHostToDevice));
+    UploadBytes(dw, tiled.data(), w.size());
+    ;
   }
   const void* wp = dw;
   d2::GemvK(nullptr, type, 1, &wp, &m, k, dx, &dy, rows, sc.qa, sc.qs, sc.xs,
             sc.xs16);
   std::vector<float> y(ref.size());
-  Hip(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost));
+  DownloadBytes(y.data(), dy, y.size() * 4);
+  ;
   (void)hipFree(dw);
   (void)hipFree(dx);
   (void)hipFree(dy);
@@ -272,8 +293,10 @@ int CheckGemvPasses(int type, int m, int k, std::mt19937& rng,
   Hip(hipMalloc(reinterpret_cast<void**>(&dx), x.size() * 2));
   Hip(hipMalloc(reinterpret_cast<void**>(&dy),
                 static_cast<std::size_t>(kRows) * m * 4));
-  Hip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+  UploadBytes(dw, w.data(), w.size());
+  ;
+  UploadBytes(dx, x.data(), x.size() * 2);
+  ;
   const void* wp = dw;
   // repeats `passes` until every row is done
   const auto run = [&](std::initializer_list<int> passes) {
@@ -290,7 +313,8 @@ int CheckGemvPasses(int type, int m, int k, std::mt19937& rng,
         row += n;
       }
     std::vector<float> y(static_cast<std::size_t>(kRows) * m);
-    Hip(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost));
+    DownloadBytes(y.data(), dy, y.size() * 4);
+    ;
     return y;
   };
   const auto whole = run({8});
@@ -386,12 +410,18 @@ double CheckAttn(const d2::Shape& sh, int pos, int first, int cap, bool causal,
       reinterpret_cast<void**>(&ws),
       static_cast<std::size_t>(sh.heads) * d2::kAttnSplits * B * (D + 2) * 4));
   Hip(hipMalloc(reinterpret_cast<void**>(&dpos), 4));
-  Hip(hipMemcpy(dq, q.data(), q.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dk, k.data(), k.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dv, v.data(), v.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dkc, kc.data(), kc.size() * 2, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dvc, vc.data(), vc.size() * 2, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dpos, &pos, 4, hipMemcpyHostToDevice));
+  UploadBytes(dq, q.data(), q.size() * 4);
+  ;
+  UploadBytes(dk, k.data(), k.size() * 4);
+  ;
+  UploadBytes(dv, v.data(), v.size() * 4);
+  ;
+  UploadBytes(dkc, kc.data(), kc.size() * 2);
+  ;
+  UploadBytes(dvc, vc.data(), vc.size() * 2);
+  ;
+  UploadBytes(dpos, &pos, 4);
+  ;
   d2::AttnBatch b{};
   b.count = 1;
   d2::AttnArgs& a = b.a[0];
@@ -410,7 +440,8 @@ double CheckAttn(const d2::Shape& sh, int pos, int first, int cap, bool causal,
   a.causal = causal;
   d2::Attn(nullptr, sh, b);
   std::vector<_Float16> y(B * Q);
-  Hip(hipMemcpy(y.data(), out, y.size() * 2, hipMemcpyDeviceToHost));
+  DownloadBytes(y.data(), out, y.size() * 2);
+  ;
   double err = 0;
   for (int r = 0; r < B; ++r) {
     double big = 0, e = 0;
@@ -446,14 +477,17 @@ int CheckTopK(int rows, int n, std::mt19937& rng) {
                 static_cast<std::size_t>(rows) * d2::kShortlist * 4));
   Hip(hipMalloc(reinterpret_cast<void**>(&ids),
                 static_cast<std::size_t>(rows) * d2::kShortlist * 4));
-  Hip(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+  UploadBytes(dx, x.data(), x.size() * 4);
+  ;
   int bad = 0;
   for (const int kout : {d2::kTopK, d2::kShortlist}) {
     d2::TopK(nullptr, dx, n, n, rows, ws, vals, ids, kout);
     std::vector<float> v(static_cast<std::size_t>(rows) * kout);
     std::vector<int> id(v.size());
-    Hip(hipMemcpy(v.data(), vals, v.size() * 4, hipMemcpyDeviceToHost));
-    Hip(hipMemcpy(id.data(), ids, id.size() * 4, hipMemcpyDeviceToHost));
+    DownloadBytes(v.data(), vals, v.size() * 4);
+    ;
+    DownloadBytes(id.data(), ids, id.size() * 4);
+    ;
     for (int r = 0; r < rows; ++r) {
       std::vector<int> o(static_cast<std::size_t>(n));
       for (int i = 0; i < n; ++i)
@@ -490,13 +524,15 @@ double CheckFeature(int hidden, bool mixed, std::mt19937& rng) {
   Hip(hipMalloc(reinterpret_cast<void**>(&out),
                 static_cast<std::size_t>(n) * F * 2));
   Hip(hipMemset(out, 0, static_cast<std::size_t>(n) * F * 2));
-  Hip(hipMemcpy(dr, res.data(), res.size() * 4, hipMemcpyHostToDevice));
+  UploadBytes(dr, res.data(), res.size() * 4);
+  ;
   if (mixed)
     d2::MixedFeature(nullptr, E, dr, row0, n, out, F, slot);
   else
     d2::HcMean(nullptr, E, dr, row0, n, out, F, slot);
   std::vector<_Float16> y(static_cast<std::size_t>(n) * F);
-  Hip(hipMemcpy(y.data(), out, y.size() * 2, hipMemcpyDeviceToHost));
+  DownloadBytes(y.data(), out, y.size() * 2);
+  ;
   double err = 0;
   for (int r = 0; r < n; ++r)
     for (int c = 0; c < E; ++c) {
@@ -529,11 +565,14 @@ double CheckDequantRows(int type, std::mt19937& rng) {
   Hip(hipMalloc(&dw, w.size()));
   Hip(hipMalloc(reinterpret_cast<void**>(&di), ids.size() * 4));
   Hip(hipMalloc(reinterpret_cast<void**>(&dy), ids.size() * 256 * 4));
-  Hip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
-  Hip(hipMemcpy(di, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+  UploadBytes(dw, w.data(), w.size());
+  ;
+  UploadBytes(di, ids.data(), ids.size() * 4);
+  ;
   d2::DequantRows256(nullptr, type, dw, di, static_cast<int>(ids.size()), dy);
   std::vector<float> y(ids.size() * 256);
-  Hip(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost));
+  DownloadBytes(y.data(), dy, y.size() * 4);
+  ;
   double err = 0;
   for (std::size_t i = 0; i < ids.size(); ++i)
     for (int c = 0; c < 256; ++c) {
@@ -570,7 +609,8 @@ int CheckSelect(std::mt19937& rng) {
   auto up = [](const auto& v) {
     void* p;
     Hip(hipMalloc(&p, v.size() * sizeof(v[0])));
-    Hip(hipMemcpy(p, v.data(), v.size() * sizeof(v[0]), hipMemcpyHostToDevice));
+    UploadBytes(p, v.data(), v.size() * sizeof(v[0]));
+    ;
     return p;
   };
   void *dv = up(vals), *di = up(ids), *dh = up(hid), *ds = up(sf), *dp = up(pf),
@@ -709,12 +749,18 @@ int CheckTable(const d2::Shape& sh, int type, std::mt19937& rng) {
   Hip(hipMalloc(&dli, li.size() * 4));
   Hip(hipMalloc(&dv, rows * d2::kTopK * 4));
   Hip(hipMalloc(&di, rows * d2::kTopK * 4));
-  Hip(hipMemcpy(dq8, q8.data(), q8.size(), hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dh, h.data(), h.size() * 2, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dt0, t0.data(), t0.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dt1, t1.data(), t1.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dlv, lv.data(), lv.size() * 4, hipMemcpyHostToDevice));
-  Hip(hipMemcpy(dli, li.data(), li.size() * 4, hipMemcpyHostToDevice));
+  UploadBytes(dq8, q8.data(), q8.size());
+  ;
+  UploadBytes(dh, h.data(), h.size() * 2);
+  ;
+  UploadBytes(dt0, t0.data(), t0.size() * 4);
+  ;
+  UploadBytes(dt1, t1.data(), t1.size() * 4);
+  ;
+  UploadBytes(dlv, lv.data(), lv.size() * 4);
+  ;
+  UploadBytes(dli, li.data(), li.size() * 4);
+  ;
   d2::TableBatch tb{};
   tb.seq[0] = {static_cast<const int*>(dt0), 3, 0, 3};
   tb.seq[1] = {static_cast<const int*>(dt1), 40, 3, 2};
@@ -729,7 +775,8 @@ int CheckTable(const d2::Shape& sh, int type, std::mt19937& rng) {
   std::vector<float> tab(static_cast<std::size_t>(rows) * d2::kTableRows),
       gv(rows * d2::kTopK);
   std::vector<int> gi(gv.size());
-  Hip(hipMemcpy(tab.data(), dtab, tab.size() * 4, hipMemcpyDeviceToHost));
+  DownloadBytes(tab.data(), dtab, tab.size() * 4);
+  ;
   int bad = 0;
   if (type == 8 || qwen4exp_mmq_q6_Kp_convertible(dq8, vocab, k) != 0) {
     // The planar head (qwen4exp_mmq_{q8_0p,q6_Kp}_convert) rescores bit for
@@ -740,7 +787,8 @@ int CheckTable(const d2::Shape& sh, int type, std::mt19937& rng) {
     Hip(hipMalloc(&dtab_p, tab.size() * 4));
     Hip(hipMalloc(&dlist, list * 4));
     Hip(hipMalloc(&dlist_p, list * 4));
-    Hip(hipMemcpy(dp, q8.data(), q8.size(), hipMemcpyHostToDevice));
+    UploadBytes(dp, q8.data(), q8.size());
+    ;
     if ((type == 8 ? qwen4exp_mmq_q8_0p_convert(dp, vocab, k, nullptr)
                    : qwen4exp_mmq_q6_Kp_convert(dp, vocab, k, nullptr)) != 0)
       ++bad;
@@ -754,9 +802,12 @@ int CheckTable(const d2::Shape& sh, int type, std::mt19937& rng) {
                 static_cast<const _Float16*>(dh), static_cast<const int*>(dli),
                 rows, static_cast<float*>(dlist_p));
     std::vector<float> tp(tab.size()), la(list), lb(list);
-    Hip(hipMemcpy(tp.data(), dtab_p, tp.size() * 4, hipMemcpyDeviceToHost));
-    Hip(hipMemcpy(la.data(), dlist, list * 4, hipMemcpyDeviceToHost));
-    Hip(hipMemcpy(lb.data(), dlist_p, list * 4, hipMemcpyDeviceToHost));
+    DownloadBytes(tp.data(), dtab_p, tp.size() * 4);
+    ;
+    DownloadBytes(la.data(), dlist, list * 4);
+    ;
+    DownloadBytes(lb.data(), dlist_p, list * 4);
+    ;
     for (int r = 0; r < rows; ++r) {
       const std::size_t used = r < 3 ? t0.size() : t1.size();
       for (std::size_t c = 0; c < used; ++c) {
@@ -770,8 +821,10 @@ int CheckTable(const d2::Shape& sh, int type, std::mt19937& rng) {
     for (void* q : {dp, dtab_p, dlist, dlist_p})
       Hip(hipFree(q));
   }
-  Hip(hipMemcpy(gv.data(), dv, gv.size() * 4, hipMemcpyDeviceToHost));
-  Hip(hipMemcpy(gi.data(), di, gi.size() * 4, hipMemcpyDeviceToHost));
+  DownloadBytes(gv.data(), dv, gv.size() * 4);
+  ;
+  DownloadBytes(gi.data(), di, gi.size() * 4);
+  ;
   for (int r = 0; r < rows; ++r) {
     const auto& t = r < 3 ? t0 : t1;
     std::vector<std::pair<float, int>> all;
@@ -842,11 +895,13 @@ int main() {
       void *d8, *d2k;
       Hip(hipMalloc(&d8, q8.size()));
       Hip(hipMalloc(&d2k, static_cast<std::size_t>(m) * (k / 256) * 84));
-      Hip(hipMemcpy(d8, q8.data(), q8.size(), hipMemcpyHostToDevice));
+      UploadBytes(d8, q8.data(), q8.size());
+      ;
       d2::HeadToQ2K(nullptr, d8, HeadFormat(type), m, k, d2k);
       std::vector<std::uint8_t> q2(static_cast<std::size_t>(m) * (k / 256) *
                                    84);
-      Hip(hipMemcpy(q2.data(), d2k, q2.size(), hipMemcpyDeviceToHost));
+      DownloadBytes(q2.data(), d2k, q2.size());
+      ;
       const auto a = Dequant(type, q8, m, k),
                  b = Dequant(10, TileQ2K(q2, m, k, true), m, k);
       double num = 0, den = 0;
@@ -896,13 +951,16 @@ int main() {
       Hip(hipMalloc(&drows, rows.size()));
       Hip(hipMalloc(&did, 4));
       Hip(hipMalloc(&dx, static_cast<std::size_t>(k) * 4));
-      Hip(hipMemcpy(drows, rows.data(), rows.size(), hipMemcpyHostToDevice));
-      Hip(hipMemcpy(did, &id, 4, hipMemcpyHostToDevice));
+      UploadBytes(drows, rows.data(), rows.size());
+      ;
+      UploadBytes(did, &id, 4);
+      ;
       d2::EmbedRow(nullptr, d, drows,
                    type == 30 ? d2::RowFormat::kBF16 : HeadFormat(type),
                    static_cast<const int*>(did), static_cast<float*>(dx));
       std::vector<float> x(k);
-      Hip(hipMemcpy(x.data(), dx, x.size() * 4, hipMemcpyDeviceToHost));
+      DownloadBytes(x.data(), dx, x.size() * 4);
+      ;
       int bad = 0;
       for (int c = 0; c < k; ++c)
         bad += x[c] != ref[static_cast<std::size_t>(id) * k + c];

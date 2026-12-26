@@ -90,6 +90,9 @@ inline int LaunchMatrixMoe(core::GgmlType type, const void* weights,
     case core::GgmlType::kQ6_K:
       return qwen4exp_mmq_q6_K_moe_raw(weights, x, ids, out, rows, k, tokens,
                                        experts, used, stream);
+    case core::GgmlType::kIQ4_XS:
+      return qwen4exp_mmq_iq4_XS_moe_raw(weights, x, ids, out, rows, k, tokens,
+                                         experts, used, stream);
     case core::GgmlType::kQ8_0:
       return qwen4exp_mmq_q8_0_moe_raw(weights, x, ids, out, rows, k, tokens,
                                        experts, used, stream);

@@ -11,9 +11,9 @@ namespace gufo::hip {
 /// Rows one gated routed projection takes per launch, by weight format.
 ///
 /// Q4_K and Q5_K share each weight row across a group of rows; Q8_0 groups a
-/// narrower run and Q6_K only the narrow row limit. Zero means the format has
-/// no gated kernel, which is also the per-token path: a layer whose gate or up
-/// weights are such a format cannot run at all.
+/// narrower run and Q6_K and IQ4_XS only the narrow row limit. Zero means the
+/// format has no gated kernel, which is also the per-token path: a layer whose
+/// gate or up weights are such a format cannot run at all.
 [[nodiscard]] constexpr std::size_t GatedRouteRows(
     core::GgmlType type) noexcept {
   switch (type) {
@@ -23,6 +23,7 @@ namespace gufo::hip {
     case core::GgmlType::kQ8_0:
       return 16;
     case core::GgmlType::kQ6_K:
+    case core::GgmlType::kIQ4_XS:
       return 8;
     default:
       return 0;
@@ -40,7 +41,7 @@ namespace gufo::hip {
 [[nodiscard]] constexpr bool DownVectorSupported(core::GgmlType type) noexcept {
   return type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K ||
          type == core::GgmlType::kQ5_1 || type == core::GgmlType::kQ6_K ||
-         type == core::GgmlType::kQ8_0;
+         type == core::GgmlType::kIQ4_XS || type == core::GgmlType::kQ8_0;
 }
 
 /// The down projection's grouped matrix route, which shares one gather and
@@ -88,7 +89,8 @@ struct MoeRouteFormats {
 /// The loader asks this instead, so such a model is refused when it is opened.
 [[nodiscard]] inline std::string MoeRouteProblem(const MoeRouteFormats& w) {
   const char* const accepted =
-      "; the routed gate/up projections take Q4_K, Q5_K, Q6_K and Q8_0";
+      "; the routed gate/up projections take Q4_K, Q5_K, Q6_K, IQ4_XS and "
+      "Q8_0";
   if (!GatedRouteSupported(w.gate)) {
     return "the routed gate weights are " +
            std::string(core::ToString(w.gate)) + accepted;
@@ -100,8 +102,8 @@ struct MoeRouteFormats {
   if (!RoutedDownSupported(w.down)) {
     return "the routed down weights are " +
            std::string(core::ToString(w.down)) +
-           "; the routed down projection takes Q4_K, Q5_K, Q5_1, Q6_K and "
-           "Q8_0";
+           "; the routed down projection takes Q4_K, Q5_K, Q5_1, Q6_K, "
+           "IQ4_XS and Q8_0";
   }
   return {};
 }

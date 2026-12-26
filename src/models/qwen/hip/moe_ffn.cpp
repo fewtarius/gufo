@@ -90,6 +90,8 @@ static_assert(GatedRouteRows(core::GgmlType::kQ8_0) ==
               "the Q8_0 gated route is the kernel's grouped row limit");
 static_assert(GatedRouteRows(core::GgmlType::kQ6_K) == MMVQ_MAX_BATCH_SIZE,
               "the Q6_K gated route is the kernel's narrow row limit");
+static_assert(GatedRouteRows(core::GgmlType::kIQ4_XS) == MMVQ_MAX_BATCH_SIZE,
+              "the IQ4_XS gated route is the kernel's narrow row limit");
 
 /// True when the gate and up projections can share one activation buffer.
 [[nodiscard]] bool PairSharesOnePass(

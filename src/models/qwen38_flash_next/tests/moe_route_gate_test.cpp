@@ -65,6 +65,8 @@ std::size_t BlockBytes(GgmlType type) {
       return 176;
     case GgmlType::kQ6_K:
       return 210;
+    case GgmlType::kIQ4_XS:
+      return 136;
     default:
       return 0;
   }
@@ -75,6 +77,7 @@ std::size_t BlockSize(GgmlType type) {
     case GgmlType::kQ4_K:
     case GgmlType::kQ5_K:
     case GgmlType::kQ6_K:
+    case GgmlType::kIQ4_XS:
       return 256;
     default:
       return 32;
@@ -229,7 +232,9 @@ bool CheckLoaderRefusal() {
   if (!problem(GgmlType::kQ4_K, GgmlType::kQ4_K, GgmlType::kQ6_K).empty() ||
       !problem(GgmlType::kQ4_K, GgmlType::kQ4_K, GgmlType::kQ8_0).empty() ||
       !problem(GgmlType::kQ8_0, GgmlType::kQ8_0, GgmlType::kQ5_1).empty() ||
-      !problem(GgmlType::kQ6_K, GgmlType::kQ6_K, GgmlType::kQ6_K).empty()) {
+      !problem(GgmlType::kQ6_K, GgmlType::kQ6_K, GgmlType::kQ6_K).empty() ||
+      !problem(GgmlType::kIQ4_XS, GgmlType::kIQ4_XS, GgmlType::kIQ4_XS)
+           .empty()) {
     std::cout << "  a layer with a routed projection was refused\n";
     ok = false;
   }
@@ -269,6 +274,11 @@ bool CheckRowLimits() {
   if (gufo::hip::GatedRouteRows(GgmlType::kQ6_K) !=
       std::size_t(MMVQ_MAX_BATCH_SIZE)) {
     std::cout << "  a narrow gated route is not the kernel's row limit\n";
+    ok = false;
+  }
+  if (gufo::hip::GatedRouteRows(GgmlType::kIQ4_XS) !=
+      std::size_t(MMVQ_MAX_BATCH_SIZE)) {
+    std::cout << "  the IQ4_XS gated route is not the kernel's row limit\n";
     ok = false;
   }
   return ok;

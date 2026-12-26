@@ -75,13 +75,13 @@ bool Probe(const std::vector<Tensor>& tensors,
 void CheckExpertFormats() {
   for (const auto* role : {"gate", "up", "down"}) {
     const auto name = std::string("blk.47.ffn_") + role + "_exps.weight";
-    for (const auto type : {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                            GgmlType::kQ5_1, GgmlType::kQ8_0}) {
+    for (const auto type :
+         {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kQ5_1,
+          GgmlType::kIQ4_XS, GgmlType::kQ8_0}) {
       Require(Probe({{name, type}}), "supported expert format declined");
     }
-    for (const auto type :
-         {GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kIQ4_NL,
-          GgmlType::kF16, GgmlType::kQ2_K}) {
+    for (const auto type : {GgmlType::kIQ3_S, GgmlType::kIQ4_NL, GgmlType::kF16,
+                            GgmlType::kQ2_K}) {
       Require(!Probe({{name, type}}), "unsupported trunk expert claimed");
     }
   }

@@ -318,6 +318,41 @@ __global__ void RouterF32Kernel(const float* w, const float* x, float* out,
     out[t * n_experts + e] = sum;
 }
 
+// One block per (token, expert): a single warp per row leaves the 3 MiB
+// matrix with 256 warps in flight and a scalar latency chain, so the row
+// streamed at 63 GB/s of the 237 GB/s the part reads. Here the whole block
+// owns the row, reads it and the activation as float4, and reduces through
+// one shared round.
+__global__ __launch_bounds__(kBlock) void RouterF32BlockKernel(
+    const float* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, std::uint32_t n_experts, std::uint32_t k) {
+  __shared__ float scratch[kBlock / 32];
+  const std::uint32_t e = blockIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const float4* row =
+      reinterpret_cast<const float4*>(w + static_cast<std::size_t>(e) * k);
+  const float4* act =
+      reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * k);
+  const std::uint32_t n4 = k / 4;
+  float sum = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < n4; i += kBlock) {
+    const float4 a = row[i];
+    const float4 b = act[i];
+    sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  }
+  sum = WaveSum(sum);
+  if ((threadIdx.x & (warpSize - 1)) == 0)
+    scratch[threadIdx.x / warpSize] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0F;
+#pragma unroll
+    for (int i = 0; i < kBlock / 32; ++i)
+      total += scratch[i];
+    out[t * n_experts + e] = total;
+  }
+}
+
 // Tiled F32 router GEMV/GEMM: out[n][m] = x[n][k] * w[m][k]^T. The warp-per-
 // (token, expert) kernel above re-reads the whole expert matrix for every
 // token and the whole token row for every expert, leaving it instruction and
@@ -573,19 +608,70 @@ __global__ void SwigluScaledKernel(float* gate, const float* up, float* scale,
     scale[blockIdx.x] = s;
 }
 
-__global__ void MoeCombineKernel(float* x, const float* expert_out,
-                                 const float* weights,
-                                 const float* expert_scale, const float* shared,
-                                 const float* shared_scale, std::uint32_t k,
-                                 std::uint32_t dim) {
+// The routed down projection stores its rows in F16 (both the 48/64-row and
+// the 128-row tile kernels), so the combine reads half the bytes of the
+// largest routed intermediate; the small-batch vector path still leaves F32
+// rows. Four elements per thread keeps the F16 row a full 8-byte vector per
+// lane.
+template<typename T>
+__device__ __forceinline__ float4 MoeLoad4(const T* p);
+template<>
+__device__ __forceinline__ float4 MoeLoad4<float>(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+template<>
+__device__ __forceinline__ float4 MoeLoad4<__half>(const __half* p) {
+  const __half2* h = reinterpret_cast<const __half2*>(p);
+  const float2 a = __half22float2(h[0]);
+  const float2 b = __half22float2(h[1]);
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template<typename T>
+__global__ void MoeCombineKernel(float* __restrict__ x,
+                                 const T* __restrict__ expert_out,
+                                 const float* __restrict__ weights,
+                                 const float* __restrict__ expert_scale,
+                                 const float* __restrict__ shared,
+                                 const float* __restrict__ shared_scale,
+                                 std::uint32_t k, std::uint32_t dim) {
   const std::size_t t = blockIdx.y;
   const float sh_scale = shared_scale != nullptr ? shared_scale[t] : 1.0F;
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  if (dim % 4 == 0) {
+    const std::uint32_t n4 = dim / 4;
+    for (std::uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x; i4 < n4;
+         i4 += stride) {
+      const std::uint32_t i = i4 * 4;
+      const float4 sh =
+          shared != nullptr
+              ? *reinterpret_cast<const float4*>(shared + t * dim + i)
+              : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      float4 acc = make_float4(sh_scale * sh.x, sh_scale * sh.y,
+                               sh_scale * sh.z, sh_scale * sh.w);
+      for (std::uint32_t s = 0; s < k; ++s) {
+        const float es =
+            expert_scale != nullptr ? expert_scale[t * k + s] : 1.0F;
+        const float ws = weights[t * k + s] * es;
+        const float4 v = MoeLoad4(expert_out + (t * k + s) * dim + i);
+        acc.x += ws * v.x;
+        acc.y += ws * v.y;
+        acc.z += ws * v.z;
+        acc.w += ws * v.w;
+      }
+      float4* xp = reinterpret_cast<float4*>(x + t * dim + i);
+      const float4 xv = *xp;
+      *xp = make_float4(xv.x + acc.x, xv.y + acc.y, xv.z + acc.z, xv.w + acc.w);
+    }
+    return;
+  }
   for (std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < dim;
-       i += gridDim.x * blockDim.x) {
-    float acc = sh_scale * shared[t * dim + i];
+       i += stride) {
+    float acc = shared != nullptr ? sh_scale * shared[t * dim + i] : 0.0F;
     for (std::uint32_t s = 0; s < k; ++s) {
       const float es = expert_scale != nullptr ? expert_scale[t * k + s] : 1.0F;
-      acc += weights[t * k + s] * es * expert_out[(t * k + s) * dim + i];
+      acc += weights[t * k + s] * es *
+             static_cast<float>(expert_out[(t * k + s) * dim + i]);
     }
     x[t * dim + i] += acc;
   }
@@ -729,6 +815,13 @@ void RouterF32(const float* w, const float* x, float* out,
   // savings. Confirmed by reverting back to <8 and re-measuring - do not
   // retry this without a genuinely different (not just lower) threshold.
   if (n_tokens < 8) {
+    // The float4 row reads need 16-byte alignment, which every hidden size
+    // this model ships satisfies; anything else keeps the scalar kernel.
+    if (k % 4 == 0) {
+      RouterF32BlockKernel<<<dim3(n_experts, n_tokens), kBlock, 0, stream>>>(
+          w, x, out, n_experts, k);
+      return;
+    }
     RouterF32Kernel<<<dim3(Blocks(n_experts, kBlock / 32), n_tokens), kBlock, 0,
                       stream>>>(w, x, out, n_experts, k);
     return;
@@ -761,7 +854,17 @@ void MoeCombine(float* x, const float* expert_out, const float* weights,
                 const float* expert_scale, const float* shared,
                 const float* shared_scale, std::uint32_t n_tokens,
                 std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
-  MoeCombineKernel<<<dim3(Blocks(dim), n_tokens), kBlock, 0, stream>>>(
+  const std::uint32_t groups = dim % 4 == 0 ? Blocks(dim / 4) : Blocks(dim);
+  MoeCombineKernel<float><<<dim3(groups, n_tokens), kBlock, 0, stream>>>(
+      x, expert_out, weights, expert_scale, shared, shared_scale, k, dim);
+}
+
+void MoeCombineHalf(float* x, const __half* expert_out, const float* weights,
+                    const float* expert_scale, const float* shared,
+                    const float* shared_scale, std::uint32_t n_tokens,
+                    std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
+  const std::uint32_t groups = dim % 4 == 0 ? Blocks(dim / 4) : Blocks(dim);
+  MoeCombineKernel<__half><<<dim3(groups, n_tokens), kBlock, 0, stream>>>(
       x, expert_out, weights, expert_scale, shared, shared_scale, k, dim);
 }
 

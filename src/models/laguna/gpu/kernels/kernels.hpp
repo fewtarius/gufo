@@ -135,6 +135,12 @@ void MoeCombine(float* x, const float* expert_out, const float* weights,
                 const float* shared_scale, std::uint32_t n_tokens,
                 std::uint32_t k, std::uint32_t dim, hipStream_t stream);
 
+/// Same combine over F16 expert rows, the wide routed path's down output.
+void MoeCombineHalf(float* x, const __half* expert_out, const float* weights,
+                    const float* expert_scale, const float* shared,
+                    const float* shared_scale, std::uint32_t n_tokens,
+                    std::uint32_t k, std::uint32_t dim, hipStream_t stream);
+
 /// out[t][i] = half(in[t][i]).
 void NarrowRows(const float* in, __half* out, std::uint32_t n_rows,
                 std::uint32_t k, std::uint32_t ldx, hipStream_t stream);

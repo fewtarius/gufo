@@ -81,3 +81,42 @@ the fork this work started from and adapted to this tree's internals.
 diagnostics library failed with an undefined `ExtensionDiagnostics`. And the
 DeepSeek V4 Flash tests linked the CPU tier while calling into the HIP tier.
 Both are fixed here.
+
+## The routed down projection writes F16 rows in 128-token tiles
+
+In the 2,048-token prefill profile the routed down projection took 333 ms of a
+1.63 s pass, as much as gate/up (331 ms) for half the arithmetic: a 2,048-row
+chunk gives each expert about 80 rows, which 48-row tiles split into two passes
+over the weight matrix. Two changes fix it. `RoutedDownF16Kernel`'s 128-token
+tile covers that bucket in one pass, instantiated for the Q5_K and Q6_K down
+rows both quants use (Q4_K has no decoder there and keeps the 48-row tile).
+And the down rows are F16 (`down_half`), halving the largest routed
+intermediate on both sides of the combine; `MoeCombineKernel` reads them four
+elements per thread, and the F32 `down_e` buffer shrinks to the vector path's
+`kVecExpertRows` slots (-0.9 GiB of session scratch at the default tile).
+
+`gufo bench -p 2048 -n 128 -d 0 --speculative off` on UD-Q4_K_XL,
+26 December 2026:
+
+| build | pp2048 tok/s | tg128 tok/s |
+| --- | ---: | ---: |
+| before | 1249.29 | 25.43 |
+| F16 down rows | 1292.58 | 26.58 |
+| plus 128-row down tile | 1356.69-1381.23 | 26.47-26.58 |
+
+The decode router took the rest of the decode win. `RouterF32Kernel` put one
+warp on each (token, expert) row and streamed the 3 MiB matrix at 63 GB/s for
+52 us a layer of a 37 ms step; `RouterF32BlockKernel` gives the whole block
+the row with float4 loads and one shared reduction, 15.5 us a layer (2.4 ms ->
+0.73 ms a step, tg128 25.43 -> 26.47 together with the prefill change).
+
+`qwen4exp.routed_wmma_ops` checks the 128-row tile's output bit for bit against
+the 48-row output rounded to F16 and guards the row count; `gufo bench
+--validate-prefill 100` keeps top-1 and reports a slightly smaller
+batched-vs-sequential spread than before (max_abs_diff 2.17 -> 1.85, cosine
+0.9921 -> 0.9929). The server tables in [BENCHMARKS.md](BENCHMARKS.md) predate
+this and have not been re-run.
+
+Not kept: reordering `RouterGemmKernel`/`GateGemmKernel`'s tile loads so
+lanes sweep k (measured +6-10% on both kernels: the store side gains LDS bank
+conflicts that cost more than the load side saves).

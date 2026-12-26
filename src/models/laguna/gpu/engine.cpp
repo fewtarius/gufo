@@ -80,25 +80,16 @@ constexpr std::uint32_t kVecExpertRows = 160;
 constexpr std::uint32_t kMaxTopK = 16;
 constexpr std::uint32_t kMaxExperts = 256;
 constexpr std::uint32_t kRoutePadRows = 16;
+// Token rows per routed tile. Each (expert, tile) block reads that expert's
+// whole weight matrix, so the tile count is the weight-traffic multiplier.
+// gate/up pairs keep 128: narrowing to 64 measured slower. The down tile is
+// 128 too, which selects RoutedDownF16Kernel for the K-quant and Q5_1 rows:
+// a 2048-row chunk gives an expert 80 rows, which is two 48-row tiles but one
+// 128-row tile. Q4_K has no decoder there and stays on the 48-row tile.
 constexpr std::uint32_t kPairTileRows = 128;
 constexpr std::uint32_t kPlainTileRows = 48;
-
-// Token rows per routed gate/up tile. Kept at 128: narrowing to 64 measured
-// slower, because each (expert, tile) block reads that expert's whole weight
-// matrix, so the tile count is the weight-traffic multiplier. Overridable so
-// one build still measures both arms.
-std::uint32_t PairTileRows() {
-  static const std::uint32_t value = [] {
-    if (const char* const v = std::getenv("LAGUNA_PAIR_TILE")) {
-      const int parsed = std::atoi(v);
-      if (parsed == 64 || parsed == 128 || parsed == 256) {
-        return static_cast<std::uint32_t>(parsed);
-      }
-    }
-    return kPairTileRows;
-  }();
-  return value;
-}
+constexpr std::uint32_t kDownTileRows = 128;
+constexpr std::uint32_t kQ8TileRows = 64;
 
 // F32 router weights through hipBLAS SGEMM. The tiled RouterGemmKernel reads
 // the whole expert matrix once per 64-token tile, which at a 4096-row chunk is
@@ -113,32 +104,19 @@ bool RouterBlasEnabled() {
   }();
   return value;
 }
-// 2026-10-30: experimenting with a 128-row Q8_0 down-projection tile via the
-// additive RoutedF16GemmQ8Wide (bypasses RoutedF16Gemm's tile_rows<=64 cap
-// for Q8_0, which was tuned on Flash-Next's shapes, not Laguna's). Toggle
-// here; see laguna-port-state.md for the A/B result.
-constexpr bool kQ8WideDownTile = false;
-constexpr std::uint32_t kQ8TileRows = kQ8WideDownTile ? 128 : 64;
-
-// Token rows per routed down-projection tile. Each (expert, tile) block reads
-// that expert's whole weight matrix, so the tile count is the weight-traffic
-// multiplier: a 4096-row chunk gives an expert 160 rows, which is 4 tiles of
-// 48, 3 of 64, or 1 of 192. 192 exists in RoutedF16Gemm's dispatch. Overridden
-// so one build measures both arms.
+// Q8_0 down rows keep the 64-row tile and Q4_K the 48-row one; the wide Q8_0
+// tile's A/B result is in laguna-port-state.md.
 std::uint32_t DownTileRows(core::GgmlType type) {
-  static const std::uint32_t override_value = [] {
-    if (const char* const v = std::getenv("LAGUNA_DOWN_TILE")) {
-      const int parsed = std::atoi(v);
-      if (parsed == 16 || parsed == 48 || parsed == 64 || parsed == 192) {
-        return static_cast<std::uint32_t>(parsed);
-      }
-    }
-    return 0U;
-  }();
-  if (override_value != 0) {
-    return override_value;
+  switch (type) {
+    case core::GgmlType::kQ5_1:
+    case core::GgmlType::kQ5_K:
+    case core::GgmlType::kQ6_K:
+      return kDownTileRows;
+    case core::GgmlType::kQ8_0:
+      return kQ8TileRows;
+    default:
+      return kPlainTileRows;
   }
-  return type == core::GgmlType::kQ8_0 ? kQ8TileRows : kPlainTileRows;
 }
 constexpr std::uint32_t kRoutedTileMin = 16;
 constexpr std::uint32_t kRoutedTileMax = 80;
@@ -306,18 +284,18 @@ std::size_t SessionScratchBytes(const Config& config, std::uint32_t capacity,
   f32_elems += t * hidden;               // o
   f32_elems += t * config.expert_count;  // router
   f32_elems += std::size_t{Session::kMaxVerifyRows} * max_heads *
-               kSplitAttnSplits * (config.head_dim + 2);       // attn_partials
-  f32_elems += slots * config.expert_ff;                       // gate_e
-  f32_elems += slots * config.expert_ff;                       // up_e
-  f32_elems += slots * hidden;                                 // down_e
-  f32_elems += slots;                                          // topk
-  f32_elems += slots;                                          // expert_scale
-  f32_elems += slots;                                          // expert_const
-  f32_elems += t * config.shared_ff;                           // sh_gate
-  f32_elems += t * config.shared_ff;                           // sh_up
-  f32_elems += t * hidden;                                     // sh_out
-  f32_elems += t * config.dense_ff;                            // dense_gate
-  f32_elems += t * config.dense_ff;                            // dense_up
+               kSplitAttnSplits * (config.head_dim + 2);  // attn_partials
+  f32_elems += slots * config.expert_ff;                  // gate_e
+  f32_elems += slots * config.expert_ff;                  // up_e
+  f32_elems += std::size_t{kVecExpertRows} * hidden;  // down_e (vector path)
+  f32_elems += slots;                                 // topk
+  f32_elems += slots;                                 // expert_scale
+  f32_elems += slots;                                 // expert_const
+  f32_elems += t * config.shared_ff;                  // sh_gate
+  f32_elems += t * config.shared_ff;                  // sh_up
+  f32_elems += t * hidden;                            // sh_out
+  f32_elems += t * config.dense_ff;                   // dense_gate
+  f32_elems += t * config.dense_ff;                   // dense_up
   f32_elems += std::size_t{Session::kMaxVerifyRows} * hidden;  // last
   f32_elems +=
       std::size_t{Session::kMaxVerifyRows} * config.vocab_size;  // d_logits
@@ -337,6 +315,7 @@ std::size_t SessionScratchBytes(const Config& config, std::uint32_t capacity,
   i32_elems += 2 * TileCapacityFor(slots, config.expert_count);
 
   const std::size_t half_elems = slots * config.expert_ff       // act_half
+                                 + slots * hidden               // down_half
                                  + t * q_row                    // qh
                                  + t * std::max(q_row, hidden)  // xh_wide
                                  + t * hidden;                  // xh
@@ -436,6 +415,10 @@ struct Session::Impl {
   DeviceBuffer<std::int32_t> route_bounds, route_cursors, rows_token, rows_slot;
   DeviceBuffer<std::int32_t> tiles_pair, tiles_down;
   DeviceBuffer<__half> act_half, qh;
+  // Wide routed down rows, F16: the epilogue reads half the bytes of the
+  // largest routed intermediate. down_e above holds the vector path's F32
+  // rows, which never exceed kVecExpertRows slots.
+  DeviceBuffer<__half> down_half;
   // Dense Q8_0 GEMM through the Q8_0 F16-dequant WMMA kernel. A dense
   // projection is that kernel with one bucket covering every row, so the
   // gather and scatter maps are the identity; they are built once here and
@@ -712,8 +695,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        router.Allocate(std::size_t{tile} * c.expert_count) &&
        gate_e.Allocate(slots * c.expert_ff) &&
        up_e.Allocate(slots * c.expert_ff) &&
-       down_e.Allocate(slots * c.hidden_size) && topk.Allocate(slots) &&
-       ids.Allocate(slots) && counts.Allocate(c.expert_count) &&
+       down_e.Allocate(std::size_t{kVecExpertRows} * c.hidden_size) &&
+       topk.Allocate(slots) && ids.Allocate(slots) &&
+       counts.Allocate(c.expert_count) &&
        route_bounds.Allocate(kMaxExperts + 1) &&
        route_cursors.Allocate(kMaxExperts) &&
        rows_token.Allocate(
@@ -722,8 +706,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
            qwen4exp::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        tiles_pair.Allocate(TileCapacityFor(slots, c.expert_count)) &&
        tiles_down.Allocate(TileCapacityFor(slots, c.expert_count)) &&
-       act_half.Allocate(slots * c.expert_ff) && expert_scale.Allocate(slots) &&
-       expert_const.Allocate(slots) &&
+       act_half.Allocate(slots * c.expert_ff) &&
+       down_half.Allocate(slots * c.hidden_size) &&
+       expert_scale.Allocate(slots) && expert_const.Allocate(slots) &&
        sh_gate.Allocate(std::size_t{tile} * c.shared_ff) &&
        sh_up.Allocate(std::size_t{tile} * c.shared_ff) &&
        sh_out.Allocate(std::size_t{tile} * c.hidden_size) &&
@@ -1166,7 +1151,7 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   const bool gated = ge.type == ue.type &&
                      (ge.type == GgmlType::kQ4_K || ge.type == GgmlType::kQ5_K);
   *scaled = gated;
-  const std::uint32_t pair_rows = gated ? PairTileRows() : kPlainTileRows;
+  const std::uint32_t pair_rows = gated ? kPairTileRows : kPlainTileRows;
   const std::uint32_t down_rows = DownTileRows(de.type);
 
   qwen4exp::rocm::ExpertCounts(ids.get(), counts.get(), n, experts, used,
@@ -1243,17 +1228,10 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   }
   if (!ok)
     return Fail(error_msg, "routed gate/up projection failed");
-  const bool down_wide = kQ8WideDownTile && down_type == WeightType::kQ8_0;
-  const bool down_ok =
-      down_wide
-          ? qwen4exp::rocm::RoutedF16GemmQ8Wide(
-                de.data, act_half.get(), tiles_down.get(), down_tiles,
-                route_bounds.get(), rows_slot.get(), rows_slot.get(), nullptr,
-                down_e.get(), nullptr, de.rows, de.cols, stream)
-          : RoutedF16Gemm(de.data, down_type, act_half.get(), tiles_down.get(),
-                          down_tiles, down_rows, route_bounds.get(),
-                          rows_slot.get(), rows_slot.get(), nullptr,
-                          down_e.get(), nullptr, de.rows, de.cols, stream);
+  const bool down_ok = RoutedF16Gemm(
+      de.data, down_type, act_half.get(), tiles_down.get(), down_tiles,
+      down_rows, route_bounds.get(), rows_slot.get(), rows_slot.get(), nullptr,
+      nullptr, down_half.get(), de.rows, de.cols, stream);
   if (!down_ok) {
     return Fail(error_msg, "routed down projection failed");
   }
@@ -1356,9 +1334,15 @@ bool Session::Impl::MoeFinish(const DeviceLayer& layer, std::uint32_t n,
   }
   const float* expert_scale_ptr =
       wide ? expert_const.get() : expert_scale.get();
-  rocm::MoeCombine(cx, down_e.get(), topk.get(),
-                   scaled ? expert_scale_ptr : nullptr, sh_out.get(), nullptr,
-                   n, used, c.hidden_size, stream);
+  if (wide) {
+    rocm::MoeCombineHalf(cx, down_half.get(), topk.get(),
+                         scaled ? expert_scale_ptr : nullptr, sh_out.get(),
+                         nullptr, n, used, c.hidden_size, stream);
+  } else {
+    rocm::MoeCombine(cx, down_e.get(), topk.get(),
+                     scaled ? expert_scale_ptr : nullptr, sh_out.get(), nullptr,
+                     n, used, c.hidden_size, stream);
+  }
   if (ffn_clock != nullptr)
     ffn_clock->Mark();
   return true;

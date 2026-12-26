@@ -37,6 +37,13 @@ defect:
   depth tested.
 - **The q8_0 KV cache.** Lossy by construction. See [KV-Q8.md](KV-Q8.md). F16 is
   the default.
+- **F16 routed expert rows.** Both routed projections store their rows in F16:
+  the gate/up output feeds the down projection and the down output feeds the
+  combine, as the Qwen4 expert kernels do. Gate/up keeps its 1/64 activation
+  scale so the F16 rows stay in range. Greedy output therefore drifts from an
+  all-F32 pass the way every Q8 quantization change in this model does; the
+  batched-versus-sequential spread at 100 prefill tokens is unchanged
+  (top-1 match, max_abs_diff 1.85).
 - **DFlash2 speculative decoding.** The drafter's proposals are verified against
   the target's own logits, so an accepted draft is the target's token. A rejected
   draft costs a verification pass, not correctness.

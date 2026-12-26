@@ -30,12 +30,6 @@ using gufo::hip::QwenExecutionPolicy;
 using gufo::hip::QwenGpuArena;
 using gufo::hip::QwenKvCacheStorage;
 
-QwenExecutionPolicy Q8Policy() {
-  auto policy = QwenExecutionPolicy::Production();
-  policy.kv_cache_storage = QwenKvCacheStorage::kQ8_0;
-  return policy;
-}
-
 void Expect(bool condition, std::string_view message) {
   if (!condition) {
     throw std::runtime_error(std::string(message));
@@ -225,9 +219,11 @@ void TestCanonicalMemoryAccountingAndSnapshot() {
   HIP_CHECK(hipDeviceSynchronize());
   auto saved = fp32_arena.SaveSnapshot(7);
   std::vector<std::uint8_t> serialized(saved->CompactPayloadBytes(), 0xA5);
-  saved->SerializeCompact(serialized);
+  Expect(saved->SerializeCompact(serialized) == serialized.size(),
+         "compact snapshot must write its whole payload");
   std::vector<std::uint8_t> overwritten(serialized.size(), 0x5A);
-  saved->SerializeCompact(overwritten);
+  Expect(saved->SerializeCompact(overwritten) == serialized.size(),
+         "compact snapshot must write its whole payload");
   Expect(overwritten == serialized,
          "FP32 snapshot must overwrite every destination byte");
   for (const bool disk : {false, true}) {
@@ -448,7 +444,8 @@ void TestCompactImageLayout() {
          "compact snapshots retain every image beyond 256");
   const auto rejected = [&] {
     try {
-      gufo::hip::QwenGpuSnapshot::ReadRopeLayout(payload);
+      static_cast<void>(
+          gufo::hip::QwenGpuSnapshot::ReadRopeLayout(payload));
       return false;
     } catch (const std::invalid_argument&) {
       return true;

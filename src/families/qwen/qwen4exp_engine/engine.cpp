@@ -191,7 +191,7 @@ std::shared_ptr<Model> Model::Load(
   try {
     // A packed row needs a whole number of blocks; refuse any other geometry
     // before a session declares its state.
-    KvRowBytes(c.AttentionKvDim(), *m->options_.kv_format);
+    (void)KvRowBytes(c.AttentionKvDim(), *m->options_.kv_format);
   } catch (const std::exception& e) {
     AssignError(error_msg, e.what());
     return nullptr;

@@ -31,7 +31,9 @@ void laguna_provider_register(gufo::ext::Registry& registry) {
       // reads max_draft_tokens directly and ignores draft_policy.
       .speculative_defaults = {{.backend = "dflash2",
                                 .max_draft_tokens = 3,
-                                .min_draft_tokens = 1}},
+                                .min_draft_tokens = 1,
+                                .draft_policy = "",
+                                .draft_policies = {}}},
   });
 #endif
 }

@@ -56,6 +56,8 @@ WEIGHTS = {
     "qwen4-35b-a3b": {
         "q4": {"gguf": "qwen4-35b-a3b-q4/UD-Q4_K_XL/*-00001-of-*.gguf", "draft": "qwen4-35b-a3b-q4/*DFlash2*.gguf"},
         "q8": {"gguf": "qwen4-35b-a3b-q8/UD-Q8_K_XL/*-00001-of-*.gguf", "draft": "qwen4-35b-a3b-q8/*DFlash2*.gguf"}},
+    "qwen3.6-35b-a3b": {"default": {
+        "gguf": "qwen36-35b-a3b-q4/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"}},
     "qwen3.8-27b": {
         "q4": {"gguf": "qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf", "draft": "qwen27-q4/*DFlash2*.gguf"},
         "q8": {"gguf": "qwen27-q8/*Q8*.gguf", "draft": "qwen27-q8/*DFlash2*.gguf"}},

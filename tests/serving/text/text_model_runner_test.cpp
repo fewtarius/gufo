@@ -1057,10 +1057,13 @@ void TestSnapshotCeilingOverlapsCmaWithReserve() {
   Expect(
       HostHeadroomBytes(none) == reserve && HostHeadroomBytes(kho) == reserve,
       "a host above the headroom keeps the fixed reserve");
-  HostMemorySample filled{.available = 512 * 1024 * 1024};
+  HostMemorySample filled;
+  filled.available = 512 * 1024 * 1024;
   Expect(HostHeadroomBytes(filled) == 512 * 1024 * 1024,
          "a host the load filled keeps only what it has left");
-  HostMemorySample kho_left{.available = 2 * gib, .cma_free = 8 * gib};
+  HostMemorySample kho_left;
+  kho_left.available = 2 * gib;
+  kho_left.cma_free = 8 * gib;
   Expect(HostHeadroomBytes(kho_left) == 2 * gib,
          "the headroom never exceeds available, whatever the CMA pages");
   Expect(HostHeadroomBytes(HostMemorySample{}) == 0,

@@ -1076,9 +1076,11 @@ public:
     }
 
     auto& deepseek = RequireDeepSeekState(state);
-    if (deepseek.position() >= max_context_)
-      return {
-          .selections = {}, .stop = true, .terminal_logprobs = std::nullopt};
+    if (deepseek.position() >= max_context_) {
+      TextDecodeStep stop_step;
+      stop_step.stop = true;
+      return stop_step;
+    }
     const auto stats_before = deepseek.session().DsparkStatistics();
     std::optional<DsparkSamplerBridge> bridge;
     if (!sampler.config().can_use_unmodified_argmax() ||

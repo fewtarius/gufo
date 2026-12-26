@@ -88,11 +88,11 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
   auto result = std::make_unique<cache::ComponentCacheResources>();
   result->adapter = std::move(adapter);
   std::size_t heap_before_lanes = 0, heap_total_before_lanes = 0;
-  hipMemGetInfo(&heap_before_lanes, &heap_total_before_lanes);
+  (void)hipMemGetInfo(&heap_before_lanes, &heap_total_before_lanes);
   auto backing =
       std::make_shared<Backing>(hooks.transfer_streams, hooks.transfer_leases);
   std::size_t heap_after_lanes = 0, heap_total_after_lanes = 0;
-  hipMemGetInfo(&heap_after_lanes, &heap_total_after_lanes);
+  (void)hipMemGetInfo(&heap_after_lanes, &heap_total_after_lanes);
   server::Logger::Info(
       "cache",
       "schema=component-cache-v1 event=transfer_runtime heap_before_mib=" +

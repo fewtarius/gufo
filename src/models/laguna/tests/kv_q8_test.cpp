@@ -132,8 +132,7 @@ int main() {
     const auto packed =
         gufo::models::laguna::gpu::rocm::detail::DequantizeQ8Group(
             block, static_cast<std::uint32_t>(element % 32));
-    __half halves[8];
-    std::memcpy(halves, &packed, sizeof(packed));
+    const auto* halves = reinterpret_cast<const __half*>(&packed);
     for (int i = 0; i < 8; ++i) {
       const float device_value = __half2float(halves[i]);
       max_abs = std::max(

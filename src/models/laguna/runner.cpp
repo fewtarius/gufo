@@ -60,6 +60,14 @@ std::vector<std::int32_t> LagunaEngineTokens(
 
 constexpr std::string_view kLagunaStateAbi = "laguna-rocm-session-v1";
 
+// A step that ends the response: the runner drew a stop token, or the
+// session is at the end of its context.
+[[nodiscard]] TextDecodeStep StopDecodeStep() {
+  TextDecodeStep step;
+  step.stop = true;
+  return step;
+}
+
 [[nodiscard]] inline hip::ComponentCacheHooks HipComponentCacheHooks() {
   return {
       [] { return ext::HostSnapshotCeilingBytes(); },
@@ -330,6 +338,7 @@ public:
                 .multi_token_decode = max_draft_tokens_ != 0,
                 .prefix_reuse = true,
             },
+        .sampling_defaults = std::nullopt,
         // One pass covers 4096 prompt tokens, the bucket the routed expert
         // GEMM tiles without padding, so a peer's decode round runs between
         // passes instead of waiting out the whole prefill. The engine does not
@@ -340,6 +349,7 @@ public:
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 1,
             },
+        .draft_limit = std::nullopt,
     };
   }
 
@@ -357,6 +367,13 @@ public:
         .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
         .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
+        .unified_host_and_device = false,
+        .prompt_state_bytes_per_token = std::nullopt,
+        .prompt_admission_budget_bytes = std::nullopt,
+        .prompt_admission_available_bytes = nullptr,
+        .demand_mapped_state_bytes = std::nullopt,
+        .state_shortfall_remedy = std::nullopt,
+        .expert_cache = {},
     };
   }
 
@@ -567,8 +584,7 @@ public:
     }
     auto& laguna = RequireLagunaState(state);
     if (laguna.position() >= max_context_)
-      return {
-          .selections = {}, .stop = true, .terminal_logprobs = std::nullopt};
+      return StopDecodeStep();
     auto* drafter = laguna.session().DflashExecutor();
     // Speculation runs for greedy AND sampled targets. The prompt CLI
     // (src/cli/prompt/prompt.cpp) has always done so: it samples the
@@ -659,8 +675,7 @@ public:
         static_cast<std::int32_t>(working_sampler.Sample(anchor_logits));
     if (IsStop(anchor)) {
       sampler.CopyDrawStateFrom(working_sampler);
-      return {
-          .selections = {}, .stop = true, .terminal_logprobs = std::nullopt};
+      return StopDecodeStep();
     }
     const std::uint32_t base = laguna.session().Position();
     // A drafter that samples needs one random value per proposal. Draw them

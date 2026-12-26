@@ -92,9 +92,14 @@ void RegisterToolDialect() {
       .open = std::string(LagunaToolSyntax::kCallOpen),
       .name_prefix = "",
       .name_suffix = "",
+      .repeat_prefix = "",
+      .repeat_suffix = "",
       .close = std::string(LagunaToolSyntax::kCallClose),
+      .call_separator = "",
+      .block_close = "",
       // The name ends at the first argument key or the closing tag.
       .name_delimiters = "<",
+      .values = {},
       .tagged =
           sampling::JsonConstraint::TaggedArguments{
               .parameter_open = std::string(LagunaToolSyntax::kArgKeyOpen),
@@ -105,6 +110,9 @@ void RegisterToolDialect() {
                                   std::string(LagunaToolSyntax::kArgValueOpen),
               .value_close = std::string(LagunaToolSyntax::kArgValueClose),
               .parameter_separator = "",
+              .value_close_prefix = "",
+              .value_close_suffix = "",
+              .xml_item = "",
           },
       .reasoning_header = true,
   };

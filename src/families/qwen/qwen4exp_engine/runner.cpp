@@ -848,8 +848,9 @@ public:
     }
     auto& qfn = RequireQwen4expState(state);
     if (qfn.position() >= max_context_) {
-      return {
-          .selections = {}, .stop = true, .terminal_logprobs = std::nullopt};
+      TextDecodeStep stop_step;
+      stop_step.stop = true;
+      return stop_step;
     }
     const auto stats_before = qfn.session().Statistics();
     sampling::SamplerState working_sampler = sampler;

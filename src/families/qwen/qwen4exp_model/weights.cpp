@@ -186,11 +186,10 @@ struct Binder {
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ4_K,   GgmlType::kQ5_K,
                         GgmlType::kQ6_K, GgmlType::kIQ4_XS, GgmlType::kBF16,
                         GgmlType::kF16,  GgmlType::kF32};
-    // The routed kernels decode Q4_K, Q5_K, Q5_1, Q6_K and Q8_0. Routed
-    // experts in another format are re-encoded at upload
-    // (DeviceModel::Projection): IQ4_XS as Q4_K, which is within a tenth of
-    // its own bit rate, and BF16 as Q8_0, which costs half the bytes of a
-    // 16-bit expert.
+    // The routed kernels decode Q4_K, Q5_K, Q5_1, Q6_K, IQ4_XS and Q8_0.
+    // Routed experts in another format are re-encoded at upload
+    // (DeviceModel::Projection): BF16 as Q8_0, which costs half the bytes of
+    // a 16-bit expert.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
                           GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kIQ4_XS,
                           GgmlType::kBF16};

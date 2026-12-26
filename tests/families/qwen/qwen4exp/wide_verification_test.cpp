@@ -868,11 +868,15 @@ void InvalidRouterChecks(Executor& exec, const rocm::DeviceModel& model) {
 }
 
 // Regression for #1796 and #1818: upload a synthetic Qwen4-35B-A3B-geometry
-// model through DeviceModel::Upload() whose ple_key/ple_value and routed
-// ffn_gate_exps/ffn_up_exps/ffn_down_exps are Q6_K, verify that PLE weights
-// re-encode to Q8_0 while routed experts stay Q6_K, and run decode (1),
-// verify (4), batch (12), and wide prefill (1024) with finite logits.
-void CheckQ6KUploadAndExecution() {
+// model through DeviceModel::Upload() whose ple_key/ple_value are Q6_K and
+// whose routed ffn_gate_exps/ffn_up_exps/ffn_down_exps are `expert_type`,
+// verify that PLE weights re-encode to Q8_0 while routed experts stay in
+// their own format, and run decode (1), verify (4), batch (12), and wide
+// prefill (1024) with finite logits. IQ4_XS is the second caller: the tiled
+// MMQ and vector routed kernels decode it, so a UD-IQ4_XS file needs no
+// host-side requant.
+void CheckExpertFormatUploadAndExecution(gufo::core::GgmlType expert_type) {
+  const bool iq4xs = expert_type == gufo::core::GgmlType::kIQ4_XS;
   qfn::Config c;
   c.num_layers = 1;
   c.num_layers_all = 1;
@@ -1014,6 +1018,27 @@ void CheckQ6KUploadAndExecution() {
     return make_ref(gufo::core::GgmlType::kQ6_K, rows, cols, experts,
                     std::move(bytes), name);
   };
+  auto make_iq4xs = [&](std::uint64_t rows, std::uint64_t cols,
+                        std::uint64_t experts, std::string_view name) {
+    // d and the sub-block scales are small and the codes come from the
+    // non-linear grid, so every row is finite and nonzero.
+    const float d = 1.0F / std::sqrt(static_cast<float>(cols)) / 400.0F;
+    const std::size_t blocks = experts * rows * (cols / 256);
+    std::vector<std::uint8_t> bytes(blocks * 136);
+    for (std::size_t b = 0; b < blocks; ++b) {
+      auto* block = bytes.data() + b * 136;
+      put_half(block, d);
+      for (int j = 6; j < 136; ++j)
+        block[j] = static_cast<std::uint8_t>(next_u64());
+    }
+    return make_ref(gufo::core::GgmlType::kIQ4_XS, rows, cols, experts,
+                    std::move(bytes), name);
+  };
+  auto make_routed = [&](std::uint64_t rows, std::uint64_t cols,
+                         std::uint64_t experts, std::string_view name) {
+    return iq4xs ? make_iq4xs(rows, cols, experts, name)
+                 : make_q6k(rows, cols, experts, name);
+  };
   auto make_mixer = [&](bool inject, std::string_view tag) {
     qfn::HcMixer m;
     m.norm = make_f32(1, c.HcDim(), 1.0F, 0.05F, tag);
@@ -1054,11 +1079,11 @@ void CheckQ6KUploadAndExecution() {
   l.router = make_f32(c.num_experts, c.hidden_size, 0.0F, 0.05F, "router");
   l.shexp_gate_inp = make_f32(1, c.hidden_size, 0.0F, 0.05F, "shexp_gate_inp");
   l.ffn_gate_exps =
-      make_q6k(c.expert_ff, c.hidden_size, c.num_experts, "ffn_gate_exps");
+      make_routed(c.expert_ff, c.hidden_size, c.num_experts, "ffn_gate_exps");
   l.ffn_up_exps =
-      make_q6k(c.expert_ff, c.hidden_size, c.num_experts, "ffn_up_exps");
+      make_routed(c.expert_ff, c.hidden_size, c.num_experts, "ffn_up_exps");
   l.ffn_down_exps =
-      make_q6k(c.hidden_size, c.expert_ff, c.num_experts, "ffn_down_exps");
+      make_routed(c.hidden_size, c.expert_ff, c.num_experts, "ffn_down_exps");
   l.shexp_gate = make_q8(c.shared_expert_ff, c.hidden_size, "shexp_gate");
   l.shexp_up = make_q8(c.shared_expert_ff, c.hidden_size, "shexp_up");
   l.shexp_down = make_q8(c.hidden_size, c.shared_expert_ff, "shexp_down");
@@ -1068,16 +1093,16 @@ void CheckQ6KUploadAndExecution() {
   std::string error;
   auto model = rocm::DeviceModel::Upload(w, nullptr, source, &error);
   if (!model)
-    Throw("Q6_K DeviceModel::Upload", error);
+    Throw("expert format DeviceModel::Upload", error);
   if (model->layers()[0].ple_key.type != gufo::core::GgmlType::kQ8_0 ||
       model->layers()[0].ple_value.type != gufo::core::GgmlType::kQ8_0)
-    throw std::runtime_error("Q6_K ple_key/ple_value were not re-encoded Q8_0");
-  if (model->layers()[0].ffn_gate_exps.type != gufo::core::GgmlType::kQ6_K ||
-      model->layers()[0].ffn_up_exps.type != gufo::core::GgmlType::kQ6_K ||
-      model->layers()[0].ffn_down_exps.type != gufo::core::GgmlType::kQ6_K)
-    throw std::runtime_error("Q6_K routed experts did not stay Q6_K");
+    throw std::runtime_error("ple_key/ple_value were not re-encoded Q8_0");
+  if (model->layers()[0].ffn_gate_exps.type != expert_type ||
+      model->layers()[0].ffn_up_exps.type != expert_type ||
+      model->layers()[0].ffn_down_exps.type != expert_type)
+    throw std::runtime_error("routed experts did not keep their own format");
 
-  TemporaryDirectory temp("qfn-q6k-upload");
+  TemporaryDirectory temp("qfn-expert-format");
   const auto path = temp.path() / "ngram.bin";
   {
     std::vector<std::uint16_t> rows(c.ple_rows * c.ple_head_dim);
@@ -1096,7 +1121,7 @@ void CheckQ6KUploadAndExecution() {
                                      gufo::core::GgmlType::kBF16, &error);
   gufo::platform::CloseFile(file);
   if (!ngram)
-    Throw("Q6_K ngram table", error);
+    Throw("expert format ngram table", error);
 
   auto exec = Executor::Create(
       *model, ngram.get(),
@@ -1107,11 +1132,11 @@ void CheckQ6KUploadAndExecution() {
        .max_speculative = 8},
       &error);
   if (!exec)
-    Throw("Q6_K executor", error);
+    Throw("expert format executor", error);
   auto session = exec->CreateSession(gufo::core::SessionMode::kAutoregressive,
                                      2048, &error);
   if (!session)
-    Throw("Q6_K session", error);
+    Throw("expert format session", error);
 
   auto check_finite = [&](std::span<const float> logits, const char* what) {
     for (float v : logits) {
@@ -1121,40 +1146,40 @@ void CheckQ6KUploadAndExecution() {
   };
   std::vector<float> logits(c.vocab_size);
   // Wide prefill (>= 1024 tokens) exercises DenseF16GEMMKernel on PLE (#1796)
-  // and MMQ on Q6_K gate/up/down experts (#1818).
+  // and the tiled MMQ gate/up/down experts (#1818).
   std::vector<std::int32_t> prompt(1024);
   for (std::size_t i = 0; i < prompt.size(); ++i)
     prompt[i] = static_cast<std::int32_t>((i * 13 + 7) % c.vocab_size);
   if (!exec->Forward(*session, prompt, 1, logits.data(),
                      Executor::ForwardMode::kPrefill, &error))
-    Throw("Q6_K 1024-token prefill", error);
-  check_finite(logits, "Q6_K 1024-token prefill");
+    Throw("expert format 1024-token prefill", error);
+  check_finite(logits, "expert format 1024-token prefill");
   // Single-token decode hits FusedDownInput (qwen4exp_mmq_moe_gated_down_vec).
   const std::int32_t one = 11;
   if (!exec->Forward(*session, std::span(&one, 1), 1, logits.data(),
                      Executor::ForwardMode::kDecode, &error))
-    Throw("Q6_K 1-token decode", error);
-  check_finite(logits, "Q6_K 1-token decode");
-  // Four-token decode hits grouped Q6_K gated vector (launch_moe_grouped).
+    Throw("expert format 1-token decode", error);
+  check_finite(logits, "expert format 1-token decode");
+  // Four-token decode hits the grouped gated vector (launch_moe_grouped).
   const std::array<std::int32_t, 4> four{12, 13, 14, 15};
   if (!exec->Forward(*session, four, 1, logits.data(),
                      Executor::ForwardMode::kVerify, &error))
-    Throw("Q6_K 4-token verify", error);
-  check_finite(logits, "Q6_K 4-token verify");
-  // Twelve-token forward exercises the paired Q6_K vector path (#1818:
+    Throw("expert format 4-token verify", error);
+  check_finite(logits, "expert format 4-token verify");
+  // Twelve-token forward exercises the paired vector path (#1818:
   // MatrixRows && !ExpertMatrixRows -> qwen4exp_mmq_moe_vec with W_b).
   std::vector<std::int32_t> twelve(12);
   for (std::size_t i = 0; i < twelve.size(); ++i)
     twelve[i] = static_cast<std::int32_t>(20 + i);
   if (!exec->Forward(*session, twelve, 1, logits.data(),
                      Executor::ForwardMode::kDecode, &error))
-    Throw("Q6_K 12-token forward", error);
-  check_finite(logits, "Q6_K 12-token forward");
-  // Two 6-token sessions exercise ForwardBatch chunking over Q6_K experts.
+    Throw("expert format 12-token forward", error);
+  check_finite(logits, "expert format 12-token forward");
+  // Two 6-token sessions exercise ForwardBatch chunking over the experts.
   auto session2 = exec->CreateSession(gufo::core::SessionMode::kAutoregressive,
                                       2048, &error);
   if (!session2)
-    Throw("Q6_K session2", error);
+    Throw("expert format session2", error);
   const std::array<std::int32_t, 6> six_a{32, 33, 34, 35, 36, 37};
   const std::array<std::int32_t, 6> six_b{40, 41, 42, 43, 44, 45};
   const std::array<Executor::BatchItem, 2> items{
@@ -1162,11 +1187,12 @@ void CheckQ6KUploadAndExecution() {
       Executor::BatchItem{session2.get(), six_b, false},
   };
   if (!exec->ForwardBatch(items, &error))
-    Throw("Q6_K 12-token batch", error);
+    Throw("expert format 12-token batch", error);
   if (!exec->SelectBatchLogits(11, 1, logits.data(), &error))
-    Throw("Q6_K 12-token batch logits", error);
-  check_finite(logits, "Q6_K 12-token batch");
-  std::cout << "Q6_K PLE upload and Q6_K gate/up/down execution: ok\n";
+    Throw("expert format 12-token batch logits", error);
+  check_finite(logits, "expert format 12-token batch");
+  std::cout << (iq4xs ? "IQ4_XS" : "Q6_K")
+            << " routed experts keep their format and execute: ok\n";
 }
 
 }  // namespace
@@ -1208,10 +1234,13 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
   const bool cancel_only =
       argc == 2 && std::string_view(argv[1]) == "--cancelled-wide-only";
+  const bool format_only =
+      argc == 2 && std::string_view(argv[1]) == "--expert-format-only";
   const std::string_view rank_experts = "--expert-rows=";
   const bool experts_only =
       argc == 2 && std::string_view(argv[1]).starts_with(rank_experts);
-  const bool focused = graph_only || router_only || cancel_only || experts_only;
+  const bool focused =
+      graph_only || router_only || cancel_only || experts_only || format_only;
   if (argc != 1 && !focused)
     return 2;
   try {
@@ -1265,6 +1294,11 @@ int main(int argc, char** argv) {
         &error);
     if (!exec)
       Throw("executor", error);
+    if (format_only) {
+      CheckExpertFormatUploadAndExecution(gufo::core::GgmlType::kQ6_K);
+      CheckExpertFormatUploadAndExecution(gufo::core::GgmlType::kIQ4_XS);
+      return 0;
+    }
     if (router_only) {
       InvalidRouterChecks(*exec, *model);
       rocm::ExecutorTestAccess::CheckPartialRoutes(*exec);
@@ -1285,7 +1319,8 @@ int main(int argc, char** argv) {
       return 0;
     }
     WideCancellationChecks(*exec);
-    CheckQ6KUploadAndExecution();
+    CheckExpertFormatUploadAndExecution(gufo::core::GgmlType::kQ6_K);
+    CheckExpertFormatUploadAndExecution(gufo::core::GgmlType::kIQ4_XS);
     if (WideChecks(*exec) != 0)
       return 1;
     std::cout << "wide verification matches eight-row passes\n";

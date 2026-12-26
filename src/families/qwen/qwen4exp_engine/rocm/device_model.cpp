@@ -251,14 +251,15 @@ struct Uploader {
       return {};
     if (t.format_state != nullptr)
       return CopyFormat(t, hint);
-    // Routed experts in BF16 are re-encoded as Q8_0 here, and routed
-    // experts in IQ4_XS as Q4_K, which shares its 256-element super-block
-    // with Q4_K and so costs 6% of the tensor rather than doubling it. The
-    // dense kernels take Q8_0 or an unquantized format at every width, so a
-    // dense Q4_K, Q5_K or Q6_K goes the same way; routed Q6_K keeps its own
+    // Routed experts in BF16 are re-encoded as Q8_0 here. IQ4_XS routed
+    // experts keep their own format: the routed GEMV, the gated vector pair
+    // and the tiled MMQ kernels decode it natively, so a UD-IQ4_XS file
+    // loads without a requant and loses nothing. The dense kernels take
+    // Q8_0 or an unquantized format at every width, so a dense IQ4_XS,
+    // Q4_K, Q5_K or Q6_K goes the same way; routed Q6_K keeps its own
     // format, which the routed kernels decode natively.
-    if (t.type == core::GgmlType::kIQ4_XS)
-      return t.experts > 1 ? CopyAsQ4_K(t) : CopyAsQ8_0(t);
+    if (t.type == core::GgmlType::kIQ4_XS && t.experts == 1)
+      return CopyAsQ8_0(t);
     if (t.type == core::GgmlType::kBF16 && t.experts > 1) {
       if (t.cols % 32 != 0) {
         Fail(std::string(t.name) + ": BF16 experts need whole 32-wide blocks");
@@ -537,85 +538,6 @@ struct Uploader {
     if (t.experts == 1) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
-    return d;
-  }
-
-  /// Routed experts in IQ4_XS, re-encoded as Q4_K on the host. Both are
-  /// 256-element super-blocks, so only the sub-block headers change: the copy
-  /// costs 6% of the tensor, against 100% for the Q8_0 route and against a
-  /// load that fails outright. The re-encode is lossy, which is why it is
-  /// reserved for a format the routers cannot decode.
-  DeviceTensor CopyAsQ4_K(const TensorRef& t) {
-    if (t.empty() || !ok || RejectFormat(t)) {
-      return {};
-    }
-    if (t.type != core::GgmlType::kIQ4_XS) {
-      return Copy(t);
-    }
-    constexpr std::size_t kBlock = 256;
-    constexpr std::size_t kBlockBytes = 144;
-    // Both formats are 256-element super-blocks, so a width that is not a
-    // multiple of the block has no re-encode: Dim0() would round down and the
-    // copy would run past the allocation.
-    if (t.cols == 0 || t.cols % kBlock != 0) {
-      Fail("tensor " + std::string(t.name) + " is IQ4_XS at width " +
-           std::to_string(t.cols) + ", which is not a multiple of " +
-           std::to_string(kBlock));
-      return {};
-    }
-    const std::size_t rows = t.rows * t.experts;
-    const std::size_t blocks_per_row = t.cols / kBlock;
-    const std::size_t size = rows * blocks_per_row * kBlockBytes;
-    DeviceTensor d;
-    void* ptr = nullptr;
-    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
-      FailAllocation(t.name, size + kTailMargin);
-      return d;
-    }
-    if (Measuring()) {
-      return d;
-    }
-    Track(ptr);
-    bytes += size + kTailMargin;
-    Trace(t, "q4_K");
-    std::vector<std::uint8_t> host(size);
-    const std::size_t src_row_bytes = t.RowBytes();
-    const auto* src = static_cast<const std::uint8_t*>(t.data);
-    // Rows are independent; an expert tensor holds hundreds of thousands, so
-    // spread them over the host cores (load time, not a numeric choice).
-    const auto encode_rows = [&](std::size_t first, std::size_t last) {
-      std::vector<float> values(t.cols);
-      for (std::size_t r = first; r < last; ++r) {
-        quant::DequantizeIQ4_XS(src + r * src_row_bytes, values.data(), t.cols);
-        quant::QuantizeQ4_K(values.data(),
-                            host.data() + r * blocks_per_row * kBlockBytes,
-                            t.cols);
-      }
-    };
-    const std::size_t workers =
-        std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32);
-    const std::size_t chunk = (rows + workers - 1) / workers;
-    std::vector<std::thread> threads;
-    for (std::size_t first = chunk; first < rows; first += chunk) {
-      threads.emplace_back(encode_rows, first, std::min(rows, first + chunk));
-    }
-    encode_rows(0, std::min(rows, chunk));
-    for (auto& thread : threads) {
-      thread.join();
-    }
-    ReleaseTensorPages(t);
-    if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
-            hipSuccess ||
-        hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
-            hipSuccess) {
-      Fail("upload failed for " + std::string(t.name));
-      return d;
-    }
-    d.data = ptr;
-    d.type = core::GgmlType::kQ4_K;
-    d.cols = static_cast<std::uint32_t>(t.cols);
-    d.rows = static_cast<std::uint32_t>(t.rows);
-    d.experts = static_cast<std::uint32_t>(t.experts);
     return d;
   }
 

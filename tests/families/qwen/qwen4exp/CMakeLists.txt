@@ -321,6 +321,11 @@ add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+# Routed experts uploaded in Q6_K and IQ4_XS keep their own format and run.
+add_test(NAME qwen4exp.expert_format_upload
+  COMMAND qwen4exp_wide_verification_test --expert-format-only)
+set_tests_properties(qwen4exp.expert_format_upload PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
 # Expert rows with a down view (640, 512) and without: a Flash-Next TP=2 rank
 # holds 320; 256 only checks another width.
 foreach(rows 640 512 320 256)

@@ -1,7 +1,8 @@
 // The routed down projection's expert-run kernel (expert rows decoded once
 // per run of slots sharing an expert) must store the same bytes as the
-// per-slot kernel for every slot: Q5_K and Q6_K experts, ragged slot counts,
-// shared, disjoint and inactive routing, runs longer than one entry.
+// per-slot kernel for every slot: Q5_K, Q6_K and IQ4_XS experts, ragged
+// slot counts, shared, disjoint and inactive routing, runs longer than one
+// entry.
 //
 // routed_vec_ops_test --bench [reps [slots]]: times the routes over 256
 // experts in four weight sets (beyond the MALL) for a sweep of
@@ -17,14 +18,19 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <cmath>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace {
 
 constexpr int kQ5K = 13;
 constexpr int kQ6K = 14;
+constexpr int kIQ4XS = 23;
 constexpr int kRows = 2048;  // hidden width
 constexpr int kK = 512;      // expert FF
 
@@ -51,7 +57,13 @@ float Uniform(std::uint32_t* state, float scale) {
 constexpr int kQ4K = 12;
 
 std::size_t BlockBytes(int type) {
-  return type == kQ6K ? 210 : type == kQ5K ? 176 : 144;
+  if (type == kQ6K)
+    return 210;
+  if (type == kQ5K)
+    return 176;
+  if (type == kIQ4XS)
+    return 136;
+  return 144;
 }
 
 /// Random K-quant blocks with finite scales (the field layout of ggml's
@@ -69,6 +81,9 @@ std::vector<std::uint8_t> MakeExperts(int type, std::size_t experts,
     if (type == kQ6K) {
       const __half d = __float2half(Uniform(&seed, 0.0005F) + 0.001F);
       std::memcpy(blk + 208, &d, 2);
+    } else if (type == kIQ4XS) {
+      const __half d = __float2half(Uniform(&seed, 0.0004F) + 0.0006F);
+      std::memcpy(blk, &d, 2);
     } else {
       const __half d = __float2half(Uniform(&seed, 0.02F) + 0.03F);
       const __half dmin = __float2half(Uniform(&seed, 0.01F) + 0.015F);
@@ -136,7 +151,7 @@ int Test() {
   constexpr int kExperts = 24;
   int failures = 0;
   int cases = 0;
-  for (const int type : {kQ5K, kQ6K}) {
+  for (const int type : {kQ5K, kQ6K, kIQ4XS}) {
     const auto host_w = MakeExperts(type, kExperts, 0x1234U + type);
     std::uint8_t* w = Upload(host_w);
     for (const int slots :
@@ -315,6 +330,181 @@ int TestQ8Gated() {
   std::cout << (failures == 0 ? "Q8_0 gated and down 9-16 rows match 8 + rest\n"
                               : "FAILED: Q8_0 gated wide rows\n");
   return failures;
+}
+
+// IQ4_XS routed gate/up and down rows against the host IQ4_XS dequantizer.
+// The tiled MMQ and vector kernels decode the non-linear grid, so the
+// activations must agree with a scalar dot product, not merely stay finite.
+int TestIQ4XSNumerics() {
+  constexpr int kExperts = 8;
+  constexpr int kUsed = 2;
+  constexpr int kTokens = 3;
+  constexpr int kHidden = 2048;
+  constexpr int kFf = 512;
+  const std::size_t slots = static_cast<std::size_t>(kTokens) * kUsed;
+  int failures = 0;
+
+  // Gate and up hold kFf rows of kHidden; down holds kHidden rows of kFf.
+  const auto gate_host = MakeExperts(kIQ4XS, kExperts, 0x91U, kFf, kHidden);
+  const auto up_host = MakeExperts(kIQ4XS, kExperts, 0x92U, kFf, kHidden);
+  const auto down_host = MakeExperts(kIQ4XS, kExperts, 0x93U, kHidden, kFf);
+  std::uint8_t* gate = Upload(gate_host);
+  std::uint8_t* up = Upload(up_host);
+  std::uint8_t* down = Upload(down_host);
+
+  std::uint32_t seed = 0x5EEDU;
+  std::vector<float> x(static_cast<std::size_t>(kTokens) * kHidden);
+  for (auto& v : x)
+    v = Uniform(&seed, 1.0F);
+  std::vector<std::int32_t> ids(slots);
+  for (std::size_t s = 0; s < slots; ++s)
+    ids[s] = static_cast<std::int32_t>(s) % kExperts;
+
+  float* d_x = Upload(x);
+  std::int32_t* d_ids = Upload(ids);
+  const std::size_t nf = slots * kFf;
+  float* d_gated = Upload(std::vector<float>(nf, 1.0F));
+  if (qwen4exp_mmq_moe_gated_vec(kIQ4XS, gate, up, d_x, d_ids, d_gated, kFf,
+                                 kHidden, kTokens, kExperts, kUsed,
+                                 nullptr) != 0)
+    throw std::runtime_error("IQ4_XS gated launch failed");
+  std::vector<float> gated(nf);
+  CheckHip(hipMemcpy(gated.data(), d_gated, nf * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download");
+
+  const auto row_blocks = [](int k) {
+    return static_cast<std::size_t>(k) / 256;
+  };
+  double max_ref = 0.0;
+  double max_err = 0.0;
+  for (std::size_t s = 0; s < slots; ++s) {
+    const float* xs = x.data() + (s / kUsed) * kHidden;
+    const std::span<const float> xv(xs, kHidden);
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (int r = 0; r < kFf; ++r) {
+      const std::size_t off = (e * kFf + r) * row_blocks(kHidden) * 136;
+      const float g = gufo::quant::DotProductIQ4_XS(
+          gate_host.data() + off, xv, kHidden);
+      const float u = gufo::quant::DotProductIQ4_XS(
+          up_host.data() + off, xv, kHidden);
+      const float ref = (g / (1.0F + std::exp(-g))) * u;
+      const double err = std::fabs(ref - gated[s * kFf + r]);
+      max_ref = std::max(max_ref, static_cast<double>(std::fabs(ref)));
+      max_err = std::max(max_err, err);
+    }
+  }
+  const double gated_ratio = max_ref > 0.0 ? max_err / max_ref : 0.0;
+  if (max_err > 2e-2 * max_ref) {
+    std::cerr << "MISMATCH IQ4_XS gated: max error " << max_err
+              << " against " << max_ref << "\n";
+    ++failures;
+  }
+
+  const std::size_t nd = slots * kHidden;
+  float* d_down = Upload(std::vector<float>(nd, 1.0F));
+  if (qwen4exp_mmq_moe_vec(kIQ4XS, down, d_gated, d_ids, d_down, kHidden, kFf,
+                           static_cast<int>(slots), kExperts, 1, nullptr,
+                           nullptr, nullptr) != 0)
+    throw std::runtime_error("IQ4_XS down launch failed");
+  std::vector<float> downout(nd);
+  CheckHip(hipMemcpy(downout.data(), d_down, nd * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download");
+  max_ref = 0.0;
+  max_err = 0.0;
+  for (std::size_t s = 0; s < slots; ++s) {
+    const std::span<const float> av(gated.data() + s * kFf, kFf);
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (int r = 0; r < kHidden; ++r) {
+      const std::size_t off = (e * kHidden + r) * row_blocks(kFf) * 136;
+      const float ref =
+          gufo::quant::DotProductIQ4_XS(down_host.data() + off, av, kFf);
+      const double err = std::fabs(ref - downout[s * kHidden + r]);
+      max_ref = std::max(max_ref, static_cast<double>(std::fabs(ref)));
+      max_err = std::max(max_err, err);
+    }
+  }
+  const double down_ratio = max_ref > 0.0 ? max_err / max_ref : 0.0;
+  if (max_err > 2e-2 * max_ref) {
+    std::cerr << "MISMATCH IQ4_XS down: max error " << max_err << " against "
+              << max_ref << "\n";
+    ++failures;
+  }
+
+  for (void* p : {static_cast<void*>(gate), static_cast<void*>(up),
+                  static_cast<void*>(down), static_cast<void*>(d_x),
+                  static_cast<void*>(d_ids), static_cast<void*>(d_gated),
+                  static_cast<void*>(d_down)})
+    CheckHip(hipFree(p), "hipFree");
+  std::cout << (failures == 0 ? "IQ4_XS routed rows match the host dequant\n"
+                              : "FAILED: IQ4_XS routed rows\n")
+            << "  gate/up relative error " << gated_ratio << ", down "
+            << down_ratio << "\n";
+  return failures;
+}
+
+// The tiled IQ4_XS MMQ expert kernel against the same host dequantizer: the
+// prefill geometry (64 tokens, two experts each) must land on the vector
+// kernels' activations, not just on finite numbers.
+int TestIQ4XSTiled() {
+  constexpr int kExperts = 8;
+  constexpr int kUsed = 2;
+  constexpr int kTokens = 64;
+  constexpr int kRows = 512;
+  constexpr int kK = 2048;
+  const auto w_host = MakeExperts(kIQ4XS, kExperts, 0xB7U, kRows, kK);
+  std::uint8_t* w = Upload(w_host);
+  std::uint32_t seed = 0x71EDU;
+  std::vector<float> x(static_cast<std::size_t>(kTokens) * kK);
+  for (auto& v : x)
+    v = Uniform(&seed, 1.0F);
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(kTokens) * kUsed);
+  for (int t = 0; t < kTokens; ++t)
+    for (int j = 0; j < kUsed; ++j)
+      ids[t * kUsed + j] = (t + j) % kExperts;
+  float* d_x = Upload(x);
+  std::int32_t* d_ids = Upload(ids);
+  const std::size_t n = ids.size() * kRows;
+  float* d_out = Upload(std::vector<float>(n, 1.0F));
+  if (qwen4exp_mmq_iq4_XS_moe_raw(w, d_x, d_ids, d_out, kRows, kK, kTokens,
+                                  kExperts, kUsed, nullptr) != 0)
+    throw std::runtime_error("IQ4_XS tiled launch failed");
+  std::vector<float> out(n);
+  CheckHip(hipMemcpy(out.data(), d_out, n * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download");
+  double max_ref = 0.0;
+  double max_err = 0.0;
+  const std::size_t blocks = static_cast<std::size_t>(kK) / 256;
+  for (int t = 0; t < kTokens; ++t) {
+    const std::span<const float> xv(
+        x.data() + static_cast<std::size_t>(t) * kK, kK);
+    for (int j = 0; j < kUsed; ++j) {
+      const std::size_t e = static_cast<std::size_t>((t + j) % kExperts);
+      for (int r = 0; r < kRows; ++r) {
+        const std::size_t off = (e * kRows + r) * blocks * 136;
+        const float ref =
+            gufo::quant::DotProductIQ4_XS(w_host.data() + off, xv, kK);
+        const double err = std::fabs(
+            ref - out[(static_cast<std::size_t>(t) * kUsed + j) * kRows + r]);
+        max_ref = std::max(max_ref, static_cast<double>(std::fabs(ref)));
+        max_err = std::max(max_err, err);
+      }
+    }
+  }
+  const double ratio = max_ref > 0.0 ? max_err / max_ref : 0.0;
+  const bool ok = max_err <= 2e-2 * max_ref;
+  if (!ok)
+    std::cerr << "MISMATCH IQ4_XS tiled: max error " << max_err << " against "
+              << max_ref << "\n";
+  for (void* p : {static_cast<void*>(w), static_cast<void*>(d_x),
+                  static_cast<void*>(d_ids), static_cast<void*>(d_out)})
+    CheckHip(hipFree(p), "hipFree");
+  std::cout << (ok ? "IQ4_XS tiled rows match the host dequant\n"
+                   : "FAILED: IQ4_XS tiled rows\n")
+            << "  tiled relative error " << ratio << "\n";
+  return ok ? 0 : 1;
 }
 
 // Gate/up timing over 256 experts in four weight sets: `tokens` rows of
@@ -499,7 +689,10 @@ int main(int argc, char** argv) {
       return Bench(argc > 2 ? std::atoi(argv[2]) : 200,
                    argc > 3 ? std::atoi(argv[3]) : 0);
     const int failures = TestQ8Gated();
-    return Test() != 0 || failures != 0 ? 1 : 0;
+    return Test() != 0 || failures != 0 || TestIQ4XSNumerics() != 0 ||
+                   TestIQ4XSTiled() != 0
+               ? 1
+               : 0;
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;

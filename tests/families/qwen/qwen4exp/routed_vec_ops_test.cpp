@@ -13,12 +13,12 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <numeric>
-#include <cmath>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -384,10 +384,10 @@ int TestIQ4XSNumerics() {
     const std::size_t e = static_cast<std::size_t>(ids[s]);
     for (int r = 0; r < kFf; ++r) {
       const std::size_t off = (e * kFf + r) * row_blocks(kHidden) * 136;
-      const float g = gufo::quant::DotProductIQ4_XS(
-          gate_host.data() + off, xv, kHidden);
-      const float u = gufo::quant::DotProductIQ4_XS(
-          up_host.data() + off, xv, kHidden);
+      const float g =
+          gufo::quant::DotProductIQ4_XS(gate_host.data() + off, xv, kHidden);
+      const float u =
+          gufo::quant::DotProductIQ4_XS(up_host.data() + off, xv, kHidden);
       const float ref = (g / (1.0F + std::exp(-g))) * u;
       const double err = std::fabs(ref - gated[s * kFf + r]);
       max_ref = std::max(max_ref, static_cast<double>(std::fabs(ref)));
@@ -396,8 +396,8 @@ int TestIQ4XSNumerics() {
   }
   const double gated_ratio = max_ref > 0.0 ? max_err / max_ref : 0.0;
   if (max_err > 2e-2 * max_ref) {
-    std::cerr << "MISMATCH IQ4_XS gated: max error " << max_err
-              << " against " << max_ref << "\n";
+    std::cerr << "MISMATCH IQ4_XS gated: max error " << max_err << " against "
+              << max_ref << "\n";
     ++failures;
   }
 
@@ -471,15 +471,15 @@ int TestIQ4XSTiled() {
                                   kExperts, kUsed, nullptr) != 0)
     throw std::runtime_error("IQ4_XS tiled launch failed");
   std::vector<float> out(n);
-  CheckHip(hipMemcpy(out.data(), d_out, n * sizeof(float),
-                     hipMemcpyDeviceToHost),
-           "download");
+  CheckHip(
+      hipMemcpy(out.data(), d_out, n * sizeof(float), hipMemcpyDeviceToHost),
+      "download");
   double max_ref = 0.0;
   double max_err = 0.0;
   const std::size_t blocks = static_cast<std::size_t>(kK) / 256;
   for (int t = 0; t < kTokens; ++t) {
-    const std::span<const float> xv(
-        x.data() + static_cast<std::size_t>(t) * kK, kK);
+    const std::span<const float> xv(x.data() + static_cast<std::size_t>(t) * kK,
+                                    kK);
     for (int j = 0; j < kUsed; ++j) {
       const std::size_t e = static_cast<std::size_t>((t + j) % kExperts);
       for (int r = 0; r < kRows; ++r) {

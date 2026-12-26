@@ -444,8 +444,7 @@ void TestCompactImageLayout() {
          "compact snapshots retain every image beyond 256");
   const auto rejected = [&] {
     try {
-      static_cast<void>(
-          gufo::hip::QwenGpuSnapshot::ReadRopeLayout(payload));
+      static_cast<void>(gufo::hip::QwenGpuSnapshot::ReadRopeLayout(payload));
       return false;
     } catch (const std::invalid_argument&) {
       return true;

@@ -165,6 +165,29 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   const bool native_block = source.type == core::GgmlType::kQ8_0 ||
                             source.type == core::GgmlType::kQ4_K ||
                             source.type == core::GgmlType::kQ6_K;
+  if (!native_block && source.type == core::GgmlType::kBF16 && rows != 0 &&
+      columns != 0 && (rows * columns) % 32 == 0) {
+    // A BF16 draft artifact stores its block matrices as BF16, and every
+    // proposal round reads them all: on Laguna's 2.1 GB drafter that read is
+    // 15 ms of a 65 ms verify round. Q8_0 halves it (30.9 vs 29.0 tok/s on a
+    // 384-token decode, same accepted count). Emitted tokens stay exact
+    // because the verifier checks every draft against the target.
+    const std::size_t total_elements = rows * columns;
+    void* staging = detail::AllocateDevice(total_elements * 2);
+    const std::size_t q8_bytes =
+        rows * core::QuantizedRowBytes(core::GgmlType::kQ8_0, columns);
+    void* device = detail::AllocateDevice(q8_bytes);
+    allocations.push_back(device);
+    CopyToDevice(staging, source.data, total_elements * 2);
+    kernels::LaunchDFlashQuantizeBf16ToQ8_0(staging, device, total_elements,
+                                            nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    (void)hipFree(staging);
+    packed_bytes += q8_bytes;
+    return {.data = device,
+            .type = core::GgmlType::kQ8_0,
+            .num_elements = total_elements};
+  }
   if (!native_block) {
     return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
   }

@@ -120,3 +120,33 @@ this and have not been re-run.
 Not kept: reordering `RouterGemmKernel`/`GateGemmKernel`'s tile loads so
 lanes sweep k (measured +6-10% on both kernels: the store side gains LDS bank
 conflicts that cost more than the load side saves).
+
+## The BF16 drafter's block matrices quantize to Q8_0 at load
+
+Speculative decoding on Laguna was break-even at best. Measured on
+26 December 2026 with `gufo prompt` on a 1,344-token prompt, greedy:
+25.49 tok/s plain against 26.56 with the drafter (54/121 drafts accepted).
+
+A speculative round verifies four rows (anchor plus three drafts) in one
+forward. That verify costs 61.5 ms against 36.9 ms for a plain one-token step.
+The dense part is 18.1 ms in both cases, since it reads its weights once for
+every row. The routed part triples, 12.9 to 35.6 ms: the four rows' 40 slots
+route to about 29 distinct experts, so the verify reads 7.5 GB of expert
+weights at 90% of the DRAM read ceiling. A rejected draft also leaves its
+replacement token without a hidden state, so most rounds pay a plain 1-token
+forward (39 ms) as well.
+
+The drafter's own forward was 15 ms of the round. It is a 2.1 GB BF16
+artifact whose block matrices (q, output, gate, up, down over 6 layers) are
+96% of that read, and every proposal round reads all of them. Packing them as
+Q8_0 on device at load, the same quantization the draft head already takes,
+halves it: 28.97/28.96 tok/s before against 30.91/31.07 after on a 384-token
+decode, with the same accepted count (184/353) and the same emitted tokens.
+The gate still suspends drafting when acceptance is low: on the `gufo bench`
+tg128 prompt the drafter never pays for itself, so the change does not show
+there.
+
+Not kept: grouping the verify rows' MoE slots by expert. The gate/up
+projection already groups them; the down projection does not, and reads ~10%
+more weights than the 29 distinct experts need, which is worth about 3 ms of
+a 65 ms round.

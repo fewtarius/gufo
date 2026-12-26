@@ -46,7 +46,9 @@ defect:
   (top-1 match, max_abs_diff 1.85).
 - **DFlash2 speculative decoding.** The drafter's proposals are verified against
   the target's own logits, so an accepted draft is the target's token. A rejected
-  draft costs a verification pass, not correctness.
+  draft costs a verification pass, not correctness. The drafter's block matrices
+  are stored as Q8_0 at load, which moves its proposals but not the tokens that
+  are accepted from them.
 
 ## Replay guarantees
 

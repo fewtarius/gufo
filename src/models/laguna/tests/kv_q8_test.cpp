@@ -9,6 +9,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -132,9 +133,12 @@ int main() {
     const auto packed =
         gufo::models::laguna::gpu::rocm::detail::DequantizeQ8Group(
             block, static_cast<std::uint32_t>(element % 32));
-    const auto* halves = reinterpret_cast<const __half*>(&packed);
+    // The packed words hold eight binary16 values, low half first.
+    const std::uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
     for (int i = 0; i < 8; ++i) {
-      const float device_value = __half2float(halves[i]);
+      const std::uint16_t bits = static_cast<std::uint16_t>(
+          (i & 1) == 0 ? (words[i / 2] & 0xFFFFU) : (words[i / 2] >> 16));
+      const float device_value = __half2float(std::bit_cast<__half>(bits));
       max_abs = std::max(
           max_abs, std::fabs(static_cast<double>(device_value) -
                              static_cast<double>(host_decoded[element + i])));

@@ -13,10 +13,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace d2 = gufo::models::qwen4exp::d2;
 
@@ -27,6 +29,14 @@ void Hip(hipError_t e) {
     std::fprintf(stderr, "HIP error: %s\n", hipGetErrorString(e));
     std::exit(1);
   }
+}
+
+// Host copies stage through page-locked memory: a copy that touches pageable
+// host memory is unreliable on these UMA parts (docs/internal/testing.md).
+void UploadBytes(void* device, const void* host, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  std::memcpy(staged.data(), host, bytes);
+  Hip(hipMemcpy(device, staged.data(), bytes, hipMemcpyHostToDevice));
 }
 
 void* RandomQ4K(int m, int k, std::mt19937& rng) {
@@ -42,7 +52,7 @@ void* RandomQ4K(int m, int k, std::mt19937& rng) {
   }
   void* d;
   Hip(hipMalloc(&d, w.size()));
-  Hip(hipMemcpy(d, w.data(), w.size(), hipMemcpyHostToDevice));
+  UploadBytes(d, w.data(), w.size());
   return d;
 }
 
@@ -65,7 +75,7 @@ int main(int argc, char** argv) {
     v = static_cast<_Float16>(nd(rng));
   _Float16* dx;
   Hip(hipMalloc(reinterpret_cast<void**>(&dx), x.size() * 2));
-  Hip(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+  UploadBytes(dx, x.data(), x.size() * 2);
   float* dy;
   Hip(hipMalloc(reinterpret_cast<void**>(&dy),
                 static_cast<std::size_t>(kMaxRows) * kEmbd * 4 * kLayers));

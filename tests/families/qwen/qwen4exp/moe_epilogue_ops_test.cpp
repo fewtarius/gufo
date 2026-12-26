@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -79,19 +80,25 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed,
   return values;
 }
 
+// Copies stage their host side through page-locked memory: a copy that
+// touches pageable host memory faults or returns stale contents on these UMA
+// parts when the allocator recycles a buffer's address
+// (docs/internal/testing.md).
 void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
-  CheckHip(hipMemcpy(destination->get(), source.data(), destination->bytes(),
+  gufo::test::HostBuffer<float> staged(source.size());
+  std::copy(source.begin(), source.end(), staged.data());
+  CheckHip(hipMemcpy(destination->get(), staged.data(), destination->bytes(),
                      hipMemcpyHostToDevice),
            "upload");
 }
 
 template<typename T>
 std::vector<T> Download(HipBuffer<T>* source, std::size_t count) {
-  std::vector<T> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
+  gufo::test::HostBuffer<T> staged(count);
+  CheckHip(hipMemcpy(staged.data(), source->get(), source->bytes(),
                      hipMemcpyDeviceToHost),
            "download");
-  return values;
+  return std::vector<T>(staged.data(), staged.data() + count);
 }
 
 // Independent host evaluation of the inject contract: one rounded product,

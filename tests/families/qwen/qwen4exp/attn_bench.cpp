@@ -17,11 +17,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace {
 
@@ -46,13 +48,17 @@ std::uint32_t Next(std::uint32_t* state) {
   return *state;
 }
 
+// Host copies stage through page-locked memory: a copy that touches pageable
+// host memory is unreliable on these UMA parts (docs/internal/testing.md).
 template<typename T>
 T* Upload(const std::vector<T>& host) {
   void* p = nullptr;
   CheckHip(hipMalloc(&p, host.size() * sizeof(T)), "hipMalloc");
-  CheckHip(
-      hipMemcpy(p, host.data(), host.size() * sizeof(T), hipMemcpyHostToDevice),
-      "hipMemcpy");
+  gufo::test::HostBuffer<T> staged(host.size());
+  std::copy(host.begin(), host.end(), staged.data());
+  CheckHip(hipMemcpy(p, staged.data(), host.size() * sizeof(T),
+                     hipMemcpyHostToDevice),
+           "hipMemcpy");
   return static_cast<T*>(p);
 }
 
@@ -64,12 +70,12 @@ std::vector<float> Values(std::size_t count, std::uint32_t seed, float scale) {
 }
 
 std::uint64_t Hash(const float* device, std::size_t count) {
-  std::vector<std::uint8_t> host(count * sizeof(float));
-  CheckHip(hipMemcpy(host.data(), device, host.size(), hipMemcpyDeviceToHost),
+  gufo::test::HostBuffer<std::uint8_t> host(count * sizeof(float));
+  CheckHip(hipMemcpy(host.data(), device, host.bytes(), hipMemcpyDeviceToHost),
            "hipMemcpy");
   std::uint64_t h = 1469598103934665603ULL;
-  for (std::uint8_t c : host)
-    h = (h ^ c) * 1099511628211ULL;
+  for (std::size_t i = 0; i < host.size(); ++i)
+    h = (h ^ host.data()[i]) * 1099511628211ULL;
   return h;
 }
 

@@ -8,6 +8,7 @@
 
 #include "src/families/qwen/hip_common/rope.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_default_ops.hip.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace gufo::models::qwen4exp::rocm::testing {
 namespace {
@@ -51,19 +52,22 @@ std::size_t RopeSinCosMismatches(const float* values, std::size_t count) {
   std::uint8_t* device_differs = nullptr;
   Check(hipMalloc(&device_values, count * sizeof(float)));
   Check(hipMalloc(&device_differs, count));
-  Check(hipMemcpy(device_values, values, count * sizeof(float),
+  gufo::test::HostBuffer<float> staged_values(count);
+  std::copy_n(values, count, staged_values.data());
+  Check(hipMemcpy(device_values, staged_values.data(), count * sizeof(float),
                   hipMemcpyHostToDevice));
   RopeSinCosCompareKernel<<<static_cast<unsigned>((count + 255) / 256), 256>>>(
       device_values, device_differs, count);
   Check(hipGetLastError());
-  std::vector<std::uint8_t> differs(count);
+  // Host copies stage through page-locked memory (docs/internal/testing.md).
+  gufo::test::HostBuffer<std::uint8_t> differs(count);
   Check(
       hipMemcpy(differs.data(), device_differs, count, hipMemcpyDeviceToHost));
   Check(hipFree(device_values));
   Check(hipFree(device_differs));
   std::size_t mismatches = 0;
-  for (const std::uint8_t value : differs)
-    mismatches += value;
+  for (std::size_t i = 0; i < count; ++i)
+    mismatches += differs.data()[i];
   return mismatches;
 }
 

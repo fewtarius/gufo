@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace {
 
@@ -23,6 +24,22 @@ void Require(bool condition, const std::string& message) {
 
 void Check(hipError_t status) {
   Require(status == hipSuccess, hipGetErrorString(status));
+}
+
+// Copies stage their host side through page-locked memory: a copy that
+// touches pageable host memory faults or returns stale contents on these UMA
+// parts when the allocator recycles a buffer's address
+// (docs/internal/testing.md).
+void UploadBytes(void* device, const void* host, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  std::memcpy(staged.data(), host, bytes);
+  Check(hipMemcpy(device, staged.data(), bytes, hipMemcpyHostToDevice));
+}
+
+void DownloadBytes(void* host, const void* device, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  Check(hipMemcpy(staged.data(), device, bytes, hipMemcpyDeviceToHost));
+  std::memcpy(host, staged.data(), bytes);
 }
 
 float AsFloat(std::uint16_t value, hipDataType type) {
@@ -86,10 +103,8 @@ int main() {
       Buffer a(weights.size() * sizeof(__half));
       Buffer b(input.size() * sizeof(__half));
       Buffer c(static_cast<std::size_t>(m) * max_n * sizeof(float));
-      Check(hipMemcpy(a.data, weights.data(), weights.size() * sizeof(__half),
-                      hipMemcpyHostToDevice));
-      Check(hipMemcpy(b.data, input.data(), input.size() * sizeof(__half),
-                      hipMemcpyHostToDevice));
+      UploadBytes(a.data, weights.data(), weights.size() * sizeof(__half));
+      UploadBytes(b.data, input.data(), input.size() * sizeof(__half));
       if (k == 2560 || k == 2048) {
         // Exercise an unaligned cache boundary, a wide prefill split and the
         // short tails a checkpoint restore finishes a prompt with. A row's
@@ -105,8 +120,7 @@ int main() {
           Require(warmed->Gemm(a.data, b.data, static_cast<float*>(c.data),
                                type, m, total, k, &error),
                   error);
-          Check(hipMemcpy(bulk.data(), c.data, bulk.size() * sizeof(float),
-                          hipMemcpyDeviceToHost));
+          DownloadBytes(bulk.data(), c.data, bulk.size() * sizeof(float));
           for (const auto [off, n] : {std::pair{0, boundary},
                                       std::pair{boundary, total - boundary}}) {
             Require(
@@ -116,8 +130,7 @@ int main() {
                     n, k, &error),
                 error);
           }
-          Check(hipMemcpy(split.data(), c.data, split.size() * sizeof(float),
-                          hipMemcpyDeviceToHost));
+          DownloadBytes(split.data(), c.data, split.size() * sizeof(float));
           Require(bulk == split,
                   std::string(type == HIP_R_16BF ? "BF16" : "F16") +
                       " m=" + std::to_string(m) +
@@ -139,8 +152,7 @@ int main() {
                              m, n, k, &error),
                   error);
           Check(hipDeviceSynchronize());
-          Check(hipMemcpy(actual.data(), c.data, actual.size() * sizeof(float),
-                          hipMemcpyDeviceToHost));
+          DownloadBytes(actual.data(), c.data, actual.size() * sizeof(float));
           if (pass == 0) {
             reference = actual;
           } else {

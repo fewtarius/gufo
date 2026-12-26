@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -38,6 +39,24 @@ void CheckHip(hipError_t error, const char* operation) {
     throw std::runtime_error(std::string(operation) + ": " +
                              hipGetErrorString(error));
   }
+}
+
+// Copies stage their host side through page-locked memory: a copy that
+// touches pageable host memory faults or returns stale contents on these UMA
+// parts when the allocator recycles a buffer's address
+// (docs/internal/testing.md).
+void UploadBytes(void* device, const void* host, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  std::memcpy(staged.data(), host, bytes);
+  CheckHip(hipMemcpy(device, staged.data(), bytes, hipMemcpyHostToDevice),
+           "upload");
+}
+
+void DownloadBytes(void* host, const void* device, std::size_t bytes) {
+  gufo::test::HostBuffer<std::uint8_t> staged(bytes);
+  CheckHip(hipMemcpy(staged.data(), device, bytes, hipMemcpyDeviceToHost),
+           "download");
+  std::memcpy(host, staged.data(), bytes);
 }
 
 template<typename T>
@@ -90,9 +109,7 @@ std::vector<float> MakeValues(std::size_t count, std::uint32_t seed,
 }
 
 void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
-  CheckHip(hipMemcpy(destination->get(), source.data(), destination->bytes(),
-                     hipMemcpyHostToDevice),
-           "upload");
+  UploadBytes(destination->get(), source.data(), destination->bytes());
 }
 
 /// Runs a GatedDeltaNetBatch launch (`launch(fused_state)`) unfused, then
@@ -105,20 +122,17 @@ void CheckFusedBatch(
   std::vector<std::vector<std::uint8_t>> before, unfused;
   for (const auto& [p, n] : buffers) {
     before.emplace_back(n);
-    CheckHip(hipMemcpy(before.back().data(), p, n, hipMemcpyDeviceToHost),
-             "fused check save");
+    DownloadBytes(before.back().data(), p, n);
   }
   launch(nullptr);
   CheckHip(hipDeviceSynchronize(), "unfused batch");
   for (const auto& [p, n] : buffers) {
     unfused.emplace_back(n);
-    CheckHip(hipMemcpy(unfused.back().data(), p, n, hipMemcpyDeviceToHost),
-             "unfused batch result");
+    DownloadBytes(unfused.back().data(), p, n);
   }
   std::size_t i = 0;
   for (const auto& [p, n] : buffers)
-    CheckHip(hipMemcpy(p, before[i++].data(), n, hipMemcpyHostToDevice),
-             "fused check restore");
+    UploadBytes(p, before[i++].data(), n);
   const std::size_t state_bytes = 8 * q::GdnFusedStateBytes();
   void* state = nullptr;
   CheckHip(hipMalloc(&state, state_bytes), "fused batch state");
@@ -128,18 +142,16 @@ void CheckFusedBatch(
   i = 0;
   for (const auto& [p, n] : buffers) {
     std::vector<std::uint8_t> fused(n);
-    CheckHip(hipMemcpy(fused.data(), p, n, hipMemcpyDeviceToHost),
-             "fused batch result");
+    DownloadBytes(fused.data(), p, n);
     if (fused != unfused[i++])
       throw std::runtime_error("fused GDN batch changed a buffer");
   }
   for (std::size_t r = 0; r < 8; ++r) {
     std::array<unsigned, 5> counters{};
-    CheckHip(hipMemcpy(counters.data(),
-                       static_cast<std::uint8_t*>(state) +
-                           r * q::GdnFusedStateBytes(),
-                       sizeof(counters), hipMemcpyDeviceToHost),
-             "fused batch counters");
+    DownloadBytes(
+        counters.data(),
+        static_cast<std::uint8_t*>(state) + r * q::GdnFusedStateBytes(),
+        sizeof(counters));
     for (const unsigned c : counters)
       if (c != 0)
         throw std::runtime_error("fused GDN batch left a counter set");
@@ -149,9 +161,7 @@ void CheckFusedBatch(
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
   std::vector<float> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
-                     hipMemcpyDeviceToHost),
-           "download");
+  DownloadBytes(values.data(), source->get(), source->bytes());
   return values;
 }
 
@@ -366,9 +376,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                        kKHeads, kVHeads, kDim, kKernel, route == 1, false, kEps,
                        nullptr, d_half.get());
       std::vector<__half> half(kOut + kHalfGuard);
-      CheckHip(hipMemcpy(half.data(), d_half.get(), d_half.bytes(),
-                         hipMemcpyDeviceToHost),
-               "half output");
+      DownloadBytes(half.data(), d_half.get(), d_half.bytes());
       for (std::size_t i = 0; i < kOut; ++i) {
         const __half expected = __float2half_rn(outs[route][i]);
         if (std::memcmp(&expected, &half[i], sizeof(__half)) != 0)
@@ -398,9 +406,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                        kKHeads, kVHeads, kDim, kKernel, route == 1, false, kEps,
                        nullptr, padded.get(), {}, kHalfStride);
       std::vector<__half> padded_host(padded_count);
-      CheckHip(hipMemcpy(padded_host.data(), padded.get(), padded.bytes(),
-                         hipMemcpyDeviceToHost),
-               "padded half output");
+      DownloadBytes(padded_host.data(), padded.get(), padded.bytes());
       for (std::size_t i = 0; i < padded_count; ++i) {
         const auto token = i / kHalfStride;
         const auto channel = i % kHalfStride;
@@ -501,9 +507,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                       states,
                       convs,
                       n};
-          CheckHip(hipMemcpy(batch_items.get(), items.data(),
-                             batch_items.bytes(), hipMemcpyHostToDevice),
-                   "batch descriptors");
+          UploadBytes(batch_items.get(), items.data(), batch_items.bytes());
           CheckHip(hipMemset(out_q8.get(), 0x5A, q8_bytes), "clear Q8 rows");
           // The batch's first row one row before the item's own: only the
           // pointer difference reaches the kernel.
@@ -564,12 +568,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           throw std::runtime_error("reference quantization failed");
         CheckHip(hipDeviceSynchronize(), "reference quantization");
         std::vector<std::uint8_t> got(q8_bytes), want(q8_bytes);
-        CheckHip(hipMemcpy(got.data(), out_q8.get(), q8_bytes,
-                           hipMemcpyDeviceToHost),
-                 "download Q8 rows");
-        CheckHip(hipMemcpy(want.data(), ref_q8.get(), q8_bytes,
-                           hipMemcpyDeviceToHost),
-                 "download reference");
+        DownloadBytes(got.data(), out_q8.get(), q8_bytes);
+        DownloadBytes(want.data(), ref_q8.get(), q8_bytes);
         if (got != want)
           throw std::runtime_error("GDN batch Q8_1 rows differ from quantize");
       }
@@ -644,9 +644,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
         const auto run = [&](q::GdnBatchItem item) {
           std::array<q::GdnBatchItem, 3> items{};
           items[1] = item;
-          CheckHip(hipMemcpy(batch_items.get(), items.data(),
-                             batch_items.bytes(), hipMemcpyHostToDevice),
-                   "batch descriptors");
+          UploadBytes(batch_items.get(), items.data(), batch_items.bytes());
           CheckFusedBatch(
               [&](void* fused) {
                 if (!q::GatedDeltaNetBatch(
@@ -1008,9 +1006,7 @@ void CheckSplitPasses(std::uint32_t tokens, SplitOutput mode,
         mode == SplitOutput::kHalf ? static_cast<__half*>(out) : nullptr, {},
         mode == SplitOutput::kHalf ? kHalfStride : 0);
     std::vector<std::uint8_t> bytes(out_bytes);
-    CheckHip(
-        hipMemcpy(bytes.data(), d_out.get(), out_bytes, hipMemcpyDeviceToHost),
-        "pass output");
+    DownloadBytes(bytes.data(), d_out.get(), out_bytes);
     return bytes;
   };
   Upload(&d_conv_state, conv_state);
@@ -1088,9 +1084,7 @@ void CheckFusedDecode(std::uint32_t tokens, bool rollback) {
   HipBuffer<float> d_ab_out(alpha_beta.size());
   Upload(&d_ab_x, ab_x);
   Upload(&d_ab_w, ab_w);
-  CheckHip(hipMemcpy(d_ab_w_half.get(), ab_w_half.data(), d_ab_w_half.bytes(),
-                     hipMemcpyHostToDevice),
-           "upload F16 alpha/beta weights");
+  UploadBytes(d_ab_w_half.get(), ab_w_half.data(), d_ab_w_half.bytes());
   std::vector<std::vector<float>> reference;
   std::vector<std::uint8_t> reference_q8;
   // At both width limits, compare the deferred Z rows with a complete
@@ -1111,9 +1105,7 @@ void CheckFusedDecode(std::uint32_t tokens, bool rollback) {
       for (unsigned j = 0; j < 32; ++j)
         blocks[b + 2 + j] = static_cast<std::uint8_t>(NextRandom(&seed));
     }
-    CheckHip(
-        hipMemcpy(zw.get(), blocks.data(), zw.bytes(), hipMemcpyHostToDevice),
-        "Z weights");
+    UploadBytes(zw.get(), blocks.data(), zw.bytes());
     if (qwen4exp_mmq_quantize_q8_1(d_ab_x.get(), zx.get(), tokens, cols,
                                    nullptr) ||
         qwen4exp_mmq_q8_0_dense_vec_preq(zw.get(), nullptr, zx.get(),
@@ -1210,8 +1202,7 @@ void CheckFusedDecode(std::uint32_t tokens, bool rollback) {
       results.push_back(Download(conv_rows[t].get(), conv_count));
     }
     std::vector<std::uint8_t> q8(q8_bytes);
-    CheckHip(hipMemcpy(q8.data(), d_q8.get(), q8_bytes, hipMemcpyDeviceToHost),
-             "Q8_1 rows download");
+    DownloadBytes(q8.data(), d_q8.get(), q8_bytes);
     if (reference_pass) {
       reference = std::move(results);
       reference_q8 = std::move(q8);
@@ -1288,9 +1279,7 @@ void CheckPendingRollback(std::uint32_t first, std::uint32_t keep,
     HipBuffer<std::uint32_t> d_keep(1);
     HipBuffer<q::RollbackRows> d_table(2);
     const q::RollbackRows table[] = {state_snapshots, conv_snapshots};
-    CheckHip(
-        hipMemcpy(d_table.get(), table, sizeof(table), hipMemcpyHostToDevice),
-        "rollback table");
+    UploadBytes(d_table.get(), table, sizeof(table));
     std::vector<std::vector<float>> results;
     std::vector<std::uint8_t> q8;
     for (std::size_t p = 0; p < 2; ++p) {
@@ -1310,9 +1299,7 @@ void CheckPendingRollback(std::uint32_t first, std::uint32_t keep,
       HipBuffer<std::uint8_t> d_q8(q8_bytes);
       CheckHip(hipMemset(d_q8.get(), 0, q8_bytes), "Q8_1 rows");
       const std::uint32_t word = p == 1 && pending ? keep : 0;
-      CheckHip(
-          hipMemcpy(d_keep.get(), &word, sizeof(word), hipMemcpyHostToDevice),
-          "pending word");
+      UploadBytes(d_keep.get(), &word, sizeof(word));
       if (p == 1 && !pending) {
         q::RestoreGdnState(d_state.get(), state_snapshots, keep, kKHeads,
                            kVHeads, nullptr);
@@ -1340,9 +1327,7 @@ void CheckPendingRollback(std::uint32_t first, std::uint32_t keep,
       results.push_back(Download(&d_out, pass.z.size()));
       results.push_back(Download(&d_raw, d_raw.bytes() / sizeof(float)));
       q8.resize(q8_bytes);
-      CheckHip(
-          hipMemcpy(q8.data(), d_q8.get(), q8_bytes, hipMemcpyDeviceToHost),
-          "Q8_1 rows download");
+      DownloadBytes(q8.data(), d_q8.get(), q8_bytes);
     }
     results.push_back(Download(&d_state, state_count));
     results.push_back(Download(&d_conv_state, conv_count));
@@ -1421,9 +1406,7 @@ void CheckChainedPasses() {
     HipBuffer<q::GdnChainWords> d_chain(1);
     HipBuffer<q::RollbackRows> d_table(2);
     const q::RollbackRows table[] = {state_snapshots, conv_snapshots};
-    CheckHip(
-        hipMemcpy(d_table.get(), table, sizeof(table), hipMemcpyHostToDevice),
-        "rollback table");
+    UploadBytes(d_table.get(), table, sizeof(table));
     std::uint32_t start = 0, rows = 0, conv_pending = 0;
     std::vector<std::vector<float>> results;
     std::vector<std::vector<std::uint8_t>> q8s;
@@ -1448,9 +1431,7 @@ void CheckChainedPasses() {
       CheckHip(hipMemset(d_q8.get(), 0, q8_bytes), "Q8_1 rows");
       const bool flush = rows + n > q::kGdnChainRows;
       const q::GdnChainWords words{conv_pending, start, rows, flush};
-      CheckHip(hipMemcpy(d_chain.get(), &words, sizeof(words),
-                         hipMemcpyHostToDevice),
-               "chain words");
+      UploadBytes(d_chain.get(), &words, sizeof(words));
       flushes += chained && flush;
       conv_pending = 0;
       const q::GdnPending args =
@@ -1492,9 +1473,7 @@ void CheckChainedPasses() {
       results.push_back(Download(&d_out, z.size()));
       results.push_back(Download(&d_raw, d_raw.bytes() / sizeof(float)));
       q8s.emplace_back(q8_bytes);
-      CheckHip(hipMemcpy(q8s.back().data(), d_q8.get(), q8_bytes,
-                         hipMemcpyDeviceToHost),
-               "Q8_1 rows download");
+      DownloadBytes(q8s.back().data(), d_q8.get(), q8_bytes);
     }
     if (chained) {
       q::GdnChainLayers layers;

@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "src/runtime/hip/arch.hpp"
 #include "tests/families/qwen/qwen4exp/screen_case.hpp"
 
 namespace {
@@ -302,6 +303,15 @@ void Bench(int rows) {
 
 int main(int argc, char** argv) {
   try {
+    hipDeviceProp_t prop;
+    int device = 0;
+    CheckHip(hipGetDevice(&device), "device");
+    CheckHip(hipGetDeviceProperties(&prop, device), "device properties");
+    // The planar Q6_K head is a gfx1151 kernel; other devices refuse it.
+    if (!gufo::hip::IsStrixHalo(prop.gcnArchName) || prop.warpSize != 32) {
+      std::cout << "planar Q6_K head: skipped, not gfx1151\n";
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--bench") {
       Bench(248320);
       return 0;

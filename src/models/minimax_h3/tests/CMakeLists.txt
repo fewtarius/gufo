@@ -74,7 +74,8 @@ add_test(NAME minimax_h3_prompt_encoder_analytic
   COMMAND minimax_h3_prompt_encoder_hip_test --analytic
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_prompt_encoder_analytic PROPERTIES
-  LABELS "gpu;hip;rdna35;minimax-h3;prompt-encoder;analytic")
+  LABELS "gpu;hip;rdna35;minimax-h3;prompt-encoder;analytic"
+  SKIP_RETURN_CODE 77)
 add_test(NAME minimax_h3_prompt_encoder_real
   COMMAND minimax_h3_prompt_encoder_hip_test --real
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
@@ -89,7 +90,8 @@ add_test(NAME minimax_h3_sampling_hip_test
   COMMAND minimax_h3_sampling_hip_test
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_sampling_hip_test PROPERTIES
-  LABELS "gpu;hip;rdna35;minimax-h3;sampling;euler;analytic")
+  LABELS "gpu;hip;rdna35;minimax-h3;sampling;euler;analytic"
+  SKIP_RETURN_CODE 77)
 
 add_executable(minimax_h3_dit_hip_test dit_hip_test.hip)
 target_compile_definitions(minimax_h3_dit_hip_test PRIVATE
@@ -100,7 +102,8 @@ add_test(NAME minimax_h3_dit_analytic
   COMMAND minimax_h3_dit_hip_test --analytic
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_dit_analytic PROPERTIES
-  LABELS "gpu;hip;rdna35;minimax-h3;dit;analytic")
+  LABELS "gpu;hip;rdna35;minimax-h3;dit;analytic"
+  SKIP_RETURN_CODE 77)
 add_test(NAME minimax_h3_dit_block0_real
   COMMAND minimax_h3_dit_hip_test --real
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
@@ -187,7 +190,8 @@ add_test(NAME minimax_h3_audio_vae_primitives
   COMMAND minimax_h3_audio_vae_hip_test --primitives
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_audio_vae_primitives PROPERTIES
-  LABELS "gpu;hip;rdna35;minimax-h3;audio;vae;analytic")
+  LABELS "gpu;hip;rdna35;minimax-h3;audio;vae;analytic"
+  SKIP_RETURN_CODE 77)
 add_test(NAME minimax_h3_audio_vae_real
   COMMAND minimax_h3_audio_vae_hip_test --real
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})

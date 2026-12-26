@@ -194,6 +194,13 @@ The fork's GPU support set reaches the new Rust command line:
 `src/cli/diagnose/diagnose.cpp` reports a `gfx11xx`/`gfx12xx` part as
 supported and `src/cli/dispatch/src/machine.rs` names the accepted set.
 
+`CMakeLists.txt` regained `GUFO_SUPPORTED_HIP_ARCHITECTURES` and the NPU
+`AUTO` default, which the merge had dropped a second time: upstream's
+configure required XRT of every host and restricted
+`CMAKE_HIP_ARCHITECTURES` to the RDNA 3.5 APUs, so a RDNA 3 host could
+neither configure without XRT nor build for its own GPU. The list now carries
+`gfx1250` too, which `gpu_architecture.hpp` has always named.
+
 ### What the v0.44.0 merge needed
 
 v0.44.0 split the qwen4exp kernel translation units: the routed-expert GEMMs

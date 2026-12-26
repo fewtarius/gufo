@@ -89,42 +89,80 @@ endif()
 if(DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
   list(PREPEND _GUFO_XRT_PREFIXES "$ENV{XILINX_XRT}")
 endif()
-find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
-  HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include REQUIRED)
-if(WIN32)
-  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
-  add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+# XRT is the NPU module's only dependency, and no distribution packages it, so
+# the default is to build the module wherever XRT is present rather than to
+# require XRT of every host. This fork's own models run on the GPU, and
+# requiring XRT to build them would lock out hosts that can run every model
+# here. ON restores upstream's stricter contract and fails the configure
+# without XRT; OFF skips the probe and builds a GPU-only tree.
+set(GUFO_ENABLE_NPU "AUTO" CACHE STRING
+  "Build the NPU module: AUTO (when XRT is found), ON (require XRT), or OFF")
+set_property(CACHE GUFO_ENABLE_NPU PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${GUFO_ENABLE_NPU}" _gufo_npu_mode)
+if(NOT _gufo_npu_mode MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR
+    "GUFO_ENABLE_NPU must be AUTO, ON or OFF; got '${GUFO_ENABLE_NPU}'")
+endif()
+if(NOT _gufo_npu_mode STREQUAL "OFF")
+  find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include)
+  if(WIN32)
+    find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+      HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
+  else()
+    # Production XRT is dynamically linked; do not fall back to a static archive.
+    set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
+    find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+      HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
+    unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
+  endif()
+endif()
+if(GUFO_XRT_INCLUDE_DIR AND GUFO_XRT_COREUTIL_LIBRARY)
+  if(WIN32)
+    add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+  else()
+    add_library(XRT::xrt_coreutil SHARED IMPORTED)
+  endif()
+  set_target_properties(XRT::xrt_coreutil PROPERTIES
+    IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
+  if(NOT WIN32)
+    # XRT's public headers include <uuid/uuid.h>. Publish libuuid's header and
+    # library directories with the target so compilers that do not inherit the
+    # Nix wrapper's include and library flags (hipcc as CMAKE_CXX_COMPILER) find
+    # them too. CMake drops either directory where the compiler already
+    # searches it implicitly.
+    find_path(GUFO_UUID_INCLUDE_DIR NAMES uuid/uuid.h REQUIRED)
+    find_library(GUFO_UUID_LIBRARY NAMES uuid REQUIRED)
+    get_filename_component(_GUFO_UUID_LIBRARY_DIR "${GUFO_UUID_LIBRARY}"
+      DIRECTORY)
+    set_property(TARGET XRT::xrt_coreutil APPEND PROPERTY
+      INTERFACE_INCLUDE_DIRECTORIES "${GUFO_UUID_INCLUDE_DIR}")
+    set_property(TARGET XRT::xrt_coreutil PROPERTY
+      INTERFACE_LINK_DIRECTORIES "${_GUFO_UUID_LIBRARY_DIR}")
+    set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
+    unset(_GUFO_UUID_LIBRARY_DIR)
+  endif()
+  set(GUFO_NPU_ENABLED ON)
+  message(STATUS "gufo: NPU acceleration enabled (XRT at ${GUFO_XRT_INCLUDE_DIR})")
+elseif(_gufo_npu_mode STREQUAL "ON")
+  message(FATAL_ERROR
+    "XRT was not found and GUFO_ENABLE_NPU=ON requires it. Build XRT with its "
+    "amdxdna plugin from https://github.com/amd/xdna-driver (it installs to "
+    "/opt/xilinx/xrt; set XILINX_XRT for another prefix), or configure with "
+    "-DGUFO_ENABLE_NPU=OFF for a GPU-only tree.")
+elseif(_gufo_npu_mode STREQUAL "OFF")
+  set(GUFO_NPU_ENABLED OFF)
+  message(STATUS "gufo: NPU disabled (GUFO_ENABLE_NPU=OFF), GPU only")
 else()
-  # Production XRT is dynamically linked; do not fall back to a static archive.
-  set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
-  set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
-  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
-  set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
-  unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
-  add_library(XRT::xrt_coreutil SHARED IMPORTED)
+  set(GUFO_NPU_ENABLED OFF)
+  message(STATUS
+    "gufo: XRT not found, so the NPU module is skipped and the GPU is "
+    "unaffected (set -DGUFO_ENABLE_NPU=ON to require XRT)")
 endif()
-set_target_properties(XRT::xrt_coreutil PROPERTIES
-  IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIBRARY}"
-  INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
-if(NOT WIN32)
-  # XRT's public headers include <uuid/uuid.h>. Publish libuuid's header and
-  # library directories with the target so compilers that do not inherit the
-  # Nix wrapper's include and library flags (hipcc as CMAKE_CXX_COMPILER) find
-  # them too. CMake drops either directory where the compiler already
-  # searches it implicitly.
-  find_path(GUFO_UUID_INCLUDE_DIR NAMES uuid/uuid.h REQUIRED)
-  find_library(GUFO_UUID_LIBRARY NAMES uuid REQUIRED)
-  get_filename_component(_GUFO_UUID_LIBRARY_DIR "${GUFO_UUID_LIBRARY}"
-    DIRECTORY)
-  set_property(TARGET XRT::xrt_coreutil APPEND PROPERTY
-    INTERFACE_INCLUDE_DIRECTORIES "${GUFO_UUID_INCLUDE_DIR}")
-  set_property(TARGET XRT::xrt_coreutil PROPERTY
-    INTERFACE_LINK_DIRECTORIES "${_GUFO_UUID_LIBRARY_DIR}")
-  set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
-  unset(_GUFO_UUID_LIBRARY_DIR)
-endif()
+unset(_gufo_npu_mode)
 unset(_GUFO_XRT_PREFIXES)
 unset(_GUFO_XRT_CONFIG_PREFIX)
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
@@ -150,26 +188,34 @@ endif()
 # 1536 VGPRs per SIMD and gfx1150 1024, so each part needs its own code
 # object. A list of both builds one binary that runs on either: the HIP
 # runtime loads the code object of the GPU it finds.
-option(ENGINE_ENABLE_HIP "Build the RDNA 3.5 HIP backend" ON)
+# gfx11 (RDNA3, e.g. the Radeon 780M in a 7840U) and gfx12 are also
+# supported: RDNA3 executes the wave64 mode the tuned kernels are written
+# for, and every wave64-only kernel in the tree is compiled with
+# -mwavefrontsize64, which gfx11 accepts.
+set(GUFO_SUPPORTED_HIP_ARCHITECTURES
+  gfx1100 gfx1101 gfx1102 gfx1103
+  gfx1150 gfx1151 gfx1152 gfx1153
+  gfx1200 gfx1201 gfx1250)
+option(ENGINE_ENABLE_HIP "Build the HIP backend" ON)
 option(GUFO_CCACHE_HIP "Compile HIP sources through ccache too (Linux; Windows always does)" OFF)
 include(cmake/GufoExtensionDiscovery.cmake)
 gufo_discover_extensions()
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING
-  "HIP architectures: gfx1151 (Strix Halo), gfx1150 (Strix Point), or both")
+set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
 if (ENGINE_ENABLE_HIP)
   set(gufo_hip_architectures_ok TRUE)
   if (CMAKE_HIP_ARCHITECTURES STREQUAL "")
     set(gufo_hip_architectures_ok FALSE)
   endif()
   foreach(gufo_hip_architecture IN LISTS CMAKE_HIP_ARCHITECTURES)
-    if (NOT gufo_hip_architecture MATCHES "^gfx115[01]$")
+    if (NOT gufo_hip_architecture IN_LIST GUFO_SUPPORTED_HIP_ARCHITECTURES)
       set(gufo_hip_architectures_ok FALSE)
     endif()
   endforeach()
   if (NOT gufo_hip_architectures_ok)
     message(FATAL_ERROR
-      "Gufo kernels require CMAKE_HIP_ARCHITECTURES to list gfx1151 (Strix "
-      "Halo), gfx1150 (Strix Point) or both; got '${CMAKE_HIP_ARCHITECTURES}'")
+      "Gufo kernels require a supported CMAKE_HIP_ARCHITECTURES. "
+      "Supported: ${GUFO_SUPPORTED_HIP_ARCHITECTURES}. "
+      "Got: '${CMAKE_HIP_ARCHITECTURES}'")
   endif()
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH. As a

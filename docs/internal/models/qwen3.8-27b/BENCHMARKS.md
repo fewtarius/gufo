@@ -577,3 +577,22 @@ The table gives two-leg means. The stock row uses a server without an adapter. C
 Adding gate and up to Clef (F16, ranks 21–320, 24 layers with these updates) cost 277.5 / 306.0 ms of prefill (+8.7% / +8.3%), 5.02 / 4.19 ms per decode token and 524 MiB of peak GTT over the stripped file. For the harness-hub super-adapter (F16, rank 96, all 64 layers) the increases were 412.8 / 431.1 ms (+13.2% / +12.1%), 4.58 / 4.10 ms per token and 528 MiB. The two legs agreed within 0.5 percentage points on all four prefill changes. These differences include both the extra updates and the cost of splitting the projections from SwiGLU.
 
 All adapters kept the stock greedy text on these prompts. This measures file compatibility and cost. Heretic (rank 3, outputs only) and stock returned byte-identical choices including top-5 logprobs before and after the change, with two runs per build.
+
+## AYANEO Flip KB, December 26, 2026
+
+`gufo bench -m Qwen3.8-27B-UD-Q4_K_XL.gguf -p 2048 -n 128 -r 2 -d
+0,8192,16384 -v`, release build `29acd14d`, ROCm 10.1.0, Linux 6.18.65-3.
+Ryzen 7 7840U, Radeon 780M `gfx1103`, 25 GiB unified memory, a pool HIP
+reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
+
+| File | Depth (tokens) | Prefill (tok/s) | Decode (tok/s) | GTT peak (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | 0 | 126.05 ± 0.47 | 4.32 ± 0.02 | 21.81 |
+| UD-Q4_K_XL | 8,192 | 102.24 ± 0.06 | 3.83 ± 0.02 | |
+| UD-Q4_K_XL | 16,384 | 91.98 ± 0.77 | 3.71 ± 0.05 | |
+
+Load 5.19 s. The memory plan served context 18,432 with 2,275 MiB scratch,
+1,303 MiB state and 1,152 MiB KV, leaving 4,519 MiB of the pool free, the
+shortest fit of the four models measured here. Dense decode reads the whole
+16.35 GiB file on every token, so the 4.3 tok/s is the bandwidth ceiling.
+

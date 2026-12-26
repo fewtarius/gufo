@@ -448,3 +448,22 @@ Decode is unchanged by this path (it only runs for prompt passes wider than
 eight rows). Single runs; the 512K and 1M gains are well above the run-to-run
 spread seen on main (128K 2,975–3,100).
 
+## AYANEO Flip KB, December 26, 2026
+
+`gufo bench -m UD-IQ4_XS-00001-of-00002.gguf -p 2048 -n 128 -r 2 -d
+0,8192,16384,32768 -v`, release build `29acd14d`, ROCm 10.1.0, Linux
+6.18.65-3. Ryzen 7 7840U, Radeon 780M `gfx1103`, 25 GiB unified memory, a pool
+HIP reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
+
+| File | Depth (tokens) | Prefill (tok/s) | Decode (tok/s) | GTT peak (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| UD-IQ4_XS | 0 | 667.47 ± 1.29 | 23.76 ± 0.10 | 21.70 |
+| UD-IQ4_XS | 8,192 | 637.96 ± 0.47 | 23.48 ± 0.14 | |
+| UD-IQ4_XS | 16,384 | 588.95 ± 15.79 | 22.96 ± 0.01 | |
+| UD-IQ4_XS | 32,768 | 563.62 ± 0.79 | 22.76 ± 0.00 | |
+
+Load 6.67 s. The file is 29.84 GiB, larger than the pool the loader sees, and
+loads and serves through the expert streaming path. Before `a2785e43` the
+upload re-encoded the routed IQ4_XS experts to Q4_K: load was 355 s and tg128
+23.14 tok/s at depth 0, with 523-607 tok/s of prefill over the same ladder.
+

@@ -83,3 +83,23 @@ by 40,960 tokens, which is 83% of the 49,152-token context it can hold with q8_0
 K/V. The Nimo loses 63% by 98,304, which is 75% of its 131,072-token context at
 F16. Comparing equal fractions of each device's reachable context, the two are
 close.
+
+## AYANEO Flip KB, December 26, 2026
+
+`gufo bench -m Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf -p 2048 -n 128 -r 2 -d
+0,8192,16384,32768 -v`, release build `29acd14d`, ROCm 10.1.0, Linux
+6.18.65-3. Ryzen 7 7840U, Radeon 780M `gfx1103`, 25 GiB unified memory, a pool
+HIP reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
+
+| File | Depth (tokens) | Prefill (tok/s) | Decode (tok/s) | GTT peak (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | 0 | 526.69 ± 1.53 | 28.37 ± 0.04 | 23.02 |
+| UD-Q4_K_XL | 8,192 | 417.58 ± 0.55 | 26.21 ± 0.01 | |
+| UD-Q4_K_XL | 16,384 | 353.92 ± 2.78 | 24.12 ± 0.08 | |
+
+Load 6.49 s. The memory plan served context 34,816 with 428 MiB scratch, 743
+MiB state and 680 MiB KV, leaving 1,403 MiB of the pool free. Depth 32,768
+stops the run: the bench keeps a snapshot of the depth prefix, and that
+allocation fails with `failed to allocate Qwen FP16 snapshot KV: out of
+memory` in the 1.4 GiB that is left.
+

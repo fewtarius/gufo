@@ -645,7 +645,7 @@ which machine produced it.
 | RAM seen by the OS | 124.9 GiB | 25.2 GiB |
 | Firmware VRAM carveout | 512 MiB | 6,144 MiB |
 | GTT window | 114,688 MiB | 20,480 MiB |
-| Pool HIP reports to a loader | 114,688 MiB | 20,480 MiB |
+| Pool HIP reports to a loader | 114,688 MiB | 20,480 MiB (24,576 MiB on December 26, 2026) |
 
 Both are unified-memory parts, so device memory and system RAM are the same
 DRAM reached two ways. The pool a loader sees and that `mem_info_gtt_total`
@@ -700,8 +700,10 @@ model is recorded as such rather than left blank.
 
 | Model | Nimo Axis N161 | AYANEO Flip KB |
 | --- | --- | --- |
-| Qwen3.6-35B-A3B UD-Q4_K_XL | measured | measured, q8_0 K/V |
-| Qwen3.8-27B UD-Q4_K_XL | measured | measured, q8_0 K/V |
+| Inkling-2-Mini UD-Q4_K_XL | measured | measured, q8_0 K/V, depth 8,192 |
+| Qwen3.6-35B-A3B UD-Q4_K_XL | measured | measured, q8_0 K/V, depth 16,384 |
+| Qwen3.8-27B UD-Q4_K_XL | measured | measured, q8_0 K/V, depth 16,384 |
+| Qwen4-35B-A3B UD-IQ4_XS | measured | measured, q8_0 K/V, depth 32,768 |
 | Qwen3.8-Flash-Next UD-Q4_K_XL | measured | not present |
 | Laguna S 2.1 UD-Q4_K_XL | measured | not present |
 | Laguna S 2.1 UD-Q5_K_XL | measured, q8_0 K/V | not present |

@@ -486,3 +486,23 @@ On gfx1151 in the balanced power profile, a UD-Q4_K_XL release build with the 51
 | Synthetic rank 512 at token embedding and the first two routed down stacks | 1005.2 (+22.4%) | 1106.3 (+24.5%) | +1.18 / +1.35 |
 
 The uncensored adapter was converted from PEFT to GGUF. Under the [storage cutoff](../../../cli/text.md), 20 values in 14 tensors round to zero. All 48 tensors are stored as F16 and all 24 pairs take the tile. Resident factors take 25,804,800 bytes.
+
+## AYANEO Flip KB, December 26, 2026
+
+`gufo bench -m Inkling-2-Mini-UD-Q4_K_XL.gguf -p 2048 -n 128 -r 2 -d
+0,8192,16384,32768 -v`, release build `29acd14d`, ROCm 10.1.0, Linux
+6.18.65-3. Ryzen 7 7840U, Radeon 780M `gfx1103`, 25 GiB unified memory, a pool
+HIP reports as 24,576 MiB. One session, q8_0 K/V, greedy, no drafter.
+
+| File | Depth (tokens) | Prefill (tok/s) | Decode (tok/s) | GTT peak (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | 0 | 692.59 ± 6.33 | 20.79 ± 0.05 | 22.06 |
+| UD-Q4_K_XL | 8,192 | 574.84 ± 16.16 | 18.15 ± 0.00 | |
+
+Load 7.10 s. The load clamps the context to 32,768 from a native 1,048,576,
+because the 16.42 GiB of weights leave 2.81 GiB. Depth 16,384 does not
+measure: the 709 MB prefix snapshot is refused for byte capacity with the host
+free floor reached, and the bench then stops with `benchmark needs 16384 tokens
+of context, but the prompt cache held 0`. The DSpark drafter was not in this
+run.
+

@@ -94,12 +94,38 @@ void TrimNeedsAWholeMarginOfOvershoot() {
 
 void OvershootTestDoesNotWrap() {
   // Comparing down from held rather than up from the ceiling keeps a held
-  // value near SIZE_MAX from flipping the margin test.
+  // value near SIZE_MAX from flipping the margin test. Adding held back to
+  // the sample saturates instead of wrapping, so a huge holding cannot turn
+  // into a small availability.
   const auto verdict = HostPressure(8 * kGiB, std::uint64_t{4} * kGiB, 4 * kGiB,
                                     std::numeric_limits<std::size_t>::max());
-  // Half of the 4 GiB the host has, which is the reserve it can pay.
-  assert(verdict.ram_ceiling_bytes == 2 * kGiB);
+  assert(verdict.ram_ceiling_bytes == 8 * kGiB);
   assert(verdict.should_trim);
+}
+
+void CacheDoesNotChaseItsOwnPins() {
+  // The regression: MemAvailable already leaves out the cache's pinned pages,
+  // so with the ceiling read against the live figure alone every capture
+  // lowered the ceiling too and held settled at half the headroom above the
+  // floor. The held bytes are added back, so the ceiling is what the host
+  // affords beside the cache.
+  // 9 GiB held and 9 GiB still available: 18 GiB beside the cache affords 14
+  // and the 13 GiB budget binds.
+  const auto roomy =
+      HostPressure(13 * kGiB, std::uint64_t{9} * kGiB, 4 * kGiB, 9 * kGiB);
+  assert(roomy.ram_ceiling_bytes == 13 * kGiB);
+  assert(!roomy.should_trim);
+  // Another owner takes 8 GiB: 1 GiB still available holds a ceiling of 6, so
+  // the cache gives the overshoot back.
+  const auto squeezed =
+      HostPressure(13 * kGiB, std::uint64_t{1} * kGiB, 4 * kGiB, 9 * kGiB);
+  assert(squeezed.ram_ceiling_bytes == 6 * kGiB);
+  assert(squeezed.should_trim);
+  // A cache at its budget on a host with room to spare is left alone, which
+  // is the case the old reading halved.
+  assert(!HostPressure(13 * kGiB, std::uint64_t{12} * kGiB, 4 * kGiB,
+                       13 * kGiB)
+              .should_trim);
 }
 
 void ZeroFloorAffordsAllAvailability() {
@@ -203,6 +229,7 @@ int main() {
   CeilingNeverRisesAboveTheConfiguredBudget();
   TrimNeedsAWholeMarginOfOvershoot();
   OvershootTestDoesNotWrap();
+  CacheDoesNotChaseItsOwnPins();
   ZeroFloorAffordsAllAvailability();
   TrimKeepsTheLastRecord();
   RamBudgetTakesTheMinimum();

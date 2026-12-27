@@ -1530,6 +1530,11 @@ struct ComponentTextCache::Impl {
   // within 199 MiB of everything the host had left, and nothing would have
   // noticed, because eviction compares holdings against the budget and never
   // against the host.
+  // MemAvailable already excludes the pages the cache holds, so HostPressure
+  // adds held back: the ceiling is what the host affords beside the cache and
+  // a trim answers memory another owner took. Read against the live figure
+  // alone, the ceiling followed the cache's own pins down and held settled at
+  // half the headroom above the floor.
   void ApplyHostPressure(const cache::RetentionRequest& turn) {
     if (!ram_enabled || budget == 0)
       return;

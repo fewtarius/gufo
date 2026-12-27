@@ -29,6 +29,13 @@ struct HostPressureVerdict {
 // collapse the budget: the configured ceiling comes back and no trim is asked
 // for, because a failed read is evidence about the reader, not about pressure.
 //
+// available_bytes is the host's live MemAvailable, which already excludes the
+// pages the cache itself holds; held_bytes is those pages, and it is added
+// back before the reserve comes off. The ceiling is what the host affords
+// beside the cache, so a trim answers memory another owner took. Compared
+// against the live figure alone the ceiling followed the cache's own pins
+// down and held settled at half the headroom above the floor.
+//
 // floor_bytes is the reserve the host's other users keep, and it is capped at
 // half of available_bytes so a reserve the host cannot pay never zeroes the
 // ceiling. That is the same rule ext::HostReserveBytes applies where the cache

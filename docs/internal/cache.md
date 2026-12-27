@@ -544,7 +544,12 @@ logs `event=ram_cache_refused`, because there is nothing the user can change
 about the host.
 
 The ceiling an automatic budget sets is re-read from the host as requests
-arrive, and a trim the host asks for logs `event=host_pressure`.
+arrive, and a trim the host asks for logs `event=host_pressure`. The sample's
+MemAvailable already excludes the pages the cache itself holds, so the held
+bytes are added back before the reserve comes off: the ceiling is what the
+host affords beside the cache, and a trim answers memory another owner took.
+Read against the live figure alone, every capture lowered the ceiling with it
+and a cache at its budget settled at half the headroom above the reserve.
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
 A positive value replaces the automatic budget and may exceed it: it trades the

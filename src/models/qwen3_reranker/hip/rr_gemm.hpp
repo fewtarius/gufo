@@ -433,7 +433,7 @@ __device__ __forceinline__ v16s FragFromReg(uint4 own, int hi) {
 
 template<class Epi, class RowMap, int WF, int WT, int TF, int TT, int KB, int D,
          bool SKIPIDLE>
-__launch_bounds__(WF* WT * 32) __global__
+__launch_bounds__(WF * WT * 32) __global__
     void Gemm2Kernel(const short* __restrict__ w, const short* __restrict__ x,
                      int M, int N, int K, int ldw, int ldx, Epi epi,
                      RowMap rmap, int grp) {

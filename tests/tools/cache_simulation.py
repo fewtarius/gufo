@@ -21,7 +21,6 @@ MAIN_SAVES = {
     "Compiler cache warming": {"gufo-ccache-v1-": 415, "gufo-rust-v1-": 439},
     "Windows validation": {"gufo-windows-ccache-v2-bundle-": 120, "gufo-windows-ccache-v2-checks-": 160,
                            "gufo-windows-rust-v1-": 225, "gufo-vcpkg-v4-": 152, "gufo-npu-windows-v1-": 16},
-    "Arch Linux package": {"gufo-aur-ccache-v1-": 349},
 }
 MAIN_ONCE = {
     "Repository checks": {"gufo-npu-designs-v2-": 20},
@@ -106,8 +105,7 @@ def simulate(runs, careless=0, store=None, merged=None):
         return min(mb + GROWTH, prune_caches.CAPS[family] * 95 // 10**8)
 
     def ask_main(visible, families, run):
-        # Toolboxes' workflow saves the AUR cache without asking.
-        if "gufo-aur-ccache-v1-" in families or main_caches.room(store.entries, main_caches.MAIN, tuple(families)):
+        if main_caches.room(store.entries, main_caches.MAIN, tuple(families)):
             for family, start in families.items():
                 at(visible, store.add, main_caches.MAIN, f"{family}h-{run}-1", grown(family, start))
         else:

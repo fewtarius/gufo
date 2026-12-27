@@ -56,7 +56,6 @@ CAPS = {
     "gufo-vcpkg-v4-": 200 * MB,
     "gufo-npu-windows-v1-": 30 * MB,
     "gufo-loom-upstream-windows-v1-": 40 * MB,
-    "gufo-aur-ccache-v1-": 500 * MB,
 }
 # main may hold a cache without a cap only while it is this small, such as the
 # NPU outputs. A larger one is a cache no job uses any more, or a new one that

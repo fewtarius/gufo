@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Keep main's Actions caches from being evicted, refill them, report them.
 
+PROTECTED_REF names the ref kept; it defaults to refs/heads/main and this fork
+sets it to refs/heads/unstable, its integration branch.
+
 Past the repository's 10 GB, GitHub evicts the least recently used entries,
 whatever branch they belong to, and it offers no way to pin one. main's caches
 therefore survive only while the total stays below the limit:
@@ -32,7 +35,8 @@ from datetime import datetime, timezone
 
 import prune_caches
 
-MAIN = "refs/heads/main"
+MAIN = os.environ.get("PROTECTED_REF", "refs/heads/main")
+BRANCH = MAIN.removeprefix("refs/heads/")
 GB = 10**9
 LIMIT = 10 * GB
 # What refs other than main may hold together; prune_caches.py enforces it too.
@@ -64,7 +68,6 @@ SEEDERS = (
             "gufo-windows-ccache-v2-checks-", "gufo-windows-rust-v1-", "gufo-vcpkg-v4-",
             "gufo-npu-windows-v1-", "gufo-loom-upstream-windows-v1-"),
            (("caches-only", "true"),)),
-    Seeder("arch-package.yml", ("gufo-aur-ccache-v1-",)),
 )
 FAMILIES = tuple(f for s in SEEDERS for f in s.families)
 
@@ -116,7 +119,7 @@ def blocked(runs: list[dict], now: datetime, cooldown: float, own: int = 0) -> s
         if run["id"] == own:
             continue
         if run["status"] != "completed":
-            return "a run on main is active"
+            return f"a run on {BRANCH} is active"
         age = (now - parse_time(run["created_at"])).total_seconds()
         if run["event"] == "workflow_dispatch" and age < cooldown:
             return f"started {age / 60:.0f} min ago"
@@ -130,14 +133,14 @@ def parse_time(stamp: str) -> datetime:
 def seed(api: prune_caches.Api, entries: list[dict], now: datetime, cooldown: float, own: int = 0) -> int:
     errors = 0
     if not room(entries, MAIN):
-        print("main has no room to save a cache; starting nothing")
+        print(f"{BRANCH} has no room to save a cache; starting nothing")
         return 0
     for seeder in SEEDERS:
         lost = missing(seeder, entries)
         if not lost:
             continue
         base = f"repos/{api.repo}/actions/workflows/{seeder.workflow}"
-        response = api.call(["-X", "GET", f"{base}/runs?branch=main&per_page=30"])
+        response = api.call(["-X", "GET", f"{base}/runs?branch={BRANCH}&per_page=30"])
         if response.status != 200:
             print(f"::error::listing {seeder.workflow} runs failed: HTTP {response.status} {response.error}")
             errors += 1
@@ -145,14 +148,14 @@ def seed(api: prune_caches.Api, entries: list[dict], now: datetime, cooldown: fl
         reason = blocked(json.loads(response.body)["workflow_runs"], now, cooldown, own)
         names = ", ".join(f"{f}*" for f in lost)
         if reason:
-            print(f"main lacks {names}; not starting {seeder.workflow}: {reason}")
+            print(f"{BRANCH} lacks {names}; not starting {seeder.workflow}: {reason}")
             continue
-        args = ["-X", "POST", f"{base}/dispatches", "-f", "ref=main"]
+        args = ["-X", "POST", f"{base}/dispatches", "-f", f"ref={BRANCH}"]
         for name, value in seeder.inputs:
             args += ["-f", f"inputs[{name}]={value}"]
         response = api.call(args)
         if response.status in (200, 204):
-            print(f"::notice::main lacks {names}; started {seeder.workflow}")
+            print(f"::notice::{BRANCH} lacks {names}; started {seeder.workflow}")
         else:
             print(f"::error::starting {seeder.workflow} failed: HTTP {response.status} {response.error}")
             errors += 1
@@ -162,8 +165,8 @@ def seed(api: prune_caches.Api, entries: list[dict], now: datetime, cooldown: fl
 def report(entries: list[dict], now: datetime) -> tuple[str, list[str]]:
     """A Markdown summary, and what breaks or endangers the promise above."""
     held = newest(entries)
-    total, main = size(entries), size([e for e in entries if e["ref"] == MAIN])
-    lines = ["### main's Actions caches", "", "| Cache | MB | Saved | Last used |", "| --- | ---: | --- | --- |"]
+    total, own = size(entries), size([e for e in entries if e["ref"] == MAIN])
+    lines = [f"### {BRANCH}'s Actions caches", "", "| Cache | MB | Saved | Last used |", "| --- | ---: | --- | --- |"]
     for family in FAMILIES:
         entry = held.get(family)
         if entry is None:
@@ -171,13 +174,13 @@ def report(entries: list[dict], now: datetime) -> tuple[str, list[str]]:
             continue
         used = (now - parse_time(entry["last_accessed_at"])).total_seconds() / 3600
         lines.append(f"| `{family}*` | {entry['size_in_bytes'] / 1e6:.0f} | {entry['created_at'][:16]} | {used:.0f} h ago |")
-    lines += ["", f"main {main / GB:.2f} GB, other refs {(total - main) / GB:.2f} GB, total {total / GB:.2f} GB; "
-              f"{committed(entries) / GB:.2f} GB of {LIMIT / GB:.0f} GB once main has refreshed every cache.", ""]
-    problems = [f"main lacks its {family}* cache" for family in FAMILIES if family not in held]
-    if total - main > OTHERS_CAP:
-        problems.append(f"refs other than main hold {(total - main) / GB:.2f} GB, above their {OTHERS_CAP / GB:.1f} GB")
+    lines += ["", f"{BRANCH} {own / GB:.2f} GB, other refs {(total - own) / GB:.2f} GB, total {total / GB:.2f} GB; "
+              f"{committed(entries) / GB:.2f} GB of {LIMIT / GB:.0f} GB once {BRANCH} has refreshed every cache.", ""]
+    problems = [f"{BRANCH} lacks its {family}* cache" for family in FAMILIES if family not in held]
+    if total - own > OTHERS_CAP:
+        problems.append(f"refs other than {BRANCH} hold {(total - own) / GB:.2f} GB, above their {OTHERS_CAP / GB:.1f} GB")
     if not room(entries, MAIN):
-        problems.append(f"main has no room to save: its caches could take the total to {committed(entries) / GB:.2f} GB")
+        problems.append(f"{BRANCH} has no room to save: its caches could take the total to {committed(entries) / GB:.2f} GB")
     for family, entry in held.items():
         if entry["size_in_bytes"] > prune_caches.CAPS[family]:
             problems.append(f"{entry['key']} is above its cap of {prune_caches.CAPS[family] / 1e6:.0f} MB")
@@ -193,13 +196,13 @@ def main(argv: list[str], env: dict[str, str] = os.environ, api: prune_caches.Ap
     if command == "room":
         saving = tuple(argv[1:])
         if unknown := [f for f in saving if f not in FAMILIES]:
-            print(f"::error::not caches of main: {unknown}", file=sys.stderr)
+            print(f"::error::not caches of {BRANCH}: {unknown}", file=sys.stderr)
             return 2
         try:
             entries = api.caches()
             save = room(entries, env["GITHUB_REF"], saving)
-            print(f"caches total {size(entries) / GB:.2f} GB, {committed(entries) / GB:.2f} GB with main's refreshes; "
-                  f"copies on main {copies(entries)}: {'save' if save else 'no room'}", file=sys.stderr)
+            print(f"caches total {size(entries) / GB:.2f} GB, {committed(entries) / GB:.2f} GB with {BRANCH}'s refreshes; "
+                  f"copies on {BRANCH} {copies(entries)}: {'save' if save else 'no room'}", file=sys.stderr)
         except (prune_caches.RateLimited, RuntimeError, ValueError) as error:
             print(f"::warning::cannot list the caches, so this job saves none: {error}", file=sys.stderr)
             save = False
@@ -225,7 +228,7 @@ def main(argv: list[str], env: dict[str, str] = os.environ, api: prune_caches.Ap
                 print(f"::{'error' if nightly else 'warning'}::{problem}")
             return 1 if problems and nightly else 0
     except prune_caches.RateLimited as stop:
-        print(f"::warning::{stop}; the next prune checks main's caches again")
+        print(f"::warning::{stop}; the next prune checks {BRANCH}'s caches again")
         return 0
     except RuntimeError as error:
         # An unreachable API must not fail a pull request's run.

@@ -22,7 +22,7 @@ with a verb; a reusable workflow's jobs appear as `caller / called job`.
 | `devlab-comment.yml` | Functional reporting | Update PR comment | GitHub Ubuntu | When Linux validation starts or ends. Keeps the PR comment current, also for forks, without running PR code. |
 | `caches.yml` | Actions caches | Prune caches | GitHub Ubuntu | Reusable after each cache-saving workflow, on PR close, nightly and manual. Deletes closed PRs' caches, superseded per-run entries and, over budget, other refs' large idle entries. Then refills caches `unstable` lost and reports `unstable`'s caches and the total. |
 | `pr-title.yml` | PR title | Validate PR title | GitHub Ubuntu | PR opened, edited, reopened or updated against `unstable`. |
-| `fork-release.yml` | Fork release | Source release, Linux release package, Linux attach, Windows release package, Attach the Windows package | GitHub Ubuntu, then GitHub Windows, via `windows-build.yml` | Pushes of a `fewtarius-v*` tag, manual. Publishes the tag's GitHub Release with both source archives, their checksums and the Linux and Windows release packages. |
+| `fork-release.yml` | Fork release | Source release, Linux release package, Linux attach, Windows release package, Windows CPU checks, Attach the Windows package | GitHub Ubuntu, then GitHub Windows, via `windows-build.yml` | Pushes of a `fewtarius-v*` tag, manual. Publishes the tag's GitHub Release with both source archives, their checksums and the Linux and Windows release packages. |
 
 This fork does not run upstream's `release-please.yml` or `docs-website.yml`.
 Both drove upstream's release pull requests and its website, and the fork has
@@ -82,8 +82,8 @@ however many pull requests are open:
 - Every cache of `unstable` has a cap, in `CAPS` in `tools/ci/prune_caches.py`, and
   `unstable` holds at most two copies of it: the newest, and the one before until
   the next prune. Twice the caps, 0.5 GB for all other refs and about 0.2 GB for
-  the Nix actions come to 9.0 GB. IRON has only one copy in that sum, since its
-  key changes only with its pins; the save then needs 0.65 GB more, 9.65 GB.
+  the Nix actions come to 8.0 GB. IRON has only one copy in that sum, since its
+  key changes only with its pins; the save then needs 0.65 GB more, 8.65 GB.
 - The prune deletes any other `gufo-*` entry of `unstable` above 25 MB, such as a
   retired cache: give a new cache a cap first. Except in a pull request's own
   runs, `caches.yml` uses `unstable`'s current scripts, so an older run that is still
@@ -96,9 +96,7 @@ however many pull requests are open:
   compiled NPU designs.
 - Two writers cannot ask. The Magic Nix Cache could upload gigabytes when
   `flake.lock` changes, so it stays off, on `unstable` too, until `unstable` has a
-  compiler cache for the new lock file. The Arch Linux build lives in Toolboxes:
-  it reads only in pull requests (`cache-mode: read`), and the budget counts its
-  copies on `unstable`.
+  compiler cache for the new lock file.
 - `unstable`'s workflows each have a concurrency group, so two runs never save the
   same cache at once.
 
@@ -158,7 +156,6 @@ Which runs save each cache:
 | `gufo-package-ccache`, `gufo-checked-ccache` | Toolchain, per run | `linux-build.yml`, on growth | Never | 360 MB, 770 MB |
 | `gufo-windows-ccache` (bundle, checks) | Toolchain, per run | On growth | Never | 180 MB, 220 MB |
 | `gufo-windows-rust` | Rust toolchain, per run | The checks build, on growth | Never | 300 MB |
-| `gufo-aur-ccache` | Per run | Nightly and after a release | Never | 500 MB |
 
 "On growth" means the run added at least 32 MiB, or restored more than the cap,
 such as after the cap was lowered. Before the save,
@@ -251,15 +248,6 @@ none: a tag's objects must not become `unstable`'s newest cache.
   When the Loom libraries are not cached, `tools/ci/loom_libdrm.py` fetches the
   libdrm archive hrx-system pins with git, because gitlab.freedesktop.org
   refuses archive downloads to CI at times. The bytes and hash check are the same.
-- **The Arch Linux package check** (`arch-package.yml`) compiles the source as
-  `gufo-<version>/`, and that path is part of every compiler cache key, so a
-  release PR misses entries built as any other version. Nightly and after each
-  release, `unstable` builds itself as the predicted next version
-  (`tools/ci/next_release_version.py`, release-please's bump rule) and saves
-  `gufo-aur-ccache` under `unstable`, which the release PR restores. HIP sources
-  compile through `cmake/hip_ccache_device.py` there too. Only compiler output
-  is cached: the Loom runtime is still configured, built and installed on every
-  run, so the check keeps testing the recipe's Loom build.
 - **Devlab runners** download the verified bundles that the hosted builds
   produce; Windows uses the bundle from the same workflow run.
 

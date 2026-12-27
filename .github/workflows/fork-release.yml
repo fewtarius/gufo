@@ -138,7 +138,19 @@ jobs:
     uses: ./.github/workflows/windows-build.yml
     with:
       release-tag: ${{ needs.source.outputs.tag }}
-      part: all
+      part: bundle
+
+  # Builds and runs the CPU checks of the same tag, as the release does.
+  windows-checks:
+    name: Windows CPU checks
+    needs: source
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      release-tag: ${{ needs.source.outputs.tag }}
+      part: checks
 
   windows-asset:
     name: Attach the Windows package

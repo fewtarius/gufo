@@ -49,7 +49,11 @@ jobs:
   build:
     name: ${{ inputs.part == 'checks' && 'Windows CPU checks' || 'Windows package' }}
     runs-on: windows-latest
-    timeout-minutes: 120
+    # A release build of a tag restores no cache: Actions caches belong to the
+    # ref that saved them, and the fork's are saved on unstable. The cold path
+    # is configure 30, build 67 and checks 20 minutes, so the job outlasts the
+    # step limits below it.
+    timeout-minutes: 180
     outputs:
       bundle-id: ${{ steps.bundle.outputs.artifact-id }}
       bundle-digest: ${{ steps.bundle.outputs.artifact-digest }}
@@ -58,13 +62,16 @@ jobs:
       run:
         shell: pwsh
     env:
+      # This fork's integration branch: the ref whose caches the budget
+      # protects (tools/ci/main_caches.py reads it).
+      PROTECTED_REF: refs/heads/unstable
       # Each part saves its own compiler cache. The checks part saves vcpkg,
       # which both restore, and the bundle part the NPU and Loom caches. A
-      # release build restores main's caches and saves none: an older tag's
-      # objects would become main's newest compiler cache.
+      # release build restores unstable's caches and saves none: an older
+      # tag's objects would become unstable's newest compiler cache.
       SAVE_CACHES: ${{ !inputs.release-tag }}
-      # The large caches, which only main saves.
-      SAVE_SHARED: ${{ !inputs.release-tag && github.ref == 'refs/heads/main' }}
+      # The large caches, which only unstable saves.
+      SAVE_SHARED: ${{ !inputs.release-tag && github.ref == 'refs/heads/unstable' }}
       PRESET: ${{ inputs.part == 'checks' && 'windows-cpu-test' || 'windows-release' }}
       # TheRock 10.1.0, the ROCm release the Linux build uses.
       SDK_TARBALL: therock-dist-windows-gfx1151-10.1.0.tar.gz
@@ -91,18 +98,19 @@ jobs:
         with:
           persist-credentials: false
           # A release builds its tag, not the calling ref.
-          repository: ${{ inputs.release-tag && 'gufo-org/gufo' || github.repository }}
+          repository: ${{ github.repository }}
           ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || github.ref }}
 
-      # The executable stays at the release tag. The packaging tools are main's,
-      # so a packaging fix needs no new tag.
+      # The executable stays at the release tag. Packaging tools may be newer
+      # (for example, repairing a missing runtime in an already released ZIP).
       - name: Check out release packaging tools
         if: inputs.release-tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: gufo-org/gufo
-          # main's head, or the branch a trial run was started from.
-          ref: ${{ github.sha }}
+          repository: ${{ github.repository }}
+          # Upstream's packaging tools live on main; this fork has no main
+          # branch and ships from stable.
+          ref: ${{ github.repository == 'gufo-org/gufo' && 'main' || 'stable' }}
           path: build/gufo-packaging
           # The bundle checks read src/platform/os/runtime_libraries.json.
           sparse-checkout: |
@@ -122,11 +130,11 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+          if ($env:RELEASE_TAG -cnotmatch '^(fewtarius-)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw "invalid release tag: $env:RELEASE_TAG"
           }
           $version = (Get-Content version.txt -Raw).Trim()
-          if ("v$version" -cne $env:RELEASE_TAG) { throw 'tag and version.txt disagree' }
+          if ("v$version" -cne ($env:RELEASE_TAG -creplace '^fewtarius-', '')) { throw 'tag and version.txt disagree' }
           $revision = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'cannot identify release revision' }
           "GUFO_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
@@ -201,8 +209,8 @@ jobs:
           # GITHUB_ENV applies from the next step on.
           ccache --dir "$env:RUNNER_TEMP\ccache" --zero-stats
 
-      # Only main saves the large caches: copies in pull requests' scopes would
-      # push the repository past its limit, and GitHub evicts main's.
+      # Only unstable saves the large caches: copies in pull requests' scopes
+      # would push the repository past its limit, and GitHub evicts unstable's.
       - name: Snapshot restored compiler cache
         if: env.SAVE_SHARED == 'true'
         continue-on-error: true
@@ -279,7 +287,7 @@ jobs:
             gufo-vcpkg-v4-${{ runner.os }}-
 
       # Port ABIs also depend on the chain-loaded TheRock toolchain, so the key
-      # covers it. main also saves when it built any new archive, in case an
+      # covers it. unstable also saves when it built any new archive, in case an
       # ABI input the key misses changed.
       - name: Snapshot restored vcpkg binary cache
         if: env.SAVE_SHARED == 'true'
@@ -640,7 +648,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'loom_libdrm.py failed' }
 
       # On its own, about 45 minutes, and saved at once: a merge that cancels
-      # the rest of this run on main must not throw the libraries away.
+      # the rest of this run on unstable must not throw the libraries away.
       - name: Build Loom libraries
         id: loom-upstream-build
         if: steps.loom-upstream.outcome == 'success' && steps.loom-upstream.outputs.cache-hit != 'true'
@@ -1009,7 +1017,7 @@ jobs:
           & $env:RUSTC_WRAPPER --show-stats
           & $env:RUSTC_WRAPPER --stop-server | Out-Null
 
-      # main saves when its build added at least 32 MiB; otherwise the entry it
+      # unstable saves when its build added at least 32 MiB; otherwise the entry it
       # restored stays.
       - name: Measure compiler cache growth
         id: ccache-growth

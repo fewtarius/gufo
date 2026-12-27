@@ -51,9 +51,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertGreater(saves, 8)
 
     def test_prunes_of_main_use_its_current_caps(self):
-        """An older run of main would delete a cache its own CAPS lacks."""
+        """An older run of the protected ref would delete a cache its own CAPS lacks."""
         checkout = self.text["caches.yml"].split("- name: Check out the prune script")[1].split("- name:")[0]
-        self.assertIn("ref: ${{ github.event_name != 'pull_request' && 'refs/heads/main' || '' }}", checkout)
+        self.assertIn("ref: ${{ github.event_name != 'pull_request' && 'refs/heads/unstable' || '' }}", checkout)
 
     def test_loom_is_saved_right_after_its_build_and_only_by_main(self):
         text = self.text["windows-build.yml"]

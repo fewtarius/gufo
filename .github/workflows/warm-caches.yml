@@ -1,22 +1,22 @@
 name: Compiler cache warming
 
-# Keeps main's CPU-check compiler caches warm, so a pull request's first
+# Keeps unstable's CPU-check compiler caches warm, so a pull request's first
 # `nix flake check` restores real objects instead of compiling from scratch.
 #
-# On main, checks.yml substitutes every check from Cachix and compiles nothing,
-# so it has no compiler cache to save. This workflow builds the compile-only
-# variants of check-tests and check-rust (`.#check-tests-compile`,
-# `.#check-rust-compile`): the same compilers, flags, cache settings and
-# sandbox paths as the checks, so their ccache and sccache entries are the
-# ones a pull request's checks look up. The variants run no tests.
+# checks.yml restores the check compiler caches and saves none. This workflow
+# builds the compile-only variants of check-tests and check-rust
+# (`.#check-tests-compile`, `.#check-rust-compile`): the same compilers, flags,
+# cache settings and sandbox paths as the checks, so their ccache and sccache
+# entries are the ones a pull request's checks look up. The variants run no
+# tests.
 #
 # Nothing waits on this workflow, and it never pushes to Cachix: the variants
-# are not outputs main's checks push, so the substituter is configured
+# are not outputs checks.yml pushes, so the substituter is configured
 # pull-only and no Cachix token is given.
 
 on:
   push:
-    branches: [ main ]
+    branches: [ unstable ]
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
@@ -32,11 +32,15 @@ permissions: {}
 jobs:
   warm:
     name: Warm check compiler caches
-    if: github.repository == 'gufo-org/gufo' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/unstable'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      # This fork's integration branch: the ref whose caches the budget
+      # protects (tools/ci/main_caches.py reads it).
+      PROTECTED_REF: refs/heads/unstable
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +78,7 @@ jobs:
           # The checks publish Rust objects with rsync --ignore-existing and
           # never delete, the restore survives Cargo.lock changes, and rsync
           # hides which objects are in use. So start over at 90% of the cap:
-          # this run saves only what main compiles. One revision must fit well
+          # this run saves only what unstable compiles. One revision must fit well
           # below that, or every run would start over.
           limit=$(python3 -c 'import sys; sys.path.insert(0, "tools/ci"); import prune_caches
           print(prune_caches.CAPS["gufo-rust-v1-"] * 9 // 10)')
@@ -143,7 +147,7 @@ jobs:
           path: /tmp/gufo-rust-cache
           key: gufo-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # Keep only main's newest entry of each per-run cache.
+  # Keep only unstable's newest entry of each per-run cache.
   prune-caches:
     name: Prune superseded caches
     needs: [ warm ]

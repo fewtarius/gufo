@@ -1,8 +1,8 @@
 name: Actions caches
 
-# Keeps the repository's 10 GB Actions cache for main's warm caches. GitHub
+# Keeps the repository's 10 GB Actions cache for unstable's warm caches. GitHub
 # evicts the least recently used entries once the budget is full, and a pull
-# request can restore only its own entries and main's.
+# request can restore only its own entries and unstable's.
 #
 # - A closed pull request's entries are deleted: nothing can restore them. Other
 #   refs' entries above their cap go too.
@@ -12,15 +12,15 @@ name: Actions caches
 #   fit their own cap and the cache its budget. Callers grant this job's permissions: actions: write,
 #   contents: read, pull-requests: read.
 # - The nightly run does all of this for every ref, catching missed events, and
-#   deletes entries of refs other than main that no run used for two days.
+#   deletes entries of refs other than unstable that no run used for two days.
 #
 # An entry created or used in the last 15 minutes is never pruned: a concurrent
 # run may have resolved it and still be downloading it.
 #
-# Pruning alone cannot protect main's entries: a burst of saves passes the limit
-# before a prune runs. So only main saves large caches, and every save first asks
+# Pruning alone cannot protect unstable's entries: a burst of saves passes the
+# limit before a prune runs. So only unstable saves large caches, and every save first asks
 # tools/ci/main_caches.py for room. After each prune, that script also starts
-# main's workflows for a cache main lost, and reports main's entries and the
+# unstable's workflows for a cache unstable lost, and reports unstable's entries and the
 # total in the job summary; the nightly run fails when something is missing.
 #
 # tools/ci/prune_caches.py holds the logic, its rate-limit retries and the
@@ -60,10 +60,11 @@ jobs:
       MODE: ${{ inputs.mode || github.event_name }}
       CLOSED_PR: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || '' }}
       CALLER_REF: ${{ github.ref }}
-      PROTECTED_REF: refs/heads/main
+      PROTECTED_REF: refs/heads/unstable
       # Below the 10 GB limit, leaving room for the saves of runs in flight.
       BUDGET_BYTES: '7516192768'
-      # What refs other than main may hold together, as in main_caches.py.
+      # What refs other than the protected ref may hold together, as in
+      # main_caches.py.
       OTHERS_BYTES: '500000000'
       STALE_SECONDS: '172800'
       RECENT_SECONDS: '900'
@@ -73,13 +74,13 @@ jobs:
       RETRY_SECONDS: '240'
     steps:
       # Only the cache scripts. Outside a pull request's own runs these are
-      # main's current copies: a run of main that started before a cache was
+      # unstable's current copies: a run of unstable that started before a cache was
       # added or renamed must not delete the new one as unknown. Under
       # pull_request_target they are never the pull request's.
       - name: Check out the prune script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name != 'pull_request' && 'refs/heads/main' || '' }}
+          ref: ${{ github.event_name != 'pull_request' && 'refs/heads/unstable' || '' }}
           persist-credentials: false
           sparse-checkout: |
             tools/ci/prune_caches.py
@@ -90,12 +91,12 @@ jobs:
         run: python3 tools/ci/prune_caches.py
 
       # Before the refill, which may replace the run this job is part of.
-      - name: Report main's caches
+      - name: Report unstable's caches
         if: ${{ !cancelled() }}
         run: python3 tools/ci/main_caches.py report
 
-      # Pull requests save no large caches, so they compile cold while main
-      # lacks one. Starts the workflow that saves it, on main.
-      - name: Refill main's evicted caches
+      # Pull requests save no large caches, so they compile cold while unstable
+      # lacks one. Starts the workflow that saves it, on unstable.
+      - name: Refill unstable's evicted caches
         if: ${{ !cancelled() }}
         run: python3 tools/ci/main_caches.py seed

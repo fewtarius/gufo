@@ -1108,10 +1108,11 @@ TEST_CASE("StockChargesMeetAFixedBudget") {
   // identity carries no device_arch line (cache::WithDeviceArch), which saves
   // 60 bytes against a CPU build or another GPU. Any other figure means the
   // stock charges grew. This fork's cache Impl keeps its host-pressure
-  // sampling fields, 28 bytes more than upstream's.
+  // sampling fields, and RetentionPolicy its host ceiling, 88 bytes more than
+  // upstream's.
   constexpr std::uint64_t kCharged = 4'190'871;
   const auto stock = runner->ledger->Snapshot().ram_bytes;
-  assert(stock == 69'591 || stock == 69'531);
+  assert(stock == 69'651 || stock == 69'591);
   pressure = runner->ledger
                  ->Reserve(cache::ResourceCategory::kMetadata, kCharged - stock)
                  .Convert();

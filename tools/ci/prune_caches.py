@@ -54,7 +54,7 @@ CAPS = {
     "gufo-windows-ccache-v2-checks-": 220 * MB,
     "gufo-windows-rust-v1-": 300 * MB,
     "gufo-vcpkg-v4-": 200 * MB,
-    "gufo-npu-windows-v1-": 30 * MB,
+    "gufo-npu-windows-v1-": 50 * MB,
     "gufo-loom-upstream-windows-v1-": 40 * MB,
 }
 # main may hold a cache without a cap only while it is this small, such as the

@@ -83,7 +83,7 @@ however many pull requests are open:
   `unstable` holds at most two copies of it: the newest, and the one before until
   the next prune. Twice the caps, 0.5 GB for all other refs and about 0.2 GB for
   the Nix actions come to 8.0 GB. IRON has only one copy in that sum, since its
-  key changes only with its pins; the save then needs 0.65 GB more, 8.65 GB.
+  key changes only with its pins; the save then needs 0.65 GB more, 8.7 GB.
 - The prune deletes any other `gufo-*` entry of `unstable` above 25 MB, such as a
   retired cache: give a new cache a cap first. Except in a pull request's own
   runs, `caches.yml` uses `unstable`'s current scripts, so an older run that is still
@@ -151,7 +151,7 @@ Which runs save each cache:
 | Linux NPU designs | Exact content | On a miss | On a miss, which means the PR changed the inputs | 25 MB |
 | Windows Loom libraries (`gufo-loom-upstream-windows`) | Exact content | On a miss | Never | 40 MB |
 | `gufo-vcpkg` | Manifest, TheRock SDK and toolchain file, per run | When the run built a new archive | Never | 200 MB |
-| Windows NPU design cache (`gufo-npu-windows`) | IRON pins, per run | When a design was compiled | Never; it saves the compiled designs (`gufo-npu-output-windows`) for its rerun | 30 MB |
+| Windows NPU design cache (`gufo-npu-windows`) | IRON pins, per run | When a design was compiled | Never; it saves the compiled designs (`gufo-npu-output-windows`) for its rerun | 50 MB |
 | `gufo-ccache`, `gufo-rust` | Toolchain, per run | `warm-caches.yml`, on growth | Never | 550 MB, 650 MB |
 | `gufo-package-ccache`, `gufo-checked-ccache` | Toolchain, per run | `linux-build.yml`, on growth | Never | 360 MB, 770 MB |
 | `gufo-windows-ccache` (bundle, checks) | Toolchain, per run | On growth | Never | 180 MB, 220 MB |

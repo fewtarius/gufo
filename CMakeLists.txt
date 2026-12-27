@@ -1816,10 +1816,13 @@ endfunction()
 
   add_subdirectory(tests/platform/npu)
 
-  # POSIX also checks descriptor 0 through dup2, Linux the directory fsync
+  # POSIX also checks descriptor 0 through dup2, Linux the directory fsync.
+  # The platform library owns publish.cpp and the os_info.cpp leaf whose
+  # RandomU64 the Windows branch calls; a static link pulls in only what the
+  # test uses, so the fsync wrap still covers publish.cpp alone.
   add_executable(platform_publish_test
-    tests/platform/os/platform_publish_test.cpp src/platform/os/publish.cpp)
-  target_link_libraries(platform_publish_test PRIVATE Threads::Threads)
+    tests/platform/os/platform_publish_test.cpp)
+  target_link_libraries(platform_publish_test PRIVATE gufo_platform)
   if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(platform_publish_test PRIVATE "-Wl,--wrap=fsync")
   endif()

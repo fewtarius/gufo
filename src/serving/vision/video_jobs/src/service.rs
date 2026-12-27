@@ -184,8 +184,10 @@ impl<H: Host> Shared<H> {
         message: &str,
     ) -> bool {
         state.active = None;
-        self.publish_counts(state);
-        let Some(job) = state.jobs.get_mut(id) else { return false };
+        let Some(job) = state.jobs.get_mut(id) else {
+            self.publish_counts(state);
+            return false;
+        };
         snapshot.status = Status::Failed;
         snapshot.completed_at = self.now_or_system();
         snapshot.expires_at = snapshot.completed_at.saturating_add(self.artifact_ttl);
@@ -194,6 +196,9 @@ impl<H: Host> Shared<H> {
         let _ = self.persist(&snapshot);
         job.payload = None;
         job.snapshot = snapshot;
+        // Published after the snapshot is final, so a reader that sees the
+        // job no longer running sees its outcome too.
+        self.publish_counts(state);
         true
     }
 

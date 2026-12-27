@@ -44,15 +44,20 @@ fn next<H: Host>(shared: &Shared<H>) -> Option<Started<H::Payload>> {
             return None;
         }
         let Some(id) = state.queue.pop_front() else { continue };
-        shared.publish_counts(&state);
-        let Some(job) = state.jobs.get_mut(&id) else { continue };
+        let Some(job) = state.jobs.get_mut(&id) else {
+            shared.publish_counts(&state);
+            continue;
+        };
         if job.flags.deleted.load(Ordering::Relaxed) {
+            shared.publish_counts(&state);
             continue;
         }
         job.snapshot.status = Status::InProgress;
         job.snapshot.progress = 1;
         let snapshot = job.snapshot.clone();
         state.active = Some(id.clone());
+        // Published once the job is running, so no reader finds it out of the
+        // queue and not yet in the running slot.
         shared.publish_counts(&state);
         if shared.persist(&snapshot).is_err() {
             let message = "cannot persist video job transition";
@@ -60,7 +65,11 @@ fn next<H: Host>(shared: &Shared<H>) -> Option<Started<H::Payload>> {
             shared.wake.notify_all();
             continue;
         }
-        let Some(job) = state.jobs.get_mut(&id) else { continue };
+        let Some(job) = state.jobs.get_mut(&id) else {
+            state.active = None;
+            shared.publish_counts(&state);
+            continue;
+        };
         return Some(Started {
             id,
             snapshot,
@@ -212,9 +221,8 @@ fn process<H: Host>(shared: &Shared<H>, started: Started<H::Payload>) {
     let (finished, deleted) = {
         let mut state = shared.lock();
         state.active = None;
-        shared.publish_counts(&state);
         let job = state.jobs.get_mut(&id).filter(|_| !flags.deleted.load(Ordering::Relaxed));
-        match job {
+        let outcome = match job {
             None => (Snapshot::default(), true),
             Some(job) => {
                 let mut finished = job.snapshot.clone();
@@ -249,7 +257,11 @@ fn process<H: Host>(shared: &Shared<H>, started: Started<H::Payload>) {
                 }
                 (finished, false)
             }
-        }
+        };
+        // Published after the snapshot is final: a reader that sees the job
+        // no longer running sees its outcome too.
+        shared.publish_counts(&state);
+        outcome
     };
     let state = if deleted { "deleted" } else { finished.status.name() };
     let level = if finished.status == Status::Failed { LogLevel::Error } else { LogLevel::Info };

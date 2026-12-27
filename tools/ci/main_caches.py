@@ -35,8 +35,8 @@ from datetime import datetime, timezone
 
 import prune_caches
 
-MAIN = os.environ.get("PROTECTED_REF", "refs/heads/main")
-BRANCH = MAIN.removeprefix("refs/heads/")
+MAIN = "refs/heads/main"
+BRANCH = "main"
 GB = 10**9
 LIMIT = 10 * GB
 # What refs other than main may hold together; prune_caches.py enforces it too.
@@ -189,6 +189,11 @@ def report(entries: list[dict], now: datetime) -> tuple[str, list[str]]:
 
 def main(argv: list[str], env: dict[str, str] = os.environ, api: prune_caches.Api | None = None,
          now: datetime | None = None) -> int:
+    # The protected ref comes from the environment of this invocation, not the
+    # module: the tests pass their own env and must not see the job's.
+    global MAIN, BRANCH
+    MAIN = env.get("PROTECTED_REF", "refs/heads/main")
+    BRANCH = MAIN.removeprefix("refs/heads/")
     command = argv[0] if argv else ""
     api = api or prune_caches.Api(env.get("GH_REPO") or env["GITHUB_REPOSITORY"],
                                   retry_seconds=float(env.get("RETRY_SECONDS", "60")))

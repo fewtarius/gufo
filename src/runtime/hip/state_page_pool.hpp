@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -98,6 +99,10 @@ public:
   /// The process's pool for `device`, or null when the device has no
   /// virtual memory management (regions then allocate their full size).
   [[nodiscard]] static std::shared_ptr<PagePool> ForDevice(int device);
+  /// One-line key=value description of `address` inside any pool's scratch
+  /// alias range for a GPU memory fault report: its slot and whether the
+  /// slot holds a copy source now. Empty when no pool holds the address.
+  [[nodiscard]] static std::string DescribeFaultAddress(const void* address);
 
   /// `may_create(bytes)`: pages can be made from free 2 MiB blocks without
   /// reclaim. `host_available` reads MemAvailable. `refaulted` reads the

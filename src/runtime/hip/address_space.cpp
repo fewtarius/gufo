@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <cstdio>
 
 #include "src/runtime/mem/ledger.hpp"
 
@@ -38,6 +39,13 @@ void FreeAddresses(void* base, std::size_t bytes,
   }
   (void)hipMemAddressFree(base, bytes);
   (void)hipGetLastError();
+}
+
+std::string HexValue(std::uint64_t value) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "0x%llx",
+                static_cast<unsigned long long>(value));
+  return buffer;
 }
 
 }  // namespace gufo::mem

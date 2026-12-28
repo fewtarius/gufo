@@ -464,6 +464,33 @@ ran 29 in 12 requests, 11.7 ms in all.
 > **Warning:** check a remapped address with a kernel. A `hipMemcpy` read
 > can disagree with what kernels see through the same address.
 
+## Fault reports
+
+ROCr's "Memory access fault" line names only the address, and the fault is
+reported asynchronously: the faulting kernel may be long gone and the packet
+ROCr prints is what was in flight when the queue aborted. To name what the
+address belonged to, `gufo::hip::InstallGpuFaultReporter` registers ROCr's
+system event handler (`hsa_amd_register_system_event_handler`, resolved from
+the loaded `libhsa-runtime64.so.1`) once per process; `PagePool::ForDevice`
+and the qwen4exp `Executor::Create` call it. It logs one line under `[gpu]`
+before ROCr prints its own and aborts the queue:
+
+    schema=gpu-fault-v1 event=memory_fault address=0x7f307984d000 reason_mask=0x1 reason=page_not_present agent=0x7f930dc06230 owner=state_region base=0x7f2f4d600000 span_bytes=142606336 row_bytes=544 rows=262144 segments=1 offset=14819104 segment=0 row=27241 page=7 page_mapped=no shared=no past_span=no backed_rows=1200 mapped_bytes=12582912 vma_start=0x7f2f4d600000 vma_end=0x7f32d5600000 vma_perms=---p vma_offset=0x0 rss_mib=23156 host_available_mib=5478
+
+`reason` is the joined ROCr fault reason bits. The `owner` terms come from the
+first registry that holds the address: a state region (`owner=state_region`,
+its shape, the segment and row the address falls in, whether its page is
+mapped and shared, and the rows backed), a parked page (`owner=page_park`,
+chunk, slot and state), a scratch arena (`owner=scratch_arena`, its page,
+whether it is carved, the transient set that page belongs to, and whether
+that set is mapped now), a pool scratch copy source (`owner=pool_scratch`,
+slot and state) or the lendable range (`owner=lendable_range`, page and
+state). `owner=none` means no gufo range holds the address; the `vma_*` terms,
+read from `/proc/self/maps`, say what mapping or gap it falls in instead. The
+lookups take their locks with try_lock, so a report never waits on a lock held
+by the faulting thread. The callback returns an error, so ROCr still prints
+its own line and aborts the queue.
+
 ## Shared session state
 
 When the configured sessions do not all fit at full context, they may share

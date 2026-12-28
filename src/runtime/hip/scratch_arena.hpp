@@ -77,6 +77,11 @@ public:
   /// Waits until the pages ReleaseTransient() let go of are free, before
   /// measuring free memory. Mapping waits for them itself.
   void FinishRelease() noexcept;
+  /// One-line key=value description of `address` inside any arena for a GPU
+  /// memory fault report: its page, whether that page is carved and resident,
+  /// the transient set it belongs to and whether that set is mapped now.
+  /// Empty when no arena holds the address.
+  [[nodiscard]] static std::string DescribeFaultAddress(const void* address);
 
   static constexpr std::size_t kPage = std::size_t{2} << 20;
 

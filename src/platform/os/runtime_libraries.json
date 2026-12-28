@@ -83,11 +83,12 @@
     },
     {
       "name": "hsa_runtime",
-      "purpose": "ROCr SDMA copy engine; the HIP runtime already loaded this soname.",
+      "purpose": "ROCr SDMA copy engine and GPU memory fault reporter; the HIP runtime already loaded this soname.",
       "provided_by": "bundle",
       "linux": "libhsa-runtime64.so.1",
       "sources": [
-        "src/runtime/hip/copy_engine.cpp"
+        "src/runtime/hip/copy_engine.cpp",
+        "src/runtime/hip/memory_fault.cpp"
       ]
     },
     {

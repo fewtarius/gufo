@@ -87,6 +87,17 @@ public:
 
   /// The demand-mapped region whose range holds `address`, or null.
   [[nodiscard]] static std::shared_ptr<Region> Find(const void* address);
+  /// The demand-mapped region whose reservation holds `address` (the page
+  /// padding past bytes() included), for a GPU memory fault report. Null when
+  /// none does. Takes the registry lock with try_lock so a fault report never
+  /// waits on it.
+  [[nodiscard]] static std::shared_ptr<Region> FindForFault(
+      const void* address);
+  /// One-line key=value description of `address` inside this region for a GPU
+  /// memory fault report: geometry, the segment and row it falls in, and
+  /// whether its page is mapped, shared and backed. Empty when `address` is
+  /// outside the reservation. Takes the region lock with try_lock.
+  [[nodiscard]] std::string DescribeFaultAddress(const void* address) const;
   /// Page `page` as a shared page, for a user of bytes below `end_byte` of
   /// the region. Null when the region cannot share it; the user then copies
   /// the rows. The region keeps writing rows at or past `end_byte` in place.

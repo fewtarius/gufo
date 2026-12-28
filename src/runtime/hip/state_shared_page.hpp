@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -137,6 +138,10 @@ public:
   [[nodiscard]] std::shared_ptr<ParkedPage> Find(const void* address);
   /// Whether `address` lies in the park's address range.
   [[nodiscard]] bool Contains(const void* address) const;
+  /// One-line key=value description of `address` inside any device park for
+  /// a GPU memory fault report: its chunk, slot and whether the slot holds a
+  /// parked page. Empty when no park holds the address.
+  [[nodiscard]] static std::string DescribeFaultAddress(const void* address);
   [[nodiscard]] PagePool& pool() const noexcept { return *pool_; }
   /// Unmaps the addresses released pages left behind and returns how many.
   /// Call only where no GPU work is in flight.

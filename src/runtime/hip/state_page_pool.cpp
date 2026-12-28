@@ -13,6 +13,7 @@
 #include "src/platform/os/os_info.hpp"
 #include "src/platform/os/pages.hpp"
 #include "src/runtime/hip/address_space.hpp"
+#include "src/runtime/hip/memory_fault.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/hip/state_lendable_range.hpp"
 #include "src/runtime/hip/state_region.hpp"
@@ -163,6 +164,9 @@ auto* const pools = new std::map<int, std::shared_ptr<PagePool>>();
 }  // namespace
 
 std::shared_ptr<PagePool> PagePool::ForDevice(int device) {
+  // The first state-memory caller in a process installs the GPU memory fault
+  // reporter: its report names the gufo buffer a faulting address belongs to.
+  hip::InstallGpuFaultReporter();
   static auto* unsupported = new std::map<int, bool>();
   std::lock_guard lock(pools_mutex);
   // Registered after the HIP runtime initialized, so it runs before the
@@ -199,6 +203,45 @@ std::shared_ptr<PagePool> PagePool::ForDevice(int device) {
       [] { return HostRefaultedFileBytes(); });
   (*pools)[device] = pool;
   return pool;
+}
+
+std::string PagePool::DescribeFaultAddress(const void* address) {
+  const auto* const p = static_cast<const std::byte*>(address);
+  const std::lock_guard lock(pools_mutex);
+  for (const auto& [device, pool] : *pools) {
+    if (!pool)
+      continue;
+    const std::byte* const scratch = pool->scratch_;
+    if (scratch == nullptr || p < scratch ||
+        p >= scratch + kScratchPages * kPageBytes)
+      continue;
+    const std::size_t slot = static_cast<std::size_t>(p - scratch) / kPageBytes;
+    std::string text = "owner=pool_scratch device=" + std::to_string(device) +
+                       " slot=" + std::to_string(slot) + " scratch_base=" +
+                       HexValue(reinterpret_cast<std::uint64_t>(scratch));
+    const std::unique_lock fix(pool->fixup_mutex_, std::try_to_lock);
+    if (!fix.owns_lock())
+      return text + " state=busy";
+    switch (pool->aliases_[slot].state) {
+      case Alias::State::kFree:
+        text += " state=free";
+        break;
+      case Alias::State::kHeld:
+        text += " state=held";
+        break;
+      case Alias::State::kQueued:
+        text += " state=queued";
+        break;
+      case Alias::State::kDone:
+        text += " state=done";
+        break;
+      case Alias::State::kStuck:
+        text += " state=stuck";
+        break;
+    }
+    return text;
+  }
+  return {};
 }
 
 PagePool::PagePool(int device, std::function<bool(std::uint64_t)> may_create,

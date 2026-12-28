@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 #include "src/runtime/mem/lendable.hpp"
 
@@ -19,6 +20,12 @@ namespace gufo::mem {
 /// runtime did not reserve the CPU range.
 [[nodiscard]] std::shared_ptr<LendableRange> CreateVmmLendableRange(
     std::size_t bytes);
+
+/// One-line key=value description of `address` inside the process's lendable
+/// range (the RAM cache's state pages) for a GPU memory fault report: its
+/// page and whether that page is committed, lent, absent or retired. Empty
+/// when no range holds the address.
+[[nodiscard]] std::string DescribeLendableFaultAddress(const void* address);
 
 }  // namespace gufo::mem
 

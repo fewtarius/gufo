@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace gufo::mem {
 
@@ -29,6 +30,9 @@ namespace gufo::mem {
 /// already) or a Settle() ran since.
 void FreeAddresses(void* base, std::size_t bytes,
                    std::uint64_t unmapped_at) noexcept;
+
+/// "0x..." of a value, as the GPU memory fault report prints addresses.
+[[nodiscard]] std::string HexValue(std::uint64_t value);
 
 }  // namespace gufo::mem
 

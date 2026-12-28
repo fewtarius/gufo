@@ -55,6 +55,57 @@ std::shared_ptr<Region> Region::Find(const void* address) {
              : nullptr;
 }
 
+std::shared_ptr<Region> Region::FindForFault(const void* address) {
+  const auto* const p = static_cast<const std::uint8_t*>(address);
+  const std::unique_lock lock(registry_mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return nullptr;
+  auto it = registry->upper_bound(p);
+  if (it == registry->begin())
+    return nullptr;
+  --it;
+  Region* const region = it->second;
+  const std::size_t limit =
+      region->demand_mapped() ? region->reserved_bytes_ : region->bytes_;
+  return p < it->first + limit ? region->weak_from_this().lock() : nullptr;
+}
+
+std::string Region::DescribeFaultAddress(const void* address) const {
+  const auto* const p = static_cast<const std::uint8_t*>(address);
+  const std::size_t limit = demand_mapped() ? reserved_bytes_ : bytes_;
+  if (base_ == nullptr || p < base_ || p >= base_ + limit)
+    return {};
+  std::string text = "owner=state_region base=" +
+                     HexValue(reinterpret_cast<std::uint64_t>(base_)) +
+                     " span_bytes=" + std::to_string(bytes_) +
+                     " row_bytes=" + std::to_string(shape_.row_bytes) +
+                     " rows=" + std::to_string(shape_.rows) +
+                     " segments=" + std::to_string(shape_.segments);
+  const std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock())
+    return text + " busy=yes";
+  const std::size_t offset = static_cast<std::size_t>(p - base_);
+  const std::size_t segment = stride_ != 0 ? offset / stride_ : 0;
+  const std::size_t within = stride_ != 0 ? offset % stride_ : offset;
+  const std::size_t row = shape_.row_bytes != 0 ? within / shape_.row_bytes : 0;
+  const std::size_t page = offset / kPageBytes;
+  const bool page_mapped =
+      !demand_mapped() ||
+      (page < mapped_.size() && mapped_[static_cast<std::size_t>(page)]);
+  const bool shared = page < shared_.size() && shared_[page] != nullptr;
+  text += " offset=" + std::to_string(offset) +
+          " segment=" + std::to_string(segment) +
+          " row=" + std::to_string(row) + " page=" + std::to_string(page) +
+          " page_mapped=" + (page_mapped ? "yes" : "no") +
+          " shared=" + (shared ? "yes" : "no") +
+          " past_span=" + (offset >= bytes_ ? "yes" : "no") +
+          " backed_rows=" + std::to_string(backed_rows_.load()) +
+          " mapped_bytes=" + std::to_string(mapped_bytes_.load());
+  if (!demand_mapped())
+    text += " demand_mapped=no";
+  return text;
+}
+
 bool DemandMapped() {
   int device = 0;
   if (hipGetDevice(&device) != hipSuccess) {

@@ -456,11 +456,13 @@ add_subdirectory(src/runtime/mem)
 
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_mem_hip STATIC src/runtime/hip/address_space.cpp
+    src/runtime/hip/memory_fault.cpp
     src/runtime/hip/state_page_pool.cpp
     src/runtime/hip/state_lendable_range.cpp src/runtime/hip/state_region.cpp
     src/runtime/hip/state_shared_page.cpp src/runtime/hip/scratch_arena.cpp
     src/runtime/hip/session_state.cpp src/runtime/hip/remap_barrier_device.cpp)
-  target_link_libraries(gufo_mem_hip PUBLIC gufo_mem hip::host Threads::Threads)
+  target_link_libraries(gufo_mem_hip PUBLIC gufo_mem hip::host Threads::Threads
+    gufo_logging)
   # SessionState places fixed buffers like other session state
   # (src/runtime/hip/managed_alloc.hpp, HIP builds only).
   target_compile_definitions(gufo_mem_hip PRIVATE ENGINE_ENABLE_HIP=1)

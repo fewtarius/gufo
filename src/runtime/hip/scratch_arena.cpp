@@ -1,6 +1,8 @@
 #include "src/runtime/hip/scratch_arena.hpp"
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/state_page_pool.hpp"
@@ -17,6 +19,10 @@ void SetError(std::string* error, std::string message) {
 [[nodiscard]] std::size_t Pages(std::size_t bytes) {
   return (bytes + ScratchArena::kPage - 1) / ScratchArena::kPage;
 }
+
+std::mutex arenas_mutex;
+// Live arenas by reservation base, for ScratchArena::DescribeFaultAddress().
+auto* const arenas = new std::map<const std::uint8_t*, ScratchArena*>();
 
 }  // namespace
 
@@ -47,10 +53,18 @@ std::unique_ptr<ScratchArena> ScratchArena::Reserve(std::size_t capacity,
   arena->released_at_ = freed_at;
   arena->base_ = static_cast<std::uint8_t*>(base);
   arena->resident_.assign(arena->capacity_ / kPage, false);
+  {
+    const std::lock_guard lock(arenas_mutex);
+    (*arenas)[arena->base_] = arena.get();
+  }
   return arena;
 }
 
 ScratchArena::~ScratchArena() {
+  {
+    const std::lock_guard lock(arenas_mutex);
+    arenas->erase(base_);
+  }
   if (base_ == nullptr)
     return;
   ReleaseTransient();
@@ -264,6 +278,47 @@ void ScratchArena::FinishRelease() noexcept {
   if (releaser_.joinable())
     releaser_.join();
   releasing_.clear();
+}
+
+std::string ScratchArena::DescribeFaultAddress(const void* address) {
+  const auto* const p = static_cast<const std::uint8_t*>(address);
+  const std::lock_guard lock(arenas_mutex);
+  for (const auto& [base, arena] : *arenas) {
+    if (p < base || p >= base + arena->capacity_)
+      continue;
+    const std::size_t offset = static_cast<std::size_t>(p - base);
+    const std::size_t page = offset / kPage;
+    const bool carved = page < arena->used_pages_;
+    const bool resident =
+        page < arena->resident_.size() && arena->resident_[page];
+    std::size_t set = arena->set_first_.size();
+    for (std::size_t i = 0; carved && i < arena->set_first_.size(); ++i) {
+      const std::size_t end = i + 1 < arena->set_first_.size()
+                                  ? arena->set_first_[i + 1]
+                                  : arena->used_pages_;
+      if (page >= arena->set_first_[i] && page < end) {
+        set = i;
+        break;
+      }
+    }
+    const bool in_mapped_set = set < arena->set_first_.size() &&
+                               arena->transient_mapped_ &&
+                               arena->mapped_set_ == set;
+    std::string text =
+        "owner=scratch_arena base=" +
+        HexValue(reinterpret_cast<std::uint64_t>(base)) +
+        " capacity_bytes=" + std::to_string(arena->capacity_) +
+        " carve_pages=" + std::to_string(arena->used_pages_) +
+        " page=" + std::to_string(page) + " carved=" + (carved ? "yes" : "no") +
+        " resident=" + (resident ? "yes" : "no") + " set=" +
+        (set < arena->set_first_.size() ? std::to_string(set)
+                                        : std::string("none")) +
+        " transient_mapped=" + (arena->transient_mapped_ ? "yes" : "no") +
+        " mapped_set=" + std::to_string(arena->mapped_set_) +
+        " page_mapped=" + (resident || in_mapped_set ? "yes" : "no");
+    return text;
+  }
+  return {};
 }
 
 }  // namespace gufo::mem

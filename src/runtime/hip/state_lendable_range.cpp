@@ -71,6 +71,36 @@ public:
     return kPageBytes;
   }
 
+  /// One-line description of `address` in this range: page and its state.
+  [[nodiscard]] std::string DescribeFaultAddress(const void* address) {
+    const auto* const p = static_cast<const std::byte*>(address);
+    if (p < base_ || p >= base_ + pages_ * kPageBytes)
+      return {};
+    const std::size_t page = static_cast<std::size_t>(p - base_) / kPageBytes;
+    std::string text = "owner=lendable_range base=" +
+                       HexValue(reinterpret_cast<std::uint64_t>(base_)) +
+                       " bytes=" + std::to_string(pages_ * kPageBytes) +
+                       " page=" + std::to_string(page);
+    const std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+      return text + " busy=yes";
+    switch (state_[page]) {
+      case State::kAbsent:
+        text += " state=absent";
+        break;
+      case State::kCommitted:
+        text += " state=committed";
+        break;
+      case State::kLent:
+        text += " state=lent";
+        break;
+      case State::kRetired:
+        text += " state=retired";
+        break;
+    }
+    return text;
+  }
+
   bool Commit(std::size_t first, std::size_t count, bool may_reclaim) override {
     if (first > pages_ || count > pages_ - first)
       return false;
@@ -286,7 +316,22 @@ private:
   std::shared_ptr<const Owner> owner_;
 };
 
+std::mutex lendable_ranges_mutex;
+std::vector<std::weak_ptr<VmmLendableRange>> lendable_ranges;
+
 }  // namespace
+
+std::string DescribeLendableFaultAddress(const void* address) {
+  const std::lock_guard lock(lendable_ranges_mutex);
+  for (const auto& weak : lendable_ranges) {
+    const auto range = weak.lock();
+    if (!range)
+      continue;
+    if (const auto text = range->DescribeFaultAddress(address); !text.empty())
+      return text;
+  }
+  return {};
+}
 
 std::shared_ptr<LendableRange> CreateVmmLendableRange(std::size_t bytes) {
   int device = 0;
@@ -310,6 +355,10 @@ std::shared_ptr<LendableRange> CreateVmmLendableRange(std::size_t bytes) {
   }
   auto range = std::make_shared<VmmLendableRange>(
       pool, static_cast<std::byte*>(base), reserved / kPageBytes, freed_at);
+  {
+    const std::lock_guard lock(lendable_ranges_mutex);
+    lendable_ranges.push_back(range);
+  }
   pool->AddLender(range);
   return range;
 }

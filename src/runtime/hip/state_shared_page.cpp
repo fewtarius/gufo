@@ -86,6 +86,42 @@ std::shared_ptr<PagePark> PagePark::ForDevice(int device) {
 
 PagePark::PagePark(std::shared_ptr<PagePool> pool) : pool_(std::move(pool)) {}
 
+std::string PagePark::DescribeFaultAddress(const void* address) {
+  const auto* const p = static_cast<const std::byte*>(address);
+  const std::lock_guard park_lock(parks_mutex);
+  for (const auto& [device, park] : *parks) {
+    if (!park)
+      continue;
+    const std::unique_lock lock(park->mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+      continue;
+    for (std::size_t c = 0; c < park->chunks_.size(); ++c) {
+      const std::byte* const chunk = park->chunks_[c];
+      if (p < chunk || p >= chunk + kChunkPages * kPageBytes)
+        continue;
+      const std::size_t slot =
+          c * kChunkPages + static_cast<std::size_t>(p - chunk) / kPageBytes;
+      std::string text =
+          "owner=page_park device=" + std::to_string(device) +
+          " chunk=" + std::to_string(c) + " slot=" + std::to_string(slot) +
+          " chunk_base=" + HexValue(reinterpret_cast<std::uint64_t>(chunk));
+      switch (park->slots_[slot]) {
+        case Slot::kClean:
+          text += " state=clean";
+          break;
+        case Slot::kLive:
+          text += " state=live";
+          break;
+        case Slot::kStale:
+          text += " state=stale";
+          break;
+      }
+      return text;
+    }
+  }
+  return {};
+}
+
 PagePark::~PagePark() {
   for (std::size_t slot = 0; slot < slots_.size(); ++slot)
     if (slots_[slot] != Slot::kClean)

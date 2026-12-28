@@ -4,6 +4,7 @@
 #include "src/families/qwen/qwen4exp_model/kv_format.hpp"
 #include "src/platform/os/module.hpp"
 #include "src/runtime/hip/arch.hpp"
+#include "src/runtime/hip/memory_fault.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -725,6 +726,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                     properties.warpSize == 32 &&
                     gufo::hip::IsStrixHalo(properties.gcnArchName);
   e->halo_mtp_ = e->halo_wave32_ && e->speculative();
+  // A GPU memory fault during serving logs its gufo owner (state region,
+  // page park, scratch arena or pool scratch).
+  gufo::hip::InstallGpuFaultReporter();
   if (!Check(PrepareW8A8GemmWave64(), "wide Q8 GEMM preparation", error_msg))
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax

@@ -123,8 +123,7 @@ void CacheDoesNotChaseItsOwnPins() {
   assert(squeezed.should_trim);
   // A cache at its budget on a host with room to spare is left alone, which
   // is the case the old reading halved.
-  assert(!HostPressure(13 * kGiB, std::uint64_t{12} * kGiB, 4 * kGiB,
-                       13 * kGiB)
+  assert(!HostPressure(13 * kGiB, std::uint64_t{12} * kGiB, 4 * kGiB, 13 * kGiB)
               .should_trim);
 }
 

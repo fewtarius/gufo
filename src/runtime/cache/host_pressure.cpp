@@ -35,9 +35,8 @@ HostPressureVerdict HostPressure(std::size_t configured_ram_bytes,
   // Subtraction rather than comparison against available: the difference can
   // never overflow because it is only taken when positive.
   const std::size_t affordable =
-      beside_cache > reserve
-          ? static_cast<std::size_t>(beside_cache - reserve)
-          : 0;
+      beside_cache > reserve ? static_cast<std::size_t>(beside_cache - reserve)
+                             : 0;
   const std::size_t ceiling = std::min(configured_ram_bytes, affordable);
   // Compare down from held instead of up from ceiling so a ceiling near
   // SIZE_MAX cannot wrap the margin test into a false trim.

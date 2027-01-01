@@ -41,11 +41,11 @@
 
 #include "gufo/ext/crypto.hpp"
 #include "gufo/ext/text.hpp"
+#include "src/families/qwen/logit_compare/logit_comparator.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/laguna/chat_template.hpp"
 #include "src/models/laguna/gpu/engine.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/families/qwen/logit_compare/logit_comparator.hpp"
 
 namespace gufo::models::laguna {
 namespace {

@@ -6,6 +6,8 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
 
+#include "src/families/qwen/qwen4exp_mmq/mmvq_limits.hpp"
+
 namespace gufo::hip {
 
 /// Rows one gated routed projection takes per launch, by weight format.
@@ -13,18 +15,19 @@ namespace gufo::hip {
 /// Q4_K and Q5_K share each weight row across a group of rows; Q8_0 groups a
 /// narrower run and Q6_K and IQ4_XS only the narrow row limit. Zero means the
 /// format has no gated kernel, which is also the per-token path: a layer whose
-/// gate or up weights are such a format cannot run at all.
+/// gate or up weights are such a format cannot run at all. The limits are the
+/// kernel's own, from mmvq_limits.hpp: the two must not drift apart.
 [[nodiscard]] constexpr std::size_t GatedRouteRows(
     core::GgmlType type) noexcept {
   switch (type) {
     case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:
-      return 64;
+      return static_cast<std::size_t>(MMVQ_MAX_ROUTED_BATCH);
     case core::GgmlType::kQ8_0:
-      return 16;
+      return static_cast<std::size_t>(MMVQ_MAX_Q8_0_GATED_BATCH);
     case core::GgmlType::kQ6_K:
     case core::GgmlType::kIQ4_XS:
-      return 8;
+      return static_cast<std::size_t>(MMVQ_MAX_BATCH_SIZE);
     default:
       return 0;
   }

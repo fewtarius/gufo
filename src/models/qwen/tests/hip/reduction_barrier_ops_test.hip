@@ -107,10 +107,11 @@ std::size_t WrongDecodeHeads() {
   for (int round = 0; round < kRounds; ++round) {
     for (std::size_t launch = 0; launch < kLaunches; ++launch) {
       gufo::hip::LaunchAttention(
-          query.get(), nullptr, nullptr, nullptr, nullptr, nullptr, keys.get(),
-          value_cache.get(), output.get() + launch * kHeads * kHeadDim, 0,
-          kPositions - 1, kPositions, kHeads, 1, kHeadDim, nullptr, nullptr,
-          true);
+          query.get(), nullptr, nullptr, nullptr, nullptr, nullptr,
+          gufo::hip::QwenCompactKv{keys.get(), value_cache.get(),
+                                   gufo::hip::QwenKvFormat::kFp16},
+          output.get() + launch * kHeads * kHeadDim, 0, kPositions - 1,
+          kPositions, kHeads, 1, kHeadDim, nullptr, nullptr, true);
     }
     const auto got = output.Read();
     for (std::size_t head = 0; head < kLaunches * kHeads; ++head)

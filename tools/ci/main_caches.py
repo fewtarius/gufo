@@ -20,6 +20,9 @@ refresh its caches: a refusal lasts only until the next prune.
                     total
   report            write main's entries and the total to the job summary
 
+Totals are printed as upper bounds:
+prune_caches.Listing reads no more pages than the answer needs.
+
 main saves a cache only while it holds at most one copy, and never while the
 copies still allowed would not fit, such as before a prune has removed what
 other refs held. If the caches cannot be listed, nothing is saved.
@@ -46,6 +49,8 @@ OTHERS_CAP = GB // 2
 # holds two copies of IRON.
 OTHERS_ENTRY = 25 * 10**6
 COPIES = 2
+# How closely `report` knows the total it prints; its warnings are exact.
+PRECISION = 50 * 10**6
 # IRON's key is its pins, so main saves it only when they change. Its second
 # copy is not reserved: room() asks for that space when the time comes.
 SINGLE = ("gufo-iron-windows-v1-",)
@@ -74,6 +79,10 @@ FAMILIES = tuple(f for s in SEEDERS for f in s.families)
 
 def size(entries: list[dict]) -> int:
     return sum(e["size_in_bytes"] for e in entries)
+
+
+def others(entries: list[dict]) -> int:
+    return size([e for e in entries if e["ref"] != MAIN])
 
 
 def newest(entries: list[dict]) -> dict[str, dict]:
@@ -105,7 +114,7 @@ def room(entries: list[dict], ref: str, saving: tuple[str, ...] = ()) -> bool:
         return False
     if ref == MAIN:
         return all(held[family] < COPIES for family in saving)
-    return size([e for e in entries if e["ref"] != MAIN]) + OTHERS_ENTRY <= OTHERS_CAP
+    return others(entries) + OTHERS_ENTRY <= OTHERS_CAP
 
 
 def missing(seeder: Seeder, entries: list[dict]) -> list[str]:
@@ -119,7 +128,7 @@ def blocked(runs: list[dict], now: datetime, cooldown: float, own: int = 0) -> s
         if run["id"] == own:
             continue
         if run["status"] != "completed":
-            return f"a run on {BRANCH} is active"
+            return "a run on main is active"
         age = (now - parse_time(run["created_at"])).total_seconds()
         if run["event"] == "workflow_dispatch" and age < cooldown:
             return f"started {age / 60:.0f} min ago"
@@ -174,11 +183,11 @@ def report(entries: list[dict], now: datetime) -> tuple[str, list[str]]:
             continue
         used = (now - parse_time(entry["last_accessed_at"])).total_seconds() / 3600
         lines.append(f"| `{family}*` | {entry['size_in_bytes'] / 1e6:.0f} | {entry['created_at'][:16]} | {used:.0f} h ago |")
-    lines += ["", f"{BRANCH} {own / GB:.2f} GB, other refs {(total - own) / GB:.2f} GB, total {total / GB:.2f} GB; "
+    lines += ["", f"{BRANCH} {own / GB:.2f} GB, other refs at most {(total - own) / GB:.2f} GB, total at most {total / GB:.2f} GB; "
               f"{committed(entries) / GB:.2f} GB of {LIMIT / GB:.0f} GB once {BRANCH} has refreshed every cache.", ""]
     problems = [f"{BRANCH} lacks its {family}* cache" for family in FAMILIES if family not in held]
     if total - own > OTHERS_CAP:
-        problems.append(f"refs other than {BRANCH} hold {(total - own) / GB:.2f} GB, above their {OTHERS_CAP / GB:.1f} GB")
+        problems.append(f"refs other than {BRANCH} hold up to {(total - own) / GB:.2f} GB, above their {OTHERS_CAP / GB:.1f} GB")
     if not room(entries, MAIN):
         problems.append(f"{BRANCH} has no room to save: its caches could take the total to {committed(entries) / GB:.2f} GB")
     for family, entry in held.items():
@@ -194,19 +203,25 @@ def main(argv: list[str], env: dict[str, str] = os.environ, api: prune_caches.Ap
     global MAIN, BRANCH
     MAIN = env.get("PROTECTED_REF", "refs/heads/main")
     BRANCH = MAIN.removeprefix("refs/heads/")
-    command = argv[0] if argv else ""
     api = api or prune_caches.Api(env.get("GH_REPO") or env["GITHUB_REPOSITORY"],
                                   retry_seconds=float(env.get("RETRY_SECONDS", "60")))
     now = now or datetime.now(timezone.utc)
+    try:
+        return run(argv[0] if argv else "", argv[1:], env, api, now)
+    finally:
+        print(api.usage(), file=sys.stderr)
+
+
+def run(command: str, families: list[str], env: dict[str, str], api: prune_caches.Api, now: datetime) -> int:
     if command == "room":
-        saving = tuple(argv[1:])
+        saving = tuple(families)
         if unknown := [f for f in saving if f not in FAMILIES]:
             print(f"::error::not caches of {BRANCH}: {unknown}", file=sys.stderr)
             return 2
         try:
-            entries = api.caches()
+            entries = prune_caches.Listing(api, MAIN).enough(lambda e: room(e, env["GITHUB_REF"], saving))
             save = room(entries, env["GITHUB_REF"], saving)
-            print(f"caches total {size(entries) / GB:.2f} GB, {committed(entries) / GB:.2f} GB with {BRANCH}'s refreshes; "
+            print(f"caches total at most {size(entries) / GB:.2f} GB, {committed(entries) / GB:.2f} GB with {BRANCH}'s refreshes; "
                   f"copies on {BRANCH} {copies(entries)}: {'save' if save else 'no room'}", file=sys.stderr)
         except (prune_caches.RateLimited, RuntimeError, ValueError) as error:
             print(f"::warning::cannot list the caches, so this job saves none: {error}", file=sys.stderr)
@@ -214,13 +229,15 @@ def main(argv: list[str], env: dict[str, str] = os.environ, api: prune_caches.Ap
         print(f"save={'true' if save else 'false'}")
         return 0
     try:
-        entries = api.caches()
         if command == "seed":
+            entries = prune_caches.Listing(api, MAIN).enough(lambda e: room(e, MAIN))
             # In a push run the prune is the last job, so the run may be
             # replaced; a dispatched one still tests on Devlab.
             own = int(env["GITHUB_RUN_ID"]) if env.get("GITHUB_EVENT_NAME") == "push" else 0
             return seed(api, entries, now, float(env.get("COOLDOWN_SECONDS", "10800")), own)
         if command == "report":
+            entries = prune_caches.Listing(api, MAIN).enough(
+                lambda e: (room(e, MAIN), others(e) > OTHERS_CAP), within=PRECISION)
             text, problems = report(entries, now)
             print(text)
             if env.get("GITHUB_STEP_SUMMARY"):

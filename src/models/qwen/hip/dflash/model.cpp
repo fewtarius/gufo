@@ -76,6 +76,22 @@ void ReadMatrixRow(const models::QwenTensorRef& tensor, std::size_t row,
   }
 }
 
+/// The drafter's own device memory. With `counter`, tensors keep their shapes
+/// and nothing is allocated or read.
+struct DeviceWeights {
+  std::vector<void*> allocations;
+  std::size_t packed_bytes{0};
+  CountingSink* counter{nullptr};
+
+  void* Take(std::size_t bytes) {
+    packed_bytes += bytes;
+    if (counter != nullptr)
+      return counter->Take<std::byte>(bytes);
+    allocations.push_back(detail::AllocateDevice(bytes));
+    return allocations.back();
+  }
+};
+
 void CopyToDevice(void* destination, const void* source, std::size_t bytes) {
   const auto error =
       hipMemcpy(destination, source, bytes, hipMemcpyHostToDevice);
@@ -87,20 +103,19 @@ void CopyToDevice(void* destination, const void* source, std::size_t bytes) {
 
 models::QwenTensorRef CopyVectorF32(const models::QwenTensorRef& source,
                                     std::size_t elements,
-                                    std::vector<void*>& allocations,
-                                    std::size_t& packed_bytes) {
+                                    DeviceWeights& weights) {
   if (source.empty() || elements == 0) {
     return {};
   }
-  std::vector<float> host(elements);
-  for (std::size_t index = 0; index < elements; ++index) {
-    host[index] = source.Get(index);
-  }
   const std::size_t bytes = elements * sizeof(float);
-  void* device = detail::AllocateDevice(bytes);
-  allocations.push_back(device);
-  CopyToDevice(device, host.data(), bytes);
-  packed_bytes += bytes;
+  void* device = weights.Take(bytes);
+  if (weights.counter == nullptr) {
+    std::vector<float> host(elements);
+    for (std::size_t index = 0; index < elements; ++index) {
+      host[index] = source.Get(index);
+    }
+    CopyToDevice(device, host.data(), bytes);
+  }
   return {
       .data = device,
       .type = core::GgmlType::kF32,
@@ -110,19 +125,17 @@ models::QwenTensorRef CopyVectorF32(const models::QwenTensorRef& source,
 
 models::QwenTensorRef PackMatrixBf16(const models::QwenTensorRef& source,
                                      std::size_t rows, std::size_t columns,
-                                     std::vector<void*>& allocations,
-                                     std::size_t& packed_bytes) {
+                                     DeviceWeights& weights) {
   if (source.empty() || rows == 0 || columns == 0) {
     return {};
   }
   const std::size_t total_elements = rows * columns;
   const std::size_t total_bytes = total_elements * sizeof(std::uint16_t);
-  void* device = detail::AllocateDevice(total_bytes);
-  allocations.push_back(device);
+  void* device = weights.Take(total_bytes);
 
-  if (source.type == core::GgmlType::kBF16) {
-    CopyToDevice(device, source.data, total_bytes);
-    packed_bytes += total_bytes;
+  if (source.type == core::GgmlType::kBF16 || weights.counter != nullptr) {
+    if (weights.counter == nullptr)
+      CopyToDevice(device, source.data, total_bytes);
     return {.data = device,
             .type = core::GgmlType::kBF16,
             .num_elements = total_elements};
@@ -148,7 +161,6 @@ models::QwenTensorRef PackMatrixBf16(const models::QwenTensorRef& source,
                  bf16_rows.data(), chunk_elements * sizeof(std::uint16_t));
   }
 
-  packed_bytes += total_bytes;
   return {
       .data = device,
       .type = core::GgmlType::kBF16,
@@ -158,8 +170,7 @@ models::QwenTensorRef PackMatrixBf16(const models::QwenTensorRef& source,
 
 models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
                                       std::size_t rows, std::size_t columns,
-                                      std::vector<void*>& allocations,
-                                      std::size_t& packed_bytes) {
+                                      DeviceWeights& weights) {
   // Keep the quantized formats accepted by the DFlash loader packed: draft
   // matrices are read on every speculation step.
   const bool native_block = source.type == core::GgmlType::kQ8_0 ||
@@ -173,23 +184,31 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
     // 384-token decode, same accepted count). Emitted tokens stay exact
     // because the verifier checks every draft against the target.
     const std::size_t total_elements = rows * columns;
-    void* staging = detail::AllocateDevice(total_elements * 2);
     const std::size_t q8_bytes =
         rows * core::QuantizedRowBytes(core::GgmlType::kQ8_0, columns);
+    if (weights.counter != nullptr) {
+      // A counted pass only prices the upload; the quantization runs on the
+      // load path, which owns real storage.
+      void* device = weights.Take(q8_bytes);
+      return {.data = device,
+              .type = core::GgmlType::kQ8_0,
+              .num_elements = total_elements};
+    }
+    void* staging = detail::AllocateDevice(total_elements * 2);
     void* device = detail::AllocateDevice(q8_bytes);
-    allocations.push_back(device);
+    weights.allocations.push_back(device);
+    weights.packed_bytes += q8_bytes;
     CopyToDevice(staging, source.data, total_elements * 2);
     kernels::LaunchDFlashQuantizeBf16ToQ8_0(staging, device, total_elements,
                                             nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     (void)hipFree(staging);
-    packed_bytes += q8_bytes;
     return {.data = device,
             .type = core::GgmlType::kQ8_0,
             .num_elements = total_elements};
   }
   if (!native_block) {
-    return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
+    return PackMatrixBf16(source, rows, columns, weights);
   }
 
   const std::size_t row_bytes = core::QuantizedRowBytes(source.type, columns);
@@ -197,10 +216,9 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
     return {};
   }
   const std::size_t total_bytes = rows * row_bytes;
-  void* device = detail::AllocateDevice(total_bytes);
-  allocations.push_back(device);
-  CopyToDevice(device, source.data, total_bytes);
-  packed_bytes += total_bytes;
+  void* device = weights.Take(total_bytes);
+  if (weights.counter == nullptr)
+    CopyToDevice(device, source.data, total_bytes);
   return {
       .data = device,
       .type = source.type,
@@ -212,19 +230,18 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
 /// graph; cannot affect an emitted token because the verifier keeps the BF16
 /// head.
 [[nodiscard]] models::QwenTensorRef QuantizeDraftHead(
-    const models::QwenTensorRef& source, std::vector<void*>& allocations,
-    std::size_t& packed_bytes) {
+    const models::QwenTensorRef& source, DeviceWeights& weights) {
   const std::size_t block_elements =
       core::QuantizedBlockElements(core::GgmlType::kQ8_0);
   const std::size_t blocks = source.num_elements / block_elements;
   const std::size_t total_bytes =
       blocks * core::QuantizedRowBytes(core::GgmlType::kQ8_0, block_elements);
-  void* device = detail::AllocateDevice(total_bytes);
-  allocations.push_back(device);
-  kernels::LaunchDFlashQuantizeBf16ToQ8_0(source.data, device,
-                                          source.num_elements, nullptr);
-  HIP_CHECK(hipDeviceSynchronize());
-  packed_bytes += total_bytes;
+  void* device = weights.Take(total_bytes);
+  if (weights.counter == nullptr) {
+    kernels::LaunchDFlashQuantizeBf16ToQ8_0(source.data, device,
+                                            source.num_elements, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+  }
   return {
       .data = device,
       .type = core::GgmlType::kQ8_0,
@@ -233,8 +250,7 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
 }
 
 void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
-                       std::vector<void*>& allocations,
-                       std::size_t& packed_bytes) {
+                       DeviceWeights& device) {
   const auto& cfg = weights.config;
   const auto& df_cfg = weights.dflash_config;
   const std::size_t hidden = cfg.hidden_size;
@@ -245,92 +261,80 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
 
   // Feature Fusion Encoder
-  weights.fc_norm =
-      CopyVectorF32(weights.fc_norm, hidden, allocations, packed_bytes);
-  weights.fc_projection = PackMatrixBf16(weights.fc_projection, hidden,
-                                         enc_in_dim, allocations, packed_bytes);
+  weights.fc_norm = CopyVectorF32(weights.fc_norm, hidden, device);
+  weights.fc_projection =
+      PackMatrixBf16(weights.fc_projection, hidden, enc_in_dim, device);
 
-  weights.output_norm =
-      CopyVectorF32(weights.output_norm, hidden, allocations, packed_bytes);
+  weights.output_norm = CopyVectorF32(weights.output_norm, hidden, device);
 
   // Per-tap pre-norm for the captured target hidden states. Optional: a v1
   // draft exports it, a v2 draft does not. It has to reach device memory -
   // a GPU kernel cannot read the GGUF-mmap'd host pointer.
   if (!weights.aux_norm.empty()) {
     const auto elements = weights.aux_norm.num_elements;
-    weights.aux_norm =
-        CopyVectorF32(weights.aux_norm, elements, allocations, packed_bytes);
+    weights.aux_norm = CopyVectorF32(weights.aux_norm, elements, device);
   }
 
   // Candidate selector.
   if (!df_cfg.is_v1) {
     weights.selector_predecessor =
         PackMatrixBf16(weights.selector_predecessor, cfg.vocab_size,
-                       df_cfg.selector_rank, allocations, packed_bytes);
+                       df_cfg.selector_rank, device);
     weights.selector_successor =
         PackMatrixBf16(weights.selector_successor, cfg.vocab_size,
-                       df_cfg.selector_rank, allocations, packed_bytes);
-    weights.selector_hidden =
-        PackBlockMatrix(weights.selector_hidden, df_cfg.selector_rank, hidden,
-                        allocations, packed_bytes);
+                       df_cfg.selector_rank, device);
+    weights.selector_hidden = PackBlockMatrix(
+        weights.selector_hidden, df_cfg.selector_rank, hidden, device);
   }
-
   // Draft Transformer Layers
   for (std::size_t i = 0; i < weights.layers.size(); ++i) {
     auto& layer = weights.layers[i];
     auto& transformer = layer.transformer;
     transformer.attn_norm =
-        CopyVectorF32(transformer.attn_norm, hidden, allocations, packed_bytes);
-    transformer.attn_q = PackBlockMatrix(transformer.attn_q, attention, hidden,
-                                         allocations, packed_bytes);
+        CopyVectorF32(transformer.attn_norm, hidden, device);
+    transformer.attn_q =
+        PackBlockMatrix(transformer.attn_q, attention, hidden, device);
     // Prompt target-feature injection projects a full context through K/V
     // with the dense batched GEMM path, so these two matrices retain BF16
     // storage even when the draft artifact is Q8_0.
-    transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden,
-                                        allocations, packed_bytes);
-    transformer.attn_v = PackMatrixBf16(transformer.attn_v, kv, hidden,
-                                        allocations, packed_bytes);
-    transformer.attn_output = PackBlockMatrix(
-        transformer.attn_output, hidden, attention, allocations, packed_bytes);
-    transformer.attn_q_norm = CopyVectorF32(
-        transformer.attn_q_norm, cfg.head_dim, allocations, packed_bytes);
-    transformer.attn_k_norm = CopyVectorF32(
-        transformer.attn_k_norm, cfg.head_dim, allocations, packed_bytes);
-    transformer.ffn_norm =
-        CopyVectorF32(transformer.ffn_norm, hidden, allocations, packed_bytes);
-    transformer.ffn_gate = PackBlockMatrix(transformer.ffn_gate, intermediate,
-                                           hidden, allocations, packed_bytes);
-    transformer.ffn_up = PackBlockMatrix(transformer.ffn_up, intermediate,
-                                         hidden, allocations, packed_bytes);
-    transformer.ffn_down = PackBlockMatrix(
-        transformer.ffn_down, hidden, intermediate, allocations, packed_bytes);
+    transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden, device);
+    transformer.attn_v = PackMatrixBf16(transformer.attn_v, kv, hidden, device);
+    transformer.attn_output =
+        PackBlockMatrix(transformer.attn_output, hidden, attention, device);
+    transformer.attn_q_norm =
+        CopyVectorF32(transformer.attn_q_norm, cfg.head_dim, device);
+    transformer.attn_k_norm =
+        CopyVectorF32(transformer.attn_k_norm, cfg.head_dim, device);
+    transformer.ffn_norm = CopyVectorF32(transformer.ffn_norm, hidden, device);
+    transformer.ffn_gate =
+        PackBlockMatrix(transformer.ffn_gate, intermediate, hidden, device);
+    transformer.ffn_up =
+        PackBlockMatrix(transformer.ffn_up, intermediate, hidden, device);
+    transformer.ffn_down =
+        PackBlockMatrix(transformer.ffn_down, hidden, intermediate, device);
 
     if (df_cfg.is_v1) {
       // A v1 draft gates each attention head's output. The gate weight has
       // to reach device memory: a GPU kernel cannot read the GGUF-mmap'd
       // host pointer (it faults), which is why every other per-layer weight
       // is packed here too.
-      transformer.attn_gate =
-          PackMatrixBf16(transformer.attn_gate, cfg.num_attention_heads, hidden,
-                         allocations, packed_bytes);
+      transformer.attn_gate = PackMatrixBf16(
+          transformer.attn_gate, cfg.num_attention_heads, hidden, device);
     }
 
     const std::size_t groups =
         df_cfg.is_v1 ? 0 : hidden / df_cfg.conv_group_size;
     const std::size_t dynamic_size = 2U * df_cfg.conv_kernel_size * groups;
     if (!df_cfg.is_v1) {
-      layer.attention_conv_base = CopyVectorF32(
-          layer.attention_conv_base, hidden * df_cfg.conv_kernel_size * 2U,
-          allocations, packed_bytes);
-      layer.ffn_conv_base = CopyVectorF32(layer.ffn_conv_base,
-                                          hidden * df_cfg.conv_kernel_size * 2U,
-                                          allocations, packed_bytes);
-      layer.attention_conv_projection =
-          PackBlockMatrix(layer.attention_conv_projection, dynamic_size, hidden,
-                          allocations, packed_bytes);
-      layer.ffn_conv_projection =
-          PackBlockMatrix(layer.ffn_conv_projection, dynamic_size, hidden,
-                          allocations, packed_bytes);
+      layer.attention_conv_base =
+          CopyVectorF32(layer.attention_conv_base,
+                        hidden * df_cfg.conv_kernel_size * 2U, device);
+      layer.ffn_conv_base = CopyVectorF32(
+          layer.ffn_conv_base, hidden * df_cfg.conv_kernel_size * 2U, device);
+      layer.attention_conv_projection = PackBlockMatrix(
+          layer.attention_conv_projection, dynamic_size, hidden, device);
+      layer.ffn_conv_projection = PackBlockMatrix(layer.ffn_conv_projection,
+                                                  dynamic_size, hidden, device);
     }
   }
 }
@@ -392,7 +396,8 @@ QwenDFlashGpuModel::~QwenDFlashGpuModel() {
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg) {
+    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg,
+    CountingSink* counter) {
   if (dflash_reader == nullptr || target_model == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "DFlash reader and target GPU model are required";
@@ -466,15 +471,15 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
     return nullptr;
   }
 
-  std::vector<void*> allocations;
-  std::size_t packed_bytes = 0;
+  DeviceWeights device{.counter = counter};
   try {
     speculative::QwenDFlashWeights weights = *raw_weights;
-    for (const auto& region : dflash_reader->GetMappedRegions())
-      core::PrefaultMappedRange(region.data, region.size);
+    if (counter == nullptr)
+      for (const auto& region : dflash_reader->GetMappedRegions())
+        core::PrefaultMappedRange(region.data, region.size);
 
     // Pack all private DFlash matrices and vectors into GPU device memory
-    PackDFlashWeights(weights, allocations, packed_bytes);
+    PackDFlashWeights(weights, device);
 
     // Bind the target's tied embedding and output head, which the draft does
     // not carry. They may come from a QwenGpuModel or from a model with its
@@ -485,15 +490,14 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
         weights.output.num_elements %
                 core::QuantizedBlockElements(core::GgmlType::kQ8_0) ==
             0) {
-      weights.output =
-          QuantizeDraftHead(weights.output, allocations, packed_bytes);
+      weights.output = QuantizeDraftHead(weights.output, device);
     }
 
     return std::shared_ptr<const QwenDFlashGpuModel>(new QwenDFlashGpuModel(
         std::move(dflash_reader), std::move(target_model), std::move(weights),
-        std::move(allocations), packed_bytes));
+        std::move(device.allocations), device.packed_bytes));
   } catch (const std::exception& ex) {
-    for (void* ptr : allocations) {
+    for (void* ptr : device.allocations) {
       if (ptr != nullptr)
         (void)hipFree(ptr);
     }

@@ -24,6 +24,8 @@
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
+#include "src/models/minimax_h3/h3_lora_fold.hpp"
+#include "src/models/minimax_h3/sampling.hpp"
 #include "src/models/minimax_h3/weight_loader.hpp"
 
 namespace gufo::minimax_h3 {
@@ -31,7 +33,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t kMaximumAttentionRows = 131'072;
 constexpr std::size_t kMaximumScalarAttentionRows = 16'384;
 // Pinned by byte-repeat validation on gfx1151 with ROCm 7.2.3. If a newer
 // rocBLAS database removes an index, validate its default before using it.
@@ -218,7 +219,7 @@ SharedWorkspaceLayout MakeSharedWorkspaceLayout(std::size_t rows,
   SharedWorkspaceLayout layout;
   layout.row_map = add(row_count * sizeof(std::uint32_t));
   layout.qkv_fc1 =
-      add((native_projections ? attention + row_count * kDitHiddenSize
+      add((native_projections ? attention
                               : std::max(attention * 3U, activated * 2U)) *
           bf16);
   layout.activated = add(activated * bf16);
@@ -515,7 +516,7 @@ DitBlockWorkspace::~DitBlockWorkspace() = default;
 
 std::shared_ptr<DitBlockWorkspace> DitBlockWorkspace::Create(
     const DitBlockWorkspaceOptions& options, std::string* error) {
-  if (options.rows == 0 || options.rows > kMaximumAttentionRows ||
+  if (options.rows == 0 || options.rows > kH3MaximumSequenceRows ||
       options.rows > std::numeric_limits<std::uint32_t>::max()) {
     SetError(error, "invalid MiniMax H3 shared DiT workspace options");
     return nullptr;
@@ -680,6 +681,18 @@ struct DitWeights::Impl {
                 &block->fc2);
   }
 
+  // Adds LoRA updates to a loaded block that is not packed yet.
+  static bool Fold(LoraFold& fold, Block* block, std::string* error) {
+    const std::string prefix = "blocks." + std::to_string(block->index) + ".";
+    const auto apply = [&](const char* name, DeviceBuffer& weight) {
+      return fold.Apply(prefix + name, weight.As<std::uint16_t>(), error);
+    };
+    return apply("attn.qkv_proj.weight", block->qkv) &&
+           apply("attn.out_proj.weight", block->output) &&
+           apply("mlp.fc1.weight", block->fc1) &&
+           apply("mlp.fc2.weight", block->fc2);
+  }
+
   // Packs the projections of one block after another. Every weight goes into
   // the previous allocation of its size, so one spare per size suffices.
   class Packer {
@@ -780,13 +793,17 @@ std::uint64_t DitWeights::bytes() const noexcept {
 std::shared_ptr<const DitWeights> DitWeights::Load(
     const ModelInventory& inventory, WeightLoader& loader,
     std::span<const std::size_t> blocks, bool row_parallel_attention,
-    const CancellationToken* cancellation, std::string* error) {
+    const CancellationToken* cancellation, std::string* error, LoraFold* fold) {
   auto impl = std::make_unique<Impl>();
   impl->packed = row_parallel_attention;
   impl->blocks.resize(blocks.size());
   Impl::Packer packer;
+  const auto prepare = [&](Impl::Block* block) {
+    return (fold == nullptr || Impl::Fold(*fold, block, error)) &&
+           (!impl->packed || packer.Pack(block, error));
+  };
   const WeightLoader::Drain drain(loader);
-  // Packs every block but the newest, which the disk is still reading.
+  // Prepares every block but the newest, which the disk is still reading.
   std::uint64_t loaded = loader.Position();
   for (std::size_t index = 0; index < blocks.size(); ++index) {
     Impl::Block& block = impl->blocks[index];
@@ -797,15 +814,13 @@ std::shared_ptr<const DitWeights> DitWeights::Load(
     impl->bytes += block.bytes;
     const std::uint64_t queued = loader.Position();
     if (index != 0 &&
-        (!loader.Wait(loaded, error) ||
-         (impl->packed && !packer.Pack(&impl->blocks[index - 1U], error)))) {
+        (!loader.Wait(loaded, error) || !prepare(&impl->blocks[index - 1U]))) {
       return nullptr;
     }
     loaded = queued;
   }
   if (!loader.Finish(error) ||
-      (impl->packed && !blocks.empty() &&
-       !packer.Pack(&impl->blocks.back(), error)) ||
+      (!blocks.empty() && !prepare(&impl->blocks.back())) ||
       !packer.Finish(error)) {
     return nullptr;
   }
@@ -896,7 +911,7 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
     std::shared_ptr<DitBlockWorkspace> workspace,
     std::shared_ptr<const DitWeights> weights, std::string* error) {
   if (options.block_index >= kDitBlocks || options.rows == 0 ||
-      options.rows > kMaximumAttentionRows ||
+      options.rows > kH3MaximumSequenceRows ||
       options.rows > std::numeric_limits<std::uint32_t>::max() ||
       options.modulation_rows == 0 ||
       options.modulation_rows > std::numeric_limits<std::uint32_t>::max()) {
@@ -955,9 +970,8 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
   const std::size_t hidden_elements = options.rows * kDitHiddenSize;
   const std::size_t modulated_elements = padded_rows * kDitHiddenSize;
   const std::size_t attention_elements = padded_rows * kDitAttentionWidth;
-  const std::size_t qkv_elements = impl->native_projections
-                                       ? attention_elements + hidden_elements
-                                       : attention_elements * 3U;
+  const std::size_t qkv_elements =
+      impl->native_projections ? attention_elements : attention_elements * 3U;
   const std::size_t normalization_factor_elements = options.rows;
   const std::size_t fc1_elements =
       impl->native_projections ? hidden_elements
@@ -997,8 +1011,10 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
   const SharedWorkspaceLayout& layout = workspace_impl->layout;
   // Before the MLP, its activation allocation holds the input residual and V
   // in disjoint regions (H + attention_width <= feed_forward_width). After
-  // attention, K becomes the gated residual; dead QKV storage holds branch
-  // outputs. No extra full-sequence state or value/output allocation is needed.
+  // attention, K becomes the gated residual. Native projections add their
+  // output to the residual; only a diagnostic copy of the attention output
+  // takes the place of Q. Dead QKV storage holds the branch outputs otherwise.
+  // No extra full-sequence state or value/output allocation is needed.
   static_assert(kDitHiddenSize + kDitAttentionWidth <= kDitFeedForwardSize);
   if (!alias_region(&impl->hidden, layout.activated,
                     bf16_bytes(hidden_elements)) ||
@@ -1015,15 +1031,19 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
                     bf16_bytes(attention_elements)) ||
       !alias_region(&impl->key, layout.key_modulation_attention,
                     bf16_bytes(attention_elements)) ||
-      !alias_region(&impl->value, layout.activated, bf16_bytes(attention_elements),
+      !alias_region(&impl->value, layout.activated,
+                    bf16_bytes(attention_elements),
                     bf16_bytes(hidden_elements)) ||
       !alias_region(&impl->normalization_factors, layout.normalization,
                     normalization_factor_elements * sizeof(float)) ||
       !alias_region(&impl->attention_heads, layout.qkv_fc1,
                     bf16_bytes(attention_elements)) ||
-      !alias_region(&impl->attention_output, layout.qkv_fc1,
-                    bf16_bytes(hidden_elements),
-                    bf16_bytes(attention_elements)) ||
+      !alias_region(
+          &impl->attention_output,
+          impl->native_projections ? layout.query_modulation_mlp
+                                   : layout.qkv_fc1,
+          bf16_bytes(hidden_elements),
+          impl->native_projections ? 0 : bf16_bytes(attention_elements)) ||
       !alias_region(&impl->gated_attention, layout.key_modulation_attention,
                     bf16_bytes(hidden_elements)) ||
       !alias_region(&impl->modulation_mlp, layout.query_modulation_mlp,
@@ -1334,14 +1354,9 @@ bool DitBlockSession::RunInternal(
     return false;
   }
   if (impl_->native_projections) {
-    if (!input_rms_prepared)
-      dit_ops::LaunchAttentionRmsInverse(
-          hidden, impl_->normalization_factors.As<float>(), rows,
-          kDitHiddenSize, kDitNormEpsilon, run_stream);
     dit_ops::LaunchPackedAttentionAdaLn(
         hidden, impl_->weights->norm1.As<std::uint16_t>(),
         impl_->modulation.As<std::uint16_t>(), row_map,
-        impl_->normalization_factors.As<float>(),
         impl_->modulation_attention.As<std::uint16_t>(), rows, run_stream);
     if (!modulation_attention.empty()) {
       dit_ops::LaunchUnpackDense(
@@ -1419,51 +1434,28 @@ bool DitBlockSession::RunInternal(
   if (!CheckLaunch("H3 DiT full SDPA", error))
     return false;
   if (impl_->native_projections) {
-    dit_ops::LaunchAttentionOutput(impl_->weights->output.As<std::uint16_t>(),
-                                   impl_->attention_heads.As<std::uint16_t>(),
-                                   impl_->attention_output.As<std::uint16_t>(),
-                                   rows, run_stream);
-    if (!CheckLaunch("H3 DiT attention output projection", error))
-      return false;
-  } else if (!impl_->gemm->Run(impl_->weights->output.As<std::uint16_t>(),
-                               impl_->attention_heads.As<std::uint16_t>(),
-                               impl_->attention_output.As<std::uint16_t>(),
-                               impl_->rows, kDitHiddenSize, kDitAttentionWidth,
-                               run_stream, error)) {
-    return false;
-  }
-  if (!snapshot(attention_output, impl_->attention_output,
-                "snapshot H3 DiT attention output")) {
-    return false;
-  }
-  dit_ops::LaunchGateRmsInverse(
-      hidden, impl_->attention_output.As<std::uint16_t>(),
-      impl_->modulation.As<std::uint16_t>(), row_map,
-      impl_->gated_attention.As<std::uint16_t>(),
-      impl_->normalization_factors.As<float>(), rows, kDitHiddenSize,
-      kDitModulationSlots, 2, kDitNormEpsilon, run_stream);
-  if (!CheckLaunch("H3 DiT attention gated residual", error)) {
-    return false;
-  }
-  if (impl_->native_projections) {
+    if (!attention_output.empty()) {
+      dit_ops::LaunchAttentionBranch(
+          impl_->weights->output.As<std::uint16_t>(),
+          impl_->attention_heads.As<std::uint16_t>(),
+          impl_->attention_output.As<std::uint16_t>(), rows, run_stream);
+      if (!CheckLaunch("H3 DiT attention output diagnostic", error) ||
+          !snapshot(attention_output, impl_->attention_output,
+                    "snapshot H3 DiT attention output"))
+        return false;
+    }
+    dit_ops::LaunchAttentionOutput(
+        impl_->weights->output.As<std::uint16_t>(),
+        impl_->attention_heads.As<std::uint16_t>(), hidden,
+        impl_->modulation.As<std::uint16_t>(), row_map,
+        impl_->gated_attention.As<std::uint16_t>(), rows, run_stream);
     dit_ops::LaunchPackedMlpAdaLn(
         impl_->gated_attention.As<std::uint16_t>(),
         impl_->weights->norm2.As<std::uint16_t>(),
         impl_->modulation.As<std::uint16_t>(), row_map,
-        impl_->normalization_factors.As<float>(),
         impl_->modulation_mlp.As<std::uint16_t>(), rows, run_stream);
-  } else {
-    dit_ops::LaunchAdaLnApplyPrepared(
-        impl_->gated_attention.As<std::uint16_t>(),
-        impl_->weights->norm2.As<std::uint16_t>(),
-        impl_->modulation.As<std::uint16_t>(), row_map,
-        impl_->normalization_factors.As<float>(),
-        impl_->modulation_mlp.As<std::uint16_t>(), rows, kDitHiddenSize,
-        kDitModulationSlots, 3, 4, run_stream);
-  }
-  if (!CheckLaunch("H3 DiT MLP AdaLN", error))
-    return false;
-  if (impl_->native_projections) {
+    if (!CheckLaunch("H3 DiT attention residual and MLP AdaLN", error))
+      return false;
     // AdaLN and SwiGLU write directly in the native projection layout.
     // No full gate/up activation tensor or packing copy is retained.
     dit_ops::LaunchFfnUp(impl_->weights->fc1.As<std::uint16_t>(),
@@ -1471,7 +1463,31 @@ bool DitBlockSession::RunInternal(
                          impl_->activated.As<std::uint16_t>(),
                          impl_->silu_lookup, rows, run_stream);
   } else {
-    if (!impl_->gemm->Run(impl_->weights->fc1.As<std::uint16_t>(),
+    if (!impl_->gemm->Run(impl_->weights->output.As<std::uint16_t>(),
+                          impl_->attention_heads.As<std::uint16_t>(),
+                          impl_->attention_output.As<std::uint16_t>(),
+                          impl_->rows, kDitHiddenSize, kDitAttentionWidth,
+                          run_stream, error) ||
+        !snapshot(attention_output, impl_->attention_output,
+                  "snapshot H3 DiT attention output"))
+      return false;
+    dit_ops::LaunchGateRmsInverse(
+        hidden, impl_->attention_output.As<std::uint16_t>(),
+        impl_->modulation.As<std::uint16_t>(), row_map,
+        impl_->gated_attention.As<std::uint16_t>(),
+        impl_->normalization_factors.As<float>(), rows, kDitHiddenSize,
+        kDitModulationSlots, 2, kDitNormEpsilon, run_stream);
+    if (!CheckLaunch("H3 DiT attention gated residual", error))
+      return false;
+    dit_ops::LaunchAdaLnApplyPrepared(
+        impl_->gated_attention.As<std::uint16_t>(),
+        impl_->weights->norm2.As<std::uint16_t>(),
+        impl_->modulation.As<std::uint16_t>(), row_map,
+        impl_->normalization_factors.As<float>(),
+        impl_->modulation_mlp.As<std::uint16_t>(), rows, kDitHiddenSize,
+        kDitModulationSlots, 3, 4, run_stream);
+    if (!CheckLaunch("H3 DiT MLP AdaLN", error) ||
+        !impl_->gemm->Run(impl_->weights->fc1.As<std::uint16_t>(),
                           impl_->modulation_mlp.As<std::uint16_t>(),
                           impl_->fc1.As<std::uint16_t>(), impl_->rows,
                           kDitFeedForwardSize * 2U, kDitHiddenSize, run_stream,
@@ -1486,39 +1502,37 @@ bool DitBlockSession::RunInternal(
   if (impl_->native_projections) {
     dit_ops::LaunchFfnDown(impl_->weights->fc2.As<std::uint16_t>(),
                            impl_->activated.As<std::uint16_t>(),
-                           impl_->mlp_output.As<std::uint16_t>(), rows,
-                           run_stream);
-    if (!CheckLaunch("H3 DiT feed-forward output", error))
-      return false;
-  } else if (!impl_->gemm->Run(impl_->weights->fc2.As<std::uint16_t>(),
-                               impl_->activated.As<std::uint16_t>(),
-                               impl_->mlp_output.As<std::uint16_t>(),
-                               impl_->rows, kDitHiddenSize, kDitFeedForwardSize,
-                               run_stream, error)) {
-    return false;
-  }
-  if (output_rms_required) {
-    dit_ops::LaunchGateRmsInverse(
-        impl_->gated_attention.As<std::uint16_t>(),
-        impl_->mlp_output.As<std::uint16_t>(),
-        impl_->modulation.As<std::uint16_t>(), row_map, block_target,
-        impl_->normalization_factors.As<float>(), rows, kDitHiddenSize,
-        kDitModulationSlots, 5, kDitNormEpsilon, run_stream);
+                           impl_->gated_attention.As<std::uint16_t>(),
+                           impl_->modulation.As<std::uint16_t>(), row_map,
+                           block_target, rows, run_stream);
   } else {
-    dit_ops::LaunchGate(impl_->gated_attention.As<std::uint16_t>(),
-                        impl_->mlp_output.As<std::uint16_t>(),
-                        impl_->modulation.As<std::uint16_t>(), row_map,
-                        block_target, rows, kDitHiddenSize, kDitModulationSlots,
-                        5, run_stream);
+    if (!impl_->gemm->Run(impl_->weights->fc2.As<std::uint16_t>(),
+                          impl_->activated.As<std::uint16_t>(),
+                          impl_->mlp_output.As<std::uint16_t>(), impl_->rows,
+                          kDitHiddenSize, kDitFeedForwardSize, run_stream,
+                          error))
+      return false;
+    if (output_rms_required) {
+      dit_ops::LaunchGateRmsInverse(
+          impl_->gated_attention.As<std::uint16_t>(),
+          impl_->mlp_output.As<std::uint16_t>(),
+          impl_->modulation.As<std::uint16_t>(), row_map, block_target,
+          impl_->normalization_factors.As<float>(), rows, kDitHiddenSize,
+          kDitModulationSlots, 5, kDitNormEpsilon, run_stream);
+    } else {
+      dit_ops::LaunchGate(impl_->gated_attention.As<std::uint16_t>(),
+                          impl_->mlp_output.As<std::uint16_t>(),
+                          impl_->modulation.As<std::uint16_t>(), row_map,
+                          block_target, rows, kDitHiddenSize,
+                          kDitModulationSlots, 5, run_stream);
+    }
   }
-  if (!CheckLaunch("H3 DiT MLP gated residual", error)) {
+  if (!CheckLaunch("H3 DiT feed-forward residual", error))
     return false;
-  }
-  telemetry->dispatches = input_rms_prepared ? 11U : 12U;
-  if (impl_->native_projections) {
-    // Two AdaLNs, attention, two gates and five projections.
-    telemetry->dispatches = input_rms_prepared ? 10U : 11U;
-  }
+  // Native: two AdaLNs, attention and five projections.
+  telemetry->dispatches = impl_->native_projections ? 8U
+                          : input_rms_prepared      ? 11U
+                                                    : 12U;
   telemetry->attention_backend =
       impl_->native_projections ? "hip_bf16_wmma_flash" : "scalar";
   if (device_run) {

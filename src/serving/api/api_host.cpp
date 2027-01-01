@@ -2,43 +2,45 @@
 
 #include <gufo/api.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <string_view>
 #include <utility>
 
+#include "src/formats/image/image.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
 #include "src/serving/api/cache_events_host.hpp"
-#include "src/serving/api/media_model.hpp"
 #include "src/serving/api/model_facts_host.hpp"
 #include "src/serving/api/model_service_host.hpp"
-#include "src/serving/api/text_runner_host.hpp"
-#include "src/serving/audio/cpp/asr_service.hpp"
-#include "src/serving/audio/cpp/speech_runner.hpp"
-#include "src/serving/audio/cpp/transcription_runner.hpp"
-#include "src/serving/audio/cpp/tts_service.hpp"
-#include "src/serving/decision/cpp/decision_service.hpp"
-#include "src/serving/embed/cpp/embedding_service.hpp"
-#include "src/serving/embed/cpp/rerank_service.hpp"
-#include "src/serving/media/media_service/cpp/media_service.hpp"
-#include "src/serving/vision/image_service/cpp/image_service.hpp"
-#include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
+#include "src/serving/audio/cpp/audio_service.hpp"
+#include "src/serving/text/model/cpp/text_error.hpp"
 
 namespace gufo::server {
+namespace {
+
+/// Encoded bytes all images of one request may read under a request body
+/// limit of `max_body_bytes`: what the body can carry as base64, and at least
+/// core::kMaxEncodedImageBytes, which also bounds each image.
+constexpr std::size_t RequestImageBudgetBytes(
+    std::size_t max_body_bytes) noexcept {
+  return std::max(core::kMaxEncodedImageBytes, max_body_bytes / 4 * 3);
+}
+
+}  // namespace
 
 ApiHost::ApiHost(ServedModels models, const ApiLimits& limits,
                  std::function<void()> on_device_lost)
     : models_(std::move(models)),
       on_device_lost_(std::move(on_device_lost)),
-      metrics_(MetricsEndpoint(models_.backend, models_.embeddings, models_.asr,
-                               models_.rerank)) {
-  if (models_.backend != nullptr)
-    text_host_ = std::make_unique<TextHostContext>(
-        models_.backend.get(),
-        RequestImageBudgetBytes(limits.max_request_body_bytes));
+      image_budget_bytes_(
+          RequestImageBudgetBytes(limits.max_request_body_bytes)),
+      metrics_(MetricsEndpoint(models_.tts, models_.asr)) {
   // Experimental (--cache-events).
-  if (auto log = cache::CheckpointEventLog::Active(); models_.backend && log)
+  if (auto log = cache::CheckpointEventLog::Active();
+      models_.text != nullptr && log)
     cache_events_ =
         std::make_unique<CacheEvents>(std::move(log), limits.max_connections);
 }
@@ -73,24 +75,12 @@ GufoApiHost ApiHost::Table() const {
   GufoApiHost host{};
   host.context = const_cast<ApiHost*>(this);
   host.device_lost_message = Slice(kDeviceLostMessage);
-  host.device_lost = [](void* context) noexcept -> int {
+  host.device_lost = [](void* context, bool lost) noexcept -> int {
     try {
-      return static_cast<ApiHost*>(context)->device_lost() ? 1 : 0;
+      return static_cast<ApiHost*>(context)->device_lost(lost) ? 1 : 0;
     } catch (...) {
       return 0;
     }
-  };
-  host.jobs = [](void* context, GufoApiJobs* jobs) noexcept {
-    const auto& self = *static_cast<ApiHost*>(context);
-    const auto add = [&](const auto& counts) {
-      jobs->counted = true;
-      jobs->queued += counts.queued;
-      jobs->running += counts.running;
-    };
-    if (self.models_.video_jobs != nullptr)
-      add(self.models_.video_jobs->counts());
-    if (self.models_.media != nullptr)
-      add(self.models_.media->job_counts());
   };
   host.ready = [](void* context, GufoHttpBytesSink model,
                   GufoHttpBytesSink error, void* out) noexcept -> int {
@@ -106,35 +96,11 @@ GufoApiHost ApiHost::Table() const {
                    void* out) noexcept -> int {
     const auto& self = *static_cast<const ApiHost*>(context);
     return Ask(error, out, [&] {
-      VisitModels(self.models_.backend.get(), self.models_.video_jobs.get(),
-                  self.models_.tts.get(), self.models_.asr.get(),
-                  self.models_.images.get(), self.models_.embeddings.get(),
-                  self.models_.decisions.get(), self.models_.rerank.get(),
-                  self.models_.media.get(),
+      VisitModels(self.models_.tts.get(), self.models_.asr.get(),
                   [&](const GufoApiModel& model) { add(out, &model); });
       return true;
     });
   };
-  if (models_.backend != nullptr) {
-    host.props = [](void* context, GufoApiPropsFn visit,
-                    GufoHttpBytesSink error, void* out) noexcept -> int {
-      const auto& self = *static_cast<const ApiHost*>(context);
-      return Ask(error, out, [&] {
-        VisitProps(*self.models_.backend,
-                   [&](const GufoApiProps& props) { visit(out, &props); });
-        return true;
-      });
-    };
-    host.slots = [](void* context, GufoApiSlotFn visit, GufoHttpBytesSink error,
-                    void* out) noexcept -> int {
-      const auto& self = *static_cast<const ApiHost*>(context);
-      return Ask(error, out, [&] {
-        VisitSlots(*self.models_.backend,
-                   [&](const GufoApiSlot& slot) { visit(out, &slot); });
-        return true;
-      });
-    };
-  }
   if (metrics_) {
     host.metrics = [](void* context, GufoHttpBytesSink text,
                       GufoHttpBytesSink error, void* out) noexcept -> int {
@@ -146,28 +112,18 @@ GufoApiHost ApiHost::Table() const {
     };
   }
   host.embedding_defaults = EmbeddingDefaults();
-  if (models_.embeddings != nullptr)
-    host.embeddings = EmbeddingHost(*models_.embeddings);
-  if (models_.rerank != nullptr)
-    host.rerank = RerankHost(*models_.rerank);
-  if (models_.decisions != nullptr)
-    host.decisions = DecisionHost(*models_.decisions);
-  if (text_host_)
-    host.text = TextHost(*text_host_);
-  if (models_.images)
-    host.images = ImageHost(*models_.images);
-  if (models_.media != nullptr)
-    host.media = MediaHost(*models_.media);
-  if (models_.video_jobs != nullptr && models_.video_jobs->ready())
-    host.video = VideoHost(*models_.video_jobs);
-  if (models_.asr != nullptr && models_.asr->ready()) {
-    host.transcription = {.service = models_.asr->rust_service(),
-                          .runner = TranscriptionRunner(*models_.asr)};
-    host.sockets = SocketModelsHost(*models_.asr);
-  }
+  host.embeddings = models_.embeddings;
+  host.rerank = models_.rerank;
+  host.decisions = models_.decisions;
+  host.media = models_.media;
+  host.text = models_.text;
+  host.image_budget_bytes = image_budget_bytes_;
+  host.images = models_.images;
+  host.video = models_.video;
+  if (models_.asr != nullptr && models_.asr->ready())
+    host.transcription = models_.asr->get();
   if (models_.tts != nullptr && models_.tts->ready())
-    host.speech = {.service = models_.tts->rust_service(),
-                   .runner = SpeechRunner(*models_.tts)};
+    host.speech = models_.tts->get();
   host.log_enabled = [](void*, std::uint32_t level) noexcept -> int {
     return Logger::Enabled(static_cast<LogLevel>(level)) ? 1 : 0;
   };
@@ -206,39 +162,18 @@ GufoApiHost ApiHost::Table() const {
   };
   if (cache_events_)
     host.cache_events = cache_events_->Table();
-  host.voice_page = models_.asr != nullptr && models_.asr->supports_voice();
   return host;
 }
 
 std::optional<std::string> ApiHost::ready_model() const {
-  if (models_.backend != nullptr && models_.backend->ready())
-    return models_.backend->model_id();
   if (models_.asr != nullptr && models_.asr->ready())
     return models_.asr->model_id();
   if (models_.tts != nullptr && models_.tts->ready())
     return models_.tts->model_id();
-  if (models_.embeddings != nullptr && models_.embeddings->ready())
-    return models_.embeddings->model_id();
-  if (models_.rerank != nullptr && models_.rerank->ready())
-    return models_.rerank->model_id();
-  if (models_.media != nullptr && models_.media->ready())
-    return models_.media->model_id();
-  if (models_.decisions != nullptr)
-    return models_.decisions->model_id();
-  if (models_.images != nullptr)
-    return models_.images->model_id();
-  if (models_.video_jobs != nullptr && models_.video_jobs->ready())
-    return "minimax-h3";
   return std::nullopt;
 }
 
-bool ApiHost::device_lost() {
-  const bool lost =
-      (models_.backend != nullptr && models_.backend->device_lost()) ||
-      (models_.embeddings != nullptr && models_.embeddings->device_lost()) ||
-      (models_.rerank != nullptr && models_.rerank->device_lost()) ||
-      (models_.media != nullptr && models_.media->device_lost()) ||
-      (models_.images != nullptr && models_.images->device_lost());
+bool ApiHost::device_lost(bool lost) {
   if (!lost)
     return false;
   if (on_device_lost_ &&

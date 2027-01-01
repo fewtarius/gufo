@@ -1,27 +1,6 @@
 #include "tests/serving/text/text_generation_scheduler_test_support.hpp"
 #include "tests/support/doctest.hpp"
 
-namespace {
-
-thread_local bool fail_prompt_enqueue_allocation{};
-}  // namespace
-
-// Arm only the submitting thread, after its live-headroom sample. Worker
-// allocations remain unaffected and the next queue allocation fails once.
-void* operator new(std::size_t bytes) {
-  if (std::exchange(fail_prompt_enqueue_allocation, false))
-    throw std::bad_alloc();
-  if (void* memory = std::malloc(bytes ? bytes : 1))
-    return memory;
-  throw std::bad_alloc();
-}
-void operator delete(void* memory) noexcept {
-  std::free(memory);
-}
-void operator delete(void* memory, std::size_t) noexcept {
-  std::free(memory);
-}
-
 TEST_CASE("TestPromptProgressPrecedesStreamedTokens") {
   using gufo::server::TextGenerationBackend;
   auto control = std::make_shared<FakeControl>();
@@ -153,6 +132,30 @@ TEST_CASE("TestStreamStartPrecedesPrefill") {
   }
 }
 
+// A client that reads late finds the start and the progress waiting for it.
+TEST_CASE("TestStreamStartPrecedesWaitingProgress") {
+  auto control = std::make_shared<FakeControl>();
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 1);
+  TextGenerationScheduler::RequestMetadata metadata;
+  metadata.return_progress = true;
+  auto request = scheduler->Submit({1, 10, 11}, 2, 0.0F, {}, true, metadata);
+  control->WaitForPrefill(1);
+  bool started = false;
+  std::size_t reports = 0;
+  const auto result = request.Wait(
+      {},
+      [&](const auto&) {
+        Expect(started, "the stream starts before its first progress");
+        // The prompt goes on only now, so this report waited beside the start.
+        if (++reports == 1)
+          control->ReleasePrefill();
+        return true;
+      },
+      [&] { return started = true; });
+  Expect(!result.cancelled && reports > 0, "the stream reports its progress");
+}
+
 TEST_CASE("TestPromptProgressCancellation") {
   for (const bool callback_throws : {false, true}) {
     auto control = std::make_shared<FakeControl>();
@@ -246,6 +249,57 @@ TEST_CASE("TestAlignedReplayEndsWithTheSharedState") {
       replay.prompt_tokens == 6 && replay.tokens.size() == 16384 - 6 &&
           replay.finish_reason == TextGenerationBackend::FinishReason::kLength,
       "an aligned replay ends with length at the end of the shared state");
+}
+
+// A replayed answer aligns to its frontier only while the longer prompt still
+// fits. Past the shared state (#2420) or the context, the request keeps its
+// own tokens and runs.
+TEST_CASE("TestAlignedReplayFitsTheSessionState") {
+  struct Limit {
+    std::size_t context;
+    std::optional<std::size_t> shared_sessions;
+    std::size_t max_prompt;
+  };
+  // Sessions of their own, shared state for the full context, and shared state
+  // that ends before the context.
+  for (const auto& limit : {Limit{64, std::nullopt, 63}, Limit{1024, 1, 1023},
+                            Limit{16384 + 500, 1, 16383}}) {
+    // The aligned prompt has two tokens more than the replay.
+    for (const std::size_t aligned :
+         {limit.max_prompt - 1, limit.max_prompt, limit.max_prompt + 1,
+          limit.max_prompt + 2}) {
+      for (const std::size_t max_new_tokens : {0U, 1U}) {
+        auto control = std::make_shared<FakeControl>();
+        control->max_context = limit.context;
+        control->shared_full_sessions = limit.shared_sessions;
+        control->snapshots = true;
+        control->incremental_text_is_exact = true;
+        auto scheduler = MakeScheduler(control, 2);
+        const auto shared = scheduler->SharedStateSnapshot();
+        Expect(shared.has_value() == limit.shared_sessions.has_value() &&
+                   (!shared || shared->max_prompt_tokens == limit.max_prompt),
+               "the case tests the limit it names");
+        const auto first = scheduler->Submit({1, 10}, 3, 0.0F).Wait();
+        Expect(first.tokens == ExpectedTokens(1, 3),
+               "the answer samples 100 to 102");
+        // One token spells the three sampled ones.
+        std::vector<TextRunnerToken> prompt{1, 10, 100101102};
+        prompt.resize(aligned - 2, 7);
+        const auto replay =
+            scheduler->Submit(prompt, max_new_tokens, 0.0F).Wait();
+        const std::size_t expected =
+            aligned <= limit.max_prompt ? aligned : prompt.size();
+        const std::size_t room = limit.max_prompt + 1 - expected;
+        Expect(replay.prompt_tokens == expected &&
+                   replay.tokens.size() ==
+                       (max_new_tokens == 0 ? room : max_new_tokens),
+               "a replay of " + std::to_string(prompt.size()) +
+                   " tokens runs with " + std::to_string(expected) + ", not " +
+                   std::to_string(replay.prompt_tokens) + ", and generates " +
+                   std::to_string(replay.tokens.size()));
+      }
+    }
+  }
 }
 
 // /slots reads a session's prompt size and token limit while admission aligns
@@ -1185,28 +1239,32 @@ TEST_CASE("TestPromptAdmissionTracksLiveHeadroom") {
          "new headroom permits readmission");
 }
 
-TEST_CASE("TestPromptAdmissionRollsBackFailedEnqueue") {
+TEST_CASE("TestPromptAdmissionSurvivesFailedSample") {
   auto control = std::make_shared<FakeControl>();
   control->max_context = 256;
   control->prompt_state_bytes_per_token = 16;
   control->prompt_admission_budget_bytes = 32;
-  bool fail_enqueue = true;
-  control->prompt_admission_available_bytes = [&] {
-    fail_prompt_enqueue_allocation = std::exchange(fail_enqueue, false);
+  bool fail = true;
+  control->prompt_admission_available_bytes = [&]() -> std::size_t {
+    if (std::exchange(fail, false))
+      throw std::bad_alloc();
     return 32;
   };
-  auto scheduler = MakeScheduler(control, 1);
-  bool failed = false;
+  auto scheduler = MakeScheduler(
+      control, 1, 0,
+      {.max_pending_requests = 0, .max_pending_requests_per_client = 0});
   try {
     (void)scheduler->Submit({8, 9}, 1, 0.0F);
-  } catch (const std::bad_alloc&) {
-    failed = true;
+    Expect(false, "a prompt whose headroom is unknown is refused");
+  } catch (const gufo::server::TextGenerationError& error) {
+    Expect(error.code() ==
+               gufo::server::TextGenerationErrorCode::kInsufficientMemory,
+           "the refusal names memory and can be retried");
   }
-  Expect(failed && !fail_prompt_enqueue_allocation,
-         "the allocation after reservation fails deterministically");
   const auto budget = scheduler->PromptAdmissionBudgetSnapshot();
   Expect(budget && budget->used_bytes == 0 && budget->available_bytes == 32,
-         "failed new-client creation rolls back its prompt reservation");
+         "the refused request holds no prompt budget");
+  // Nothing may wait here, so a request left in the queue would refuse it.
   Expect(!scheduler->Submit({8, 9}, 1, 0.0F).Wait().cancelled,
-         "a failed enqueue does not poison the remaining prompt budget");
+         "the queue takes the next request");
 }

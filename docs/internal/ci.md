@@ -14,12 +14,13 @@ with a verb; a reusable workflow's jobs appear as `caller / called job`.
 | `linux-build.yml` | Linux build | Linux package, Linux checked package, Linux GPU test compile | GitHub Ubuntu | Reusable. `unstable` cache warming, candidate and baseline packages for comparisons, and on request the candidate's assertion-enabled `.#checked` package and the compile check of its GPU test targets. |
 | `windows-build.yml` | Windows build | Windows package | GitHub Windows | Reusable. Builds the native application, runs CPU contracts and verifies the bundle. Called by Windows validation and Windows release. |
 | `windows-release.yml` | Windows release | Build / Windows package, Check / Windows CPU checks | GitHub Windows, via `windows-build.yml` | `windows-release` dispatch from Toolboxes' stable release, manual. Builds and checks the release ZIP of a tag on `unstable`'s caches; Toolboxes downloads the ZIP from the run. |
-| `devlab-windows.yml` | Windows validation | Build, then Run Windows model checks | GitHub Windows, then Devlab Windows Strix Halo | PRs to `unstable`, pushes to `unstable`, manual. GPU diagnostics and model smoke checks on the same run's bundle. |
+| `devlab-windows.yml` | Windows validation | Build, then Run Windows model checks | GitHub Windows, then Devlab Windows Strix Halo | PRs to `unstable`, pushes to `unstable`, manual. GPU diagnostics and model smoke checks on the same run's bundle. On PRs the model checks run only when the Linux plan selects a model or the change touches Windows CI or packaging; the hosted builds always run. |
 | `devlab-linux.yml` | Linux validation | Authorize and select checks | GitHub Ubuntu | Any non-draft PR update and manual runs, on upstream's repository only. Pins revisions and plans the affected checks. |
 | `devlab-linux.yml` | Linux validation | Build | GitHub Ubuntu, via `linux-build.yml` | When the plan selects work. Builds the candidate and `unstable` packages, and the checked candidate that correctness runs on. |
 | `devlab-linux.yml` | Linux validation | Run Linux model checks | Devlab Linux Strix Halo | Prepares while the hosted build runs, then tests once the packages arrive. |
 | `devlab-linux.yml` | Linux validation | Publish results | GitHub Ubuntu | After testing, failures included. Publishes the report and the `devlab/functional` status. |
-| `devlab-comment.yml` | Functional reporting | Update PR comment | GitHub Ubuntu | When Linux validation starts or ends. Keeps the PR comment current, also for forks, without running PR code. |
+| `devlab-comment.yml` | Functional reporting | Update PR comment | GitHub Ubuntu | When Linux validation starts or ends. Keeps the PR comment current, also for forks, without running PR code. Does nothing after a skipped run. |
+| `closed-pr.yml` | Closed pull request | Stop the checks of a closed PR | GitHub Ubuntu | PR merged or closed. Cancels its running Repository checks, Windows validation and Linux validation by joining their concurrency groups, also a Linux validation started by hand for it. |
 | `caches.yml` | Actions caches | Prune caches | GitHub Ubuntu | Reusable after each cache-saving workflow, on PR close, nightly and manual. Deletes closed PRs' caches, superseded per-run entries and, over budget, other refs' large idle entries. Then refills caches `unstable` lost and reports `unstable`'s caches and the total. |
 | `pr-title.yml` | PR title | Validate PR title | GitHub Ubuntu | PR opened, edited, reopened or updated against `unstable`. |
 | `fork-release.yml` | Fork release | Source release, Linux release package, Linux attach, Windows release package, Windows CPU checks, Attach the Windows package | GitHub Ubuntu, then GitHub Windows, via `windows-build.yml` | Pushes of a `fewtarius-v*` tag, manual. Publishes the tag's GitHub Release with both source archives, their checksums and the Linux and Windows release packages. |
@@ -59,11 +60,32 @@ name. If a ruleset is added later, renaming a job means updating it,
 `devlab-comment.yml`'s `workflow_run` subscription and any consuming workflow in
 the same change.
 
+Several runs for one push are expected in two workflows. `pr-title.yml` starts
+again for every label and title edit because it checks both; it takes seconds
+and makes no API request, so cancelling the older run would gain nothing.
+`devlab-linux.yml` starts for every label too, but skips all except
+`devlab`, in a concurrency group of their own. Adding `devlab` restarts a
+running validation even of the same commit: the group cannot tell which commit
+that run tests, and a newer one must not wait for it.
+
 `devlab/functional` fails on correctness failures and on checked phases that
 are consistently slower than the baseline. Missing or incomparable evidence is an
 error. Noisy but complete comparisons pass with a visible warning, on ordinary
 and release PRs alike. See [testing](testing.md#text-api-functional-tests) for
 how checks are selected.
+
+All jobs of all workflows share one hourly quota of GitHub API requests. When it
+is spent, a functional run still starts: the pending status only informs, so a
+failure to set it is a warning. The result is what merging requires, so
+`tools/ci/devlab_status.py` waits for up to 65 minutes to set it and fails the
+job otherwise; a manual run waits the same way for its authorization, with the
+commits it was started for. The result job also runs after a cancel, and the
+next run of the pull request starts after it. It therefore stops waiting when
+the run was cancelled or the pull request has a new head. Only a restart for the
+same commit can wait longer; a force-cancel ends that. The results of forks come
+from `devlab-comment.yml`, which does not wait: at the limit their status stays
+missing or pending until that workflow is run again. Jobs that
+call the API log the quota's `x-ratelimit-used` and `x-ratelimit-remaining`.
 
 ## Caches
 
@@ -142,6 +164,16 @@ missing.
   a missing permission, fails the job; an entry already gone does not.
 
 `tools/ci/prune_caches.py` implements this; its tests stub `gh`.
+
+All jobs of all workflows share one hourly quota of GitHub API requests. A full
+list of the caches takes one request per 100 entries, and thousands of tiny Nix
+entries made it about 70. The scripts therefore read `main`'s entries in full
+and the others by size, largest first, and only until the unread rest cannot
+change the decision: usually 4 to 11 requests. Close to a limit they read the
+full list as well, up to 90 requests, and entries to evict are only ever chosen from the full list, as is
+everything in the nightly sweep. Each script logs how many requests it made and
+the quota's `x-ratelimit-used` and `x-ratelimit-remaining`. Do not decide from
+`actions/cache/usage` instead: GitHub refreshes it only every few minutes.
 
 Which runs save each cache:
 

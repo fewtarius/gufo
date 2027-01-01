@@ -669,11 +669,11 @@ void Rank0Pairing() {
   constexpr auto kControl = GUFO_TP_CHANNEL_CONTROL;
   Rank0Against("another protocol",
                hello(1, kControl, [](auto* at) { at[0] ^= 1; }), true);
-  Rank0Against("version 31", hello(1, kControl, [](auto* at) { at[4] = 31; }),
+  Rank0Against("version 34", hello(1, kControl, [](auto* at) { at[4] = 34; }),
                true);
-  Rank0Against("version 33", hello(1, kControl, [](auto* at) { at[4] = 33; }),
+  Rank0Against("version 36", hello(1, kControl, [](auto* at) { at[4] = 36; }),
                false);
-  Rank0Against("version 288 (high byte)",
+  Rank0Against("version 291 (high byte)",
                hello(1, kControl, [](auto* at) { at[5] = 1; }), true);
   Rank0Against("the bulk channel", hello(1, GUFO_TP_CHANNEL_BULK, {}), true);
   Rank0Against("an unknown channel",
@@ -819,8 +819,8 @@ void Rank1Pairing() {
   };
   Rank1Against("a hello cut short", answers({}, 12));
   Rank1Against("another protocol", answers([](auto* at) { at[3] ^= 1; }));
-  Rank1Against("version 31", answers([](auto* at) { at[4] = 31; }));
-  Rank1Against("version 33", answers([](auto* at) { at[4] = 33; }));
+  Rank1Against("version 34", answers([](auto* at) { at[4] = 34; }));
+  Rank1Against("version 36", answers([](auto* at) { at[4] = 36; }));
   Rank1Against("the bulk channel", answers([](auto* at) { at[6] = 2; }));
   Rank1Against("another rank 1", answers([](auto* at) { at[7] = 1; }));
   Rank1Against("refused after its proof", answers({}));
@@ -2260,24 +2260,6 @@ void Processes() {
 
 // ---- Transport decision and the whole pair ----
 
-void Addresses() {
-  Section("addresses");
-  for (const std::string text :
-       {"host:1",   "host:65535", "host:65536",
-        "host:0",   "host:",      ":80",
-        "host",     "",           "[::1]:80",
-        "[]:80",    "::1:80",     "[::1]",
-        "host:8 0", "host:+80",   "host:-1",
-        "a:b:80",   "host:00080", "host:99999999999999999999",
-        "[host:80", "]:80"}) {
-    std::string host = "unset";
-    std::uint16_t port = 9;
-    const bool ok = SplitTpAddress(text, &host, &port);
-    Write("'" + text + "' " + (ok ? "is " : "refused ") + host + " " +
-          std::to_string(port));
-  }
-}
-
 std::string Show(const TpTransportDecision& decision) {
   return std::string(decision.transport == TpTransport::kRdma ? "rdma"
                                                               : "tcp") +
@@ -2625,8 +2607,7 @@ int main(int argc, char** argv) {
       OptionChecks,     Rank0Pairing,    Rank1Pairing,
       ControlHandshake, ControlMessages, ControlLoss,
       PeerWatch,        Broker,          Bulk,
-      Processes,        Addresses,       Decisions,
-      PairRanks};
+      Processes,        Decisions,       PairRanks};
   if (arguments.size() == 2 && arguments[0] == "--section") {
     kSections.at(std::stoul(arguments[1]))();
     return 0;

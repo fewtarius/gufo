@@ -97,8 +97,11 @@ inline constexpr std::array<std::string_view, 11> kSupportedGpuArchitectures{
     return result;
   };
   const auto wanted = lower(pci_id);
+  // A substring match: the uevent line carries the id as-is, but a caller's
+  // id may carry a prefix ("pci:1002:1586:00"). The Rust reader
+  // (machine_inventory/src/arch.rs) matches the same way.
   for (const auto& entry : kEntries) {
-    if (entry.pci_id == wanted)
+    if (std::string_view(wanted).find(entry.pci_id) != std::string_view::npos)
       return entry.architecture;
   }
   return {};

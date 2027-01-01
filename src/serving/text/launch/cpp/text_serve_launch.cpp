@@ -27,7 +27,8 @@
 #include "src/serving/launch/serve_host/cpp/serve_host.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
 #include "src/serving/launch/serve_process.hpp"
-#include "src/serving/text/inference_backend.hpp"
+#include "src/serving/text/model/cpp/text_defaults.hpp"
+#include "src/serving/text/model/cpp/text_model.hpp"
 #include "src/serving/text/sampling_request.hpp"
 #include "src/serving/text/speculative_settings.hpp"
 #if defined(GUFO_HAS_TP2)
@@ -101,9 +102,7 @@ private:
   bool Load(const ext::ParsedOptions& provider_options, std::string* text);
   bool Pair();
   void SetDefaults(const GufoTextReasoning& reasoning);
-  [[nodiscard]] InferenceBackend& backend() {
-    return *context_.services().backend;
-  }
+  [[nodiscard]] TextModel& backend() { return *context_.services().backend; }
 
   ServeLaunchContext& context_;
   const TextServeConfig& config_;
@@ -177,22 +176,6 @@ GufoTextHost TextLaunch::host() {
           return !DefaultMtpModelPathForFile("mtp", self.config_.model, "")
                       .empty();
         });
-      },
-      .split_tp_address = [](void* context, GufoServeBytes address,
-                             GufoServeWriteFn write_host, void* write_ctx,
-                             std::uint16_t* port) noexcept -> bool {
-#if defined(GUFO_HAS_TP2)
-        return Call<TextLaunch>(context, false, [&](TextLaunch&) {
-          std::string host;
-          if (!SplitTpAddress(std::string(ServeText(address)), &host, port))
-            return false;
-          const auto bytes = ServeBytes(host);
-          write_host(write_ctx, bytes.data, bytes.len);
-          return true;
-        });
-#else
-        return false;
-#endif
       },
       .set_drafter =
           [](void* context, GufoTextDrafter drafter, bool off,
@@ -282,7 +265,7 @@ bool TextLaunch::Load(const ext::ParsedOptions& provider_options,
                       std::string* text) {
   using std::chrono::milliseconds;
   auto& backend = context_.services().backend;
-  backend = std::make_shared<InferenceBackend>();
+  backend = std::make_shared<TextModel>();
 #if defined(GUFO_HAS_TP2)
   backend->set_tp_pair(tp_pair_);
 #endif
@@ -363,10 +346,9 @@ void TextLaunch::SetDefaults(const GufoTextReasoning& reasoning) {
   const auto output = backend().initial_output_state(request);
   std::ostringstream line;
   line << "event=defaults thinking="
-       << (output == TextGenerationBackend::InitialOutputState::kReasoning
-               ? "on"
-           : TextGenerationBackend::IsContent(output) ? "off"
-                                                      : "auto")
+       << (output == ext::InitialOutputState::kReasoning ? "on"
+           : IsContent(output)                           ? "off"
+                                                         : "auto")
        << " temperature=" << sampling.temperature << " top_k=" << sampling.top_k
        << " top_p=" << sampling.top_p << " min_p=" << sampling.min_p
        << " min_keep=" << sampling.min_keep << " seed=" << sampling.seed
@@ -423,7 +405,6 @@ std::optional<ServeResult> TextLaunch::Run() {
       .draft_tokens_given = config_.draft_tokens_given,
       .min_draft_tokens_given = config_.min_draft_tokens_given,
       .draft_policy_given = config_.draft_policy_given,
-      .lora_given = config_.lora.Requested() || config_.lora.init_without_apply,
 #if defined(GUFO_HAS_TP2)
       .tp_supported = true,
 #else

@@ -155,6 +155,16 @@ if(TARGET inkling2_kv_q8_test)
   target_include_directories(inkling2_kv_q8_test PRIVATE ${PROJECT_SOURCE_DIR})
 endif()
 
+if(BUILD_TESTING)
+  # Every load-time buffer is counted by the announced memory need.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME inkling2.uncounted_allocations
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py
+      ${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json)
+  set_tests_properties(inkling2.uncounted_allocations PROPERTIES
+    LABELS "cpu;repository;inkling2" TIMEOUT 30)
+endif()
 if(TARGET inkling2_probe_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
   set_tests_properties(inkling2.probe PROPERTIES LABELS "cpu;inkling2")

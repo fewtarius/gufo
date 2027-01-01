@@ -11,7 +11,7 @@ use crate::work::{Codec, DecodeOptions, Limits, Member, Stop, Task, Turn, VideoI
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -162,21 +162,36 @@ fn a_deleted_running_job_keeps_its_id_until_its_files_are_gone() {
 #[test]
 fn the_queue_is_bounded_and_ends_with_the_store() {
     let jobs = Jobs::new(1);
-    let (work, started, finish) = held();
-    jobs.create("a", work).unwrap();
+    let (start, started) = mpsc::channel();
+    let start = Mutex::new(start);
+    // Ends once the worker was told to stop.
+    let work = move |run: &Running<'_>| {
+        start.lock().unwrap().send(()).unwrap();
+        let start = Instant::now();
+        while !run.cancelled() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        Ok(())
+    };
+    jobs.create("a", Box::new(work)).unwrap();
     started.recv().unwrap();
-    jobs.create("b", Box::new(|_| panic!("a queued job never runs"))).unwrap();
+    // The worker's end would hide a panic.
+    let queued_ran = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&queued_ran);
+    let work = move |_: &Running<'_>| {
+        ran.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    jobs.create("b", Box::new(work)).unwrap();
     assert_eq!(jobs.create("c", Box::new(|_| Ok(()))), Err(Refusal::QueueFull));
     assert_eq!(jobs.store.counts(), (1, 1));
     assert_eq!(jobs.root.names(), ["a", "b"]);
     let a = jobs.store.get(b"a").unwrap();
     let Jobs { store, root: _root, .. } = jobs;
-    let stopping = std::thread::spawn(move || drop(store));
-    // The worker is told to stop before the running job ends.
-    std::thread::sleep(Duration::from_millis(20));
-    finish.send(()).unwrap();
-    stopping.join().unwrap();
+    drop(store);
     assert_eq!(a.record().status, Status::Cancelled);
+    assert!(!queued_ran.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -241,6 +256,10 @@ fn a_start_removes_only_what_a_store_marked() {
     let host = Clock { now: Arc::default(), lines: Arc::default() };
     drop(Store::new(host, root.0.clone(), 1, 1).unwrap());
     assert_eq!(root.names(), ["other"]);
+}
+
+fn raised() -> Stop {
+    Stop::Raised { reason: b"thrown".to_vec(), is_invalid: false }
 }
 
 /// A task without a store.
@@ -357,7 +376,7 @@ impl FrameRunner for FakeFrames {
         std::mem::swap(&mut self.current, &mut self.previous);
     }
     fn prepare(&mut self, _: i32, _: i32) -> Result<(), Stop> {
-        if self.raise { Err(Stop::Raised) } else { Ok(()) }
+        if self.raise { Err(raised()) } else { Ok(()) }
     }
     fn upscale(&mut self, factor: i32) -> Result<Frame<'_>, Stop> {
         self.made = vec![self.current.repeat((factor * factor) as usize)];
@@ -451,13 +470,13 @@ fn an_upscale_ends_early_without_keeping_the_runner() {
     assert_eq!(upscale(&task, &codec, &mut FakeFrames::default()), fail("the job was cancelled"));
     let mut raising = FakeFrames { raise: true, ..FakeFrames::default() };
     let task = FakeTask::new();
-    assert_eq!(upscale(&task, &codec, &mut raising), Err(Stop::Raised));
+    assert_eq!(upscale(&task, &codec, &mut raising), Err(raised()));
     assert_eq!(*task.code.borrow(), "");
 }
 
 #[test]
 fn only_a_refused_video_is_the_clients_fault() {
-    for (decoded, code) in [(fail("no video"), "invalid_input"), (Err(Stop::Raised), "")] {
+    for (decoded, code) in [(fail("no video"), "invalid_input"), (Err(raised()), "")] {
         let task = FakeTask::new();
         let codec = FakeCodec { frames: 1, decoded: decoded.clone() };
         assert_eq!(upscale(&task, &codec, &mut FakeFrames::default()), decoded);
@@ -476,8 +495,9 @@ impl AudioRunner for FakeAudio {
         self.frames.push([0; 4]);
         Ok(self.frames.last_mut().unwrap())
     }
-    fn end_video(&mut self, _: f64, frames: usize) {
+    fn end_video(&mut self, _: f64, frames: usize) -> Result<(), Stop> {
         self.frames.truncate(frames);
+        Ok(())
     }
     fn set_duration(&mut self, seconds: f64) -> Result<(), Stop> {
         self.seconds = Some(seconds);
@@ -485,9 +505,15 @@ impl AudioRunner for FakeAudio {
     }
     fn generate(&mut self) -> Result<AudioResult<'_>, Stop> {
         let samples = Samples { data: &self.samples, sample_rate: 0, channels: 0 };
-        Ok(AudioResult { samples, score: b"", score_format: b"", truncated: false, seed: Some(3) })
+        Ok(AudioResult {
+            samples,
+            score: b"",
+            score_format: b"",
+            truncated: false,
+            seed: Some(3),
+            telemetry: b"",
+        })
     }
-    fn set_telemetry(&mut self) {}
 }
 
 const AUDIO: AudioJob = AudioJob {
@@ -543,11 +569,11 @@ struct FakePrograms {
 }
 
 impl Programs for FakePrograms {
-    fn ffmpeg(&self, _: &[&[u8]]) -> Result<i32, Vec<u8>> {
+    fn ffmpeg(&self, _: &[&[u8]]) -> Result<i32, Stop> {
         fs::write(&self.raw, vec![0; self.frames * 4]).unwrap();
         Ok(0)
     }
-    fn ffprobe(&self, _: &[&[u8]]) -> Result<Vec<u8>, Vec<u8>> {
+    fn ffprobe(&self, _: &[&[u8]]) -> Result<Vec<u8>, Stop> {
         Ok(self.probe.into())
     }
 }
@@ -562,7 +588,7 @@ fn a_decode_is_bounded_by_what_came_out() {
     let decode = |probe, frames| {
         let programs = FakePrograms { probe, raw: raw.clone(), frames };
         ffmpeg::decode(&programs, Path::new("in"), &options, &raw)
-            .map_err(|reason| String::from_utf8(reason).unwrap())
+            .map_err(|stop| String::from_utf8(stop.into_reason()).unwrap())
     };
     let info = VideoInfo { width: 1, height: 1, fps: 25.0, frames: 3, has_audio: true };
     assert_eq!(decode(probe, 3), Ok(info));

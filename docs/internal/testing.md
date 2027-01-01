@@ -41,6 +41,9 @@ nix develop -c env ASAN_OPTIONS=detect_stack_use_after_return=1 \
   ctest --preset cpu-sanitizer -R '^<test>(\.|$)' --output-on-failure
 ```
 
+To feed damaged input to the readers of requests and files, see
+[fuzzing](fuzzing.md). That is a manual tool, not part of CI.
+
 Preset definitions, build options and repository mechanics are in
 [development](development.md). Formatting and the Python
 documentation/dependency checks run on the editing host without building Gufo;
@@ -58,8 +61,8 @@ External-model tests find weights with `gufo::testing::ModelPath`
 model's `extension.json`. A test's own variable, such as
 `QWEN3_TTS_BASE_MODEL`, names a path outside the store and wins; a variable
 that names nothing fails the test rather than skipping it. Generated
-reference artifacts (`QWEN3_ASR_ARTIFACTS`, `QWEN3_TTS_ARTIFACTS`) are not in
-the store and still need their variables.
+reference artifacts (`QWEN3_TTS_ARTIFACTS`) are not in the store and still need
+their variable.
 
 ```sh
 GUFO_MODELS_DIR=/var/lib/gufo/models \
@@ -125,18 +128,17 @@ values. Numeric code whose exact bits matter records the oracle's outputs in
 a fixture before the oracle goes. Name in the pull request what covers each
 deleted assertion.
 
-`png_test` checks expected RGB and RGBA bytes across color types, sample
-depths, transparency, Adam7 interlacing, filters and EXIF orientations, and
-encoder round trips. Its RGBA gamma, sBIT and chunk-precedence values were
-recorded from libpng 1.6.59's simplified API (`png_image_begin_read_from_memory`
-and `png_image_finish_read` with `PNG_FORMAT_RGBA`, from
-`nix shell nixpkgs#libpng`); re-record them the same way after changing the
-RGBA conversion.
-It fixes the PNG port's intentional framing behavior: missing Adler trailers
-and unknown non-letter chunks are accepted; bad IEND CRCs, nonempty IEND and
-stray IDAT after text are rejected. APNG metadata is ignored while decoding
-the default image. The test writes its own fixtures with stored deflate
-blocks; no frozen decoder remains.
+The Rust tests of `src/formats/png` check expected RGB and RGBA bytes across
+color types, sample depths, transparency, Adam7 interlacing and filters. Their
+RGBA gamma, sBIT and chunk-precedence values were recorded from libpng 1.6.59's
+simplified API (`png_image_begin_read_from_memory` and
+`png_image_finish_read` with `PNG_FORMAT_RGBA`, from `nix shell nixpkgs#libpng`);
+re-record them the same way after changing the RGBA conversion. They fix the
+decoder's intentional framing behavior: missing Adler trailers and unknown
+non-letter chunks are accepted; bad IEND CRCs, nonempty IEND and stray IDAT
+after text are rejected; APNG metadata is ignored. CTest runs them as
+`png_formats_test`. `png_test` checks the C++ functions around the crate: size,
+row and channel order, EXIF orientation, limits, exceptions and the encoder.
 
 `jpeg_decode_test` decodes the JPEG fixtures in `tests/fixtures/jpeg`, which
 libjpeg-turbo wrote once: gray, YCbCr from 4:4:4 to 4:1:0, RGB, CMYK and YCCK,
@@ -183,7 +185,9 @@ once and one byte at a time. They fix each intentional difference of
 the port: strict request-line whitespace, token methods, valid UTF-8 targets,
 no control bytes in targets or values, a 100-field limit, bare LF line ends
 and one leading empty line. Rust tests also check query parameters, header
-lists and caller errors. `http_server_test` checks parsing over a socket.
+lists and caller errors. `http_server_test` checks parsing over a socket, and
+`http_connection_test`, in Rust, which connections stay open, close and count
+toward the limit.
 
 The Rust unit tests of `src/protocol/http/src/multipart.rs` check the RFC rules
 of forms, their limits and messages, and that the forms captured from curl,
@@ -291,12 +295,12 @@ keywords, a few languages and rejections, and the C ABI.
 chosen image URLs, rejects chosen schemas and logs every call. Chat
 Completions, Responses and Messages bodies with every field the decoder reads,
 and one rejection per kind (parse errors, models, messages, images, tools,
-tool choices, reasoning, limits, sampling, stop and format fields, and the
-compatibility check), must give the expected request or rejection (status,
+tool choices, reasoning, limits, sampling, stop and format fields, and
+unsupported options), must give the expected request or rejection (status,
 code and message) and log, under three server settings. A rejected fragment
 leaves its request unchanged, where the 0.35.0 C++ decoders, retired after
 the port shipped in v0.37.0, filled part of it. It runs in the CPU suite; the
-crate's Rust tests cover the check order, the body view the C++ helpers get,
+crate's Rust tests cover the check order, the options each endpoint refuses,
 the C ABI and, under a failing allocator, `NO_MEMORY` instead of an abort for
 copies of large values.
 
@@ -371,7 +375,7 @@ every backend. Both tests record and compare through
 
 `vision_scenario_test` pins what the image service
 (`src/serving/vision/image_service`) and the image and video launches do
-through the C++ API their callers use: request bounds, capabilities, adapters,
+through the routes and the launch their callers use: request bounds, capabilities, adapters,
 seeds, pixels, log lines, the order of overlapping and cancelled requests, the
 answers of both image APIs from a running server, and the log, error lines and
 exit status of each launch, with fake runners and providers.
@@ -381,21 +385,23 @@ checks the one it has; record it as for `embed_scenario_test`. The crates' Rust
 tests cover edge values, compositing, launch order, overlapping and cancelled
 requests, and the log's number formats.
 
-`media_scenario_test` pins what the media job service
-(`src/serving/media/media_service`) and its launches do through the C++ API
-their callers use: job states, chosen IDs, cancellation, expiry and shutdown
-with a job running; the files, metadata and errors of music, frame and 3D jobs;
-the FFmpeg arguments and failures; an FFmpeg that hangs, for a job that waits, is
-deleted or is running at shutdown, and for a cancelled encode or audio change;
-the counts and job answers of a running server; and the log, error lines and
-exit status of each launch. Runners are fakes, and the test runs itself in place
-of `ffmpeg` and `ffprobe`.
-`tests/serving/media/media_scenarios.golden` was recorded from the C++ code the
-crate replaced; after an intended change, record it with `--record` and list the
-changed lines in the pull request. `media_video_test` runs the real programs.
+The Rust tests of the media job service
+(`src/serving/media/media_service/src/scenarios.rs`) pin job states, chosen IDs,
+cancellation, expiry and shutdown with a job running; the files, metadata and
+errors of music, frame and 3D jobs; and the FFmpeg arguments and failures.
+`media_scenario_test` pins what its C++ side does: the job root, what a runner
+declares, each call of a runner, the programs a job starts; an FFmpeg that
+hangs, for a job that waits, is deleted or is running at shutdown; the counts
+and job answers of a running server; and the log, error lines and exit status of
+each launch. Runners are fakes, and the test runs itself in place of `ffmpeg`
+and `ffprobe`. `tests/serving/media/media_jobs.golden` was recorded from the C++ code the crate
+replaced. `tests/serving/media/media_scenarios.golden` holds lines of both: those
+of scenarios added since come from the Rust service. After an intended change,
+record it with `--record` and list the changed lines in the pull request. `media_video_test` runs the real
+programs.
 
 `text_generation_scheduler_scenario_test` records what the text scheduler
-(`src/serving/text/text_generation_scheduler`) does in scripted situations: the
+(`src/serving/text/scheduler`) does in scripted situations: the
 order of prefill passes and decode steps, refusals, results, times and metrics,
 with a fake runner and a clock the test moves.
 `tests/serving/text/text_generation_scheduler_scenarios.golden` holds today's
@@ -404,8 +410,8 @@ behavior, not a contract. After an intended change, run the test with
 Windows, where the clock cannot be replaced.
 
 `audio_scenario_test` pins what the transcription and speech services
-(`src/serving/audio`) and their launches do through the C++ API their callers
-use: names, voices, limits, error texts and metrics, the order of overlapping,
+(`src/serving/audio`) and their launches do, through the C++ classes of
+`tests/support/audio_services.hpp`: names, voices, limits, error texts and metrics, the order of overlapping,
 waiting and cancelled requests, the answers of `/v1/audio/*` from a running
 server with slow and leaving clients, a stop with streams open, and the log,
 error lines and exit status of each launch, with fake runners and providers.
@@ -487,7 +493,7 @@ it runs in the CPU suite. Rust tests cover the decoder
 (`src/serving/vision/video_jobs`) with a fixed clock, IDs and runner
 outcomes: admission, lifecycle, runner outcomes, cancellation, expiry,
 recovery, storage faults and the clock. It asks over the HTTP routes, with the
-C++ model host behind them. Every status, error, job and stored file goes
+C++ model behind them. Every status, error, job and stored file goes
 into a transcript, which must equal the one in
 `tests/serving/vision/video_jobs_expected.inc`. The transcripts match those of
 the frozen C++ service the Rust one replaced, before it was retired. A completed job the C++ service stored,
@@ -514,8 +520,9 @@ flip, both checksum paths against a bitwise definition, the callbacks and the
 C ABI. `cache_disk_test` checks the store around it.
 
 The hosted Rust check uses Cargo's default test profile, with overflow checks
-and debug assertions enabled. The Windows job builds the Rust library and C++
-callers but does not run `cargo test`. A workspace registration check runs in
+and debug assertions enabled. The Windows job also runs `cargo test`, after
+CTest. `gufo_add_cargo_test` runs the tests of one Rust module under CTest, for
+those that replaced a C++ or Python test; the build compiles them. A workspace registration check runs in
 the Rust gate; it verifies every component manifest, linkage through the static
 library, direct `extern crate` declarations and CMake header directories.
 
@@ -597,9 +604,10 @@ for cancellation, thinking controls and disk restart.
 The dev shell carries the IRON toolchain (`.#iron`: mlir-aie and Peano) and
 sets `GUFO_IRON_PYTHON`. CMake then compiles the in-tree NPU designs
 (`src/platform/npu/kernels`, `src/families/qwen/npu/kernels`,
-`cmake/GufoNpuDesigns.cmake`) and adds
-`npu_device_test`, which runs `npu::Q8Gemm` against a double reference. It
-exits as skipped without an NPU. `gufo diagnose --section npu` reports the
+`src/models/qwen3_asr/npu/kernels`, `cmake/GufoNpuDesigns.cmake`) and adds
+the tests labelled `npu`, such as `npu_device_test`, which runs `npu::Q8Gemm`
+against a double reference. They exit as skipped without an NPU; the
+[NPU notes](npu.md#testing) list them. `gufo diagnose --section npu` reports the
 accel node, driver, firmware and whether XRT opens the device.
 
 ```sh

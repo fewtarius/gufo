@@ -11,15 +11,9 @@
 #include <string_view>
 #include <type_traits>
 
-namespace gufo::server {
+#include "gufo/ext/registry.hpp"
 
-class DecisionService;
-class EmbeddingService;
-class ImageService;
-class AsrService;
-class MediaService;
-class VideoJobService;
-class RerankService;
+namespace gufo::server {
 
 inline GufoHttpSliceView Slice(std::string_view text) {
   return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
@@ -55,16 +49,13 @@ int Ask(GufoHttpBytesSink error, void* out, const F& body) noexcept {
 /// The check a runner gets. A copy it keeps stays valid after the request.
 std::function<bool()> Cancellation(GufoApiCancel cancel);
 
-/// A model's Rust service and the calls of its runner, for the Rust routes.
-/// The service must outlive them.
-GufoApiModelRunner EmbeddingHost(const EmbeddingService& service);
-GufoApiModelRunner RerankHost(const RerankService& service);
-GufoApiDecisionRunner DecisionHost(const DecisionService& service);
-GufoApiImageRunner ImageHost(const ImageService& service);
-GufoApiMediaRunner MediaHost(MediaService& service);
-GufoApiVideoRunner VideoHost(VideoJobService& service);
-/// The models behind /v1/realtime; the service must outlive them.
-GufoApiSocketModels SocketModelsHost(AsrService& service);
+/// The calls of a model for the Rust routes, without its Rust service, which
+/// the caller adds. The runner and `backend` must outlive them.
+GufoApiModelRunner EmbeddingHost(ext::EmbeddingRunner* runner,
+                                 std::string_view backend);
+GufoApiModelRunner RerankHost(ext::RerankRunner* runner,
+                              std::string_view backend);
+GufoApiDecisionRunner DecisionHost(ext::DecisionRunner* runner);
 /// What a request without options gets.
 GufoEmbeddingOptions EmbeddingDefaults();
 

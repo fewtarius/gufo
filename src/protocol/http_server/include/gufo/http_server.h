@@ -9,7 +9,6 @@ extern "C" {
 #endif
 
 typedef struct GufoHttpServer GufoHttpServer;
-typedef struct GufoHttpCancel GufoHttpCancel;
 typedef struct GufoWsSession GufoWsSession;
 typedef struct GufoLoadingResponder GufoLoadingResponder;
 
@@ -51,15 +50,6 @@ void gufo_http_server_stop(GufoHttpServer* server);
 
 /* Frees the server handle. Calls stop if not already stopped. */
 void gufo_http_server_free(GufoHttpServer* server);
-
-/* Returns 1 if the client has disconnected or the request was cancelled. */
-int gufo_http_cancel_is_cancelled(const GufoHttpCancel* cancel);
-/* Keep a cancellation flag beyond the handler call. Null is a no-op. */
-const GufoHttpCancel* gufo_http_cancel_retain(const GufoHttpCancel* cancel);
-void gufo_http_cancel_release(const GufoHttpCancel* cancel);
-
-/* Whether the session has ended or its client has left. */
-int gufo_ws_session_is_closed(const GufoWsSession* session);
 
 /* LoadingResponder: best-effort 503 responder while a model loads.
    Returns NULL if port <= 0 or the address cannot be bound. */

@@ -24,7 +24,6 @@ pub trait TextHost {
     fn open_trace(&self) -> Result<(), Vec<u8>>;
     fn sampling_valid(&self) -> bool;
     fn has_own_mtp(&self) -> bool;
-    fn split_tp_address(&self, address: &[u8]) -> Option<(Vec<u8>, u16)>;
     fn set_drafter(&self, draft: &Draft<'_>);
     fn start_loading(&self);
     fn stop_loading(&self);
@@ -94,10 +93,7 @@ pub fn launch(
         draft.model_path = options.model;
     }
     let tp = &options.tp;
-    tp.check(options.lora_given, options.host, options.port, |address| {
-        text.split_tp_address(address)
-    })
-    .map_err(|error| usage(&[error.as_bytes()]))?;
+    tp.check(options.host, options.port).map_err(|error| usage(&[error.as_bytes()]))?;
     if check_only {
         return Err(Exit::CHECKED);
     }
@@ -123,8 +119,7 @@ pub fn launch(
     text.stop_loading();
     let runner_name = match opened {
         Ok(name) => name,
-        Err(OpenFailure::Threw(_)) => return Err(Exit::RETHROW),
-        Err(OpenFailure::Refused(reason)) => {
+        Err(OpenFailure::Refused(reason) | OpenFailure::Threw(reason)) => {
             host.print_error(
                 &[b"Error loading model '", options.model, b"': ", &reason[..]].concat(),
             );
@@ -143,6 +138,7 @@ pub fn launch(
     if tp.is_worker() {
         let details = [b"model=", &runner_name[..], sizes(" tp_rank=1").as_bytes()].concat();
         host.load_completed(&details, loaded.uses_hip);
+        gufo_peers::set_state(gufo_peers::State::Ready);
         text.run_worker();
         return Err(Exit::RETHROW);
     }

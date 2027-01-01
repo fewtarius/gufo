@@ -7,6 +7,7 @@ use crate::host::{Host, HostFailed, LogLevel};
 use crate::model::{self, Output};
 use crate::snapshot::{self, FIRST_FRAME_FILE, LAST_FRAME_FILE, Snapshot, Status};
 use crate::storage;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub enum Refusal {
     QueueFull,
     NotFound,
     NotReady,
+    /// The model cannot follow the references.
+    References,
     IoError,
     /// The host failed (its clock); nothing changed.
     Internal,
@@ -51,9 +54,11 @@ fn host_failed(_: HostFailed) -> Refused {
 /// A job to admit.
 pub struct Request<'a, P> {
     pub output: Output,
-    /// Uploaded keyframe bytes; empty when there is none.
-    pub first_frame: &'a [u8],
-    pub last_frame: &'a [u8],
+    /// The bytes of the uploaded first and last frames; empty when there is
+    /// none.
+    pub frames: (&'a [u8], &'a [u8]),
+    /// The bytes of the uploaded references, in order.
+    pub references: &'a [Cow<'a, [u8]>],
     /// The host's own checks passed: a prompt without NUL bytes, parameters
     /// the provider accepts.
     pub accepted: bool,
@@ -82,6 +87,8 @@ pub(crate) struct Job<P> {
     /// Staged keyframes inside `directory`, removed with it.
     pub first_frame_path: Option<PathBuf>,
     pub last_frame_path: Option<PathBuf>,
+    /// Staged references, in order, beside the keyframes.
+    pub reference_paths: Vec<PathBuf>,
     pub content_path: PathBuf,
     pub media_type: &'static str,
     /// The prompt and parameters until the worker takes them.
@@ -111,9 +118,95 @@ pub(crate) struct Shared<H: Host> {
     /// change, so `/health` and `/ready` read them without the lock (#2291).
     pub queued: AtomicUsize,
     pub running: AtomicUsize,
+    /// What a reader can see: both counts after each store.
+    #[cfg(test)]
+    pub seen_counts: Mutex<Vec<(usize, usize)>>,
+    /// What a reader can see while a job is saved, with the status saved.
+    #[cfg(test)]
+    pub saving_counts: Mutex<Vec<(crate::snapshot::Status, (usize, usize))>>,
+}
+
+/// The end of the running job. The job counts as running until this is
+/// dropped, so a reader without the lock sees it end only once it is saved,
+/// and also when saving it fails or panics.
+pub(crate) struct Ending<'a, H: Host> {
+    shared: &'a Shared<H>,
+    pub state: &'a mut State<H::Payload>,
+}
+
+impl<H: Host> Drop for Ending<'_, H> {
+    fn drop(&mut self) {
+        self.state.active = None;
+        self.shared.publish_counts(self.state);
+    }
+}
+
+/// References in the directory of a job that is not admitted yet, which goes
+/// with this value unless `keep` ends it.
+struct Staged {
+    directory: PathBuf,
+    paths: Vec<PathBuf>,
+    sha256: Vec<String>,
+}
+
+impl Staged {
+    fn new(directory: &Path, references: &[Cow<'_, [u8]>]) -> Result<Self, Refused> {
+        let mut staged =
+            Self { directory: directory.to_owned(), paths: Vec::new(), sha256: Vec::new() };
+        for (index, bytes) in references.iter().enumerate() {
+            let name = snapshot::reference_file(index);
+            let Some((path, sha256)) = storage::stage_upload(directory, &name, bytes) else {
+                return refused(Refusal::IoError, "cannot stage the references");
+            };
+            staged.paths.push(path);
+            staged.sha256.push(sha256);
+        }
+        Ok(staged)
+    }
+
+    /// Leaves the files to the job.
+    fn keep(mut self) -> Vec<PathBuf> {
+        self.directory = PathBuf::new();
+        std::mem::take(&mut self.paths)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.directory.as_os_str().is_empty() {
+            crate::os::remove_all(&self.directory);
+        }
+    }
 }
 
 impl<H: Host> Shared<H> {
+    /// Whether the queue has room for the new job `id`.
+    fn admits(&self, state: &State<H::Payload>, id: &str) -> Result<(), Refused> {
+        if state.queue.len() >= self.queue_capacity {
+            return refused(Refusal::QueueFull, "MiniMax H3 video queue is full");
+        }
+        if state.jobs.contains_key(id) {
+            return refused(Refusal::Invalid, "duplicate video job ID");
+        }
+        Ok(())
+    }
+
+    /// The same after a sweep, with nothing at the job's `directory` yet.
+    fn admissible(
+        &self,
+        state: &mut MutexGuard<'_, State<H::Payload>>,
+        id: &str,
+        directory: &Path,
+    ) -> Result<(), Refused> {
+        self.sweep(state)?;
+        self.admits(state, id)?;
+        match crate::os::exists(directory) {
+            Err(_) => refused(Refusal::IoError, "cannot inspect video job destination"),
+            Ok(true) => refused(Refusal::Invalid, "video job destination already exists"),
+            Ok(false) => Ok(()),
+        }
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, State<H::Payload>> {
         // A panic while holding it leaves the state as consistent as the
         // C++ service left it after an exception.
@@ -121,13 +214,34 @@ impl<H: Host> Shared<H> {
     }
 
     /// Publishes the queue length and whether a job runs. Callers hold the
-    /// lock and call it after changing either.
+    /// lock and call it after changing either. A starting job is running
+    /// before it leaves the queue, so a reader never sees it in neither count.
     pub fn publish_counts(&self, state: &State<H::Payload>) {
-        self.queued.store(state.queue.len(), Ordering::Release);
         self.running.store(usize::from(state.active.is_some()), Ordering::Release);
+        #[cfg(test)]
+        self.record_counts();
+        self.queued.store(state.queue.len(), Ordering::Release);
+        #[cfg(test)]
+        self.record_counts();
+    }
+
+    /// Ends the running job: the caller saves it while it holds the result.
+    pub fn ending<'a>(&'a self, state: &'a mut State<H::Payload>) -> Ending<'a, H> {
+        Ending { shared: self, state }
+    }
+
+    #[cfg(test)]
+    fn record_counts(&self) {
+        let counts = (self.queued.load(Ordering::Acquire), self.running.load(Ordering::Acquire));
+        self.seen_counts.lock().unwrap().push(counts);
     }
 
     pub fn persist(&self, snapshot: &Snapshot) -> Result<(), String> {
+        #[cfg(test)]
+        self.saving_counts.lock().unwrap().push((
+            snapshot.status,
+            (self.queued.load(Ordering::Acquire), self.running.load(Ordering::Acquire)),
+        ));
         let text = snapshot.to_json().map_err(|_| "cannot write video job metadata".to_owned())?;
         storage::write_atomic(
             &self.storage_root.join(&snapshot.id).join("job.json"),
@@ -142,11 +256,7 @@ impl<H: Host> Shared<H> {
     /// The host's time, or the system's when the host's clock failed where
     /// nothing waits for an answer: the worker finishing a job.
     pub fn now_or_system(&self) -> i64 {
-        self.host.now().unwrap_or_else(|HostFailed| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
-        })
+        self.host.now().unwrap_or_else(|HostFailed| crate::os::unix_now())
     }
 
     /// Removes the finished jobs whose artifacts expired at `now`, with
@@ -183,11 +293,8 @@ impl<H: Host> Shared<H> {
         code: &str,
         message: &str,
     ) -> bool {
-        state.active = None;
-        let Some(job) = state.jobs.get_mut(id) else {
-            self.publish_counts(state);
-            return false;
-        };
+        let ending = self.ending(state);
+        let Some(job) = ending.state.jobs.get_mut(id) else { return false };
         snapshot.status = Status::Failed;
         snapshot.completed_at = self.now_or_system();
         snapshot.expires_at = snapshot.completed_at.saturating_add(self.artifact_ttl);
@@ -196,9 +303,6 @@ impl<H: Host> Shared<H> {
         let _ = self.persist(&snapshot);
         job.payload = None;
         job.snapshot = snapshot;
-        // Published after the snapshot is final, so a reader that sees the
-        // job no longer running sees its outcome too.
-        self.publish_counts(state);
         true
     }
 
@@ -274,6 +378,7 @@ impl<H: Host> Shared<H> {
             directory: directory.to_path_buf(),
             first_frame_path: None,
             last_frame_path: None,
+            reference_paths: Vec::new(),
             content_path,
             media_type,
             payload: None,
@@ -295,9 +400,12 @@ pub(crate) fn content_of(directory: &Path, output_format: &str) -> (PathBuf, &'s
 }
 
 pub struct Service<H: Host> {
-    shared: Arc<Shared<H>>,
+    pub(crate) shared: Arc<Shared<H>>,
     worker: Option<JoinHandle<()>>,
 }
+
+/// Options no service can have.
+pub(crate) const INVALID: &str = "invalid MiniMax H3 video job configuration";
 
 impl<H: Host> Service<H> {
     /// Creates the storage directory, recovers the completed jobs in it and
@@ -307,7 +415,7 @@ impl<H: Host> Service<H> {
             || options.queue_capacity == 0
             || options.artifact_ttl <= 0
         {
-            return Err("invalid MiniMax H3 video job configuration".to_owned());
+            return Err(INVALID.to_owned());
         }
         crate::os::create_directories(&options.storage_root).map_err(|error| {
             format!("cannot create video job storage: {}", storage::message(&error))
@@ -329,6 +437,10 @@ impl<H: Host> Service<H> {
             wake: Condvar::new(),
             queued: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
+            #[cfg(test)]
+            seen_counts: Mutex::default(),
+            #[cfg(test)]
+            saving_counts: Mutex::default(),
         });
         shared.recover(&mut shared.lock())?;
         let runner = Arc::clone(&shared);
@@ -352,7 +464,11 @@ impl<H: Host> Service<H> {
     /// health poll never waits on a sweep or a persist (#2291). A deleted
     /// job still counts as running until the worker is done with it.
     pub fn counts(&self) -> (usize, usize) {
-        (self.shared.queued.load(Ordering::Acquire), self.shared.running.load(Ordering::Acquire))
+        // The queue first, the reverse of `publish_counts`: a queue the job has
+        // left was published after the job was running. Read the other way
+        // round, a job that starts in between is in neither count.
+        let queued = self.shared.queued.load(Ordering::Acquire);
+        (queued, self.shared.running.load(Ordering::Acquire))
     }
 
     /// Admits a job: checks it, stages its keyframes in a new job
@@ -360,7 +476,8 @@ impl<H: Host> Service<H> {
     /// dropped at once.
     pub fn create(&self, request: Request<'_, H::Payload>) -> Result<Snapshot, Refused> {
         let shared = &self.shared;
-        let Request { output, first_frame, last_frame, accepted, payload } = request;
+        let Request { mut output, frames, references, accepted, mut payload } = request;
+        let (first_frame, last_frame) = frames;
         let invalid = || refused(Refusal::Invalid, "invalid MiniMax H3 video job request");
         if !accepted
             || !model::is_h3_model(&output.model)
@@ -368,7 +485,13 @@ impl<H: Host> Service<H> {
         {
             return invalid();
         }
-        let frames = shared.host.duration_frames(&output.seconds).map_err(host_failed)?;
+        // The references may give the length, once they are staged.
+        let follows_sound = output.seconds.is_empty() && !references.is_empty();
+        let frames = if follows_sound {
+            Some(output.parameters.frames)
+        } else {
+            shared.host.duration_frames(&output.seconds).map_err(host_failed)?
+        };
         if !model::matches_output_contract(&output, frames) {
             return invalid();
         }
@@ -380,23 +503,31 @@ impl<H: Host> Service<H> {
         let id = String::from_utf8_lossy(&id).into_owned();
         let directory = shared.storage_root.join(&id);
         let preset = output.parameters.preset.clone();
+        let mut references = if references.is_empty() {
+            None
+        } else {
+            // Before the lock: the model reads the files to check them.
+            shared.admissible(&mut shared.lock(), &id, &directory)?;
+            let staged = Staged::new(&directory, references)?;
+            let reason =
+                shared.host.check_references(&mut payload, &staged.paths, &mut output.seconds);
+            if let Some(message) = reason.map_err(host_failed)? {
+                return Err(Refused { kind: Refusal::References, message });
+            }
+            if follows_sound {
+                let frames = shared.host.duration_frames(&output.seconds).map_err(host_failed)?;
+                let Some(frames) = frames else { return invalid() };
+                output.parameters.frames = frames;
+            }
+            Some(staged)
+        };
         let admitted = {
             let mut state = shared.lock();
-            shared.sweep(&mut state)?;
-            if state.queue.len() >= shared.queue_capacity {
-                return refused(Refusal::QueueFull, "MiniMax H3 video queue is full");
-            }
-            if state.jobs.contains_key(&id) {
-                return refused(Refusal::Invalid, "duplicate video job ID");
-            }
-            match crate::os::exists(&directory) {
-                Err(_) => {
-                    return refused(Refusal::IoError, "cannot inspect video job destination");
-                }
-                Ok(true) => {
-                    return refused(Refusal::Invalid, "video job destination already exists");
-                }
-                Ok(false) => {}
+            if references.is_some() {
+                shared.sweep(&mut state)?;
+                shared.admits(&state, &id)?;
+            } else {
+                shared.admissible(&mut state, &id, &directory)?;
             }
             let mut snapshot = Snapshot {
                 id: id.clone(),
@@ -412,7 +543,7 @@ impl<H: Host> Service<H> {
                 if bytes.is_empty() {
                     return Some(None);
                 }
-                let (file, hash) = storage::stage_keyframe(&directory, name, bytes)?;
+                let (file, hash) = storage::stage_upload(&directory, name, bytes)?;
                 *sha256 = hash;
                 Some(Some(file))
             };
@@ -424,10 +555,14 @@ impl<H: Host> Service<H> {
                 crate::os::remove_all(&directory);
                 return refused(Refusal::IoError, "cannot stage keyframe anchors");
             };
+            if let Some(staged) = &mut references {
+                snapshot.reference_sha256 = std::mem::take(&mut staged.sha256);
+            }
             if let Err(message) = shared.persist(&snapshot) {
                 crate::os::remove_all(&directory);
                 return Err(Refused { kind: Refusal::IoError, message });
             }
+            let reference_paths = references.take().map(Staged::keep).unwrap_or_default();
             let (content_path, media_type) = content_of(&directory, &output.output_format);
             state.jobs.insert(
                 id.clone(),
@@ -437,6 +572,7 @@ impl<H: Host> Service<H> {
                     directory,
                     first_frame_path,
                     last_frame_path,
+                    reference_paths,
                     content_path,
                     media_type,
                     payload: Some(payload),

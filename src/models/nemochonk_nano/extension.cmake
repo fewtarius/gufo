@@ -7,6 +7,8 @@ gufo_extension_target(
   NAME gufo_nemochonk_nano
   SOURCES
     nemochonk_config.cpp
+    nemochonk_lora_adapter.cpp
+    nemochonk_lora_sites.cpp
     nemochonk_weights.cpp
     nemochonk_probe.cpp
     nemochonk_extension.cpp
@@ -23,6 +25,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
+    Threads::Threads
 )
 if(TARGET gufo_nemochonk_nano)
   target_include_directories(gufo_nemochonk_nano PUBLIC
@@ -46,6 +49,17 @@ if(TARGET nemochonk_nano_probe_test)
   add_test(NAME nemochonk_nano.probe COMMAND nemochonk_nano_probe_test)
   set_tests_properties(nemochonk_nano.probe PROPERTIES
     LABELS "cpu;nemochonk-nano")
+endif()
+
+# Every load-time buffer is counted by the announced memory need.
+if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME nemochonk_nano.uncounted_allocations
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py
+      ${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json)
+  set_tests_properties(nemochonk_nano.uncounted_allocations PROPERTIES
+    LABELS "cpu;repository;nemochonk-nano" TIMEOUT 30)
 endif()
 
 # Chat template goldens, Gufo request mapping and the tool-call dialect; with
@@ -78,6 +92,7 @@ gufo_extension_target(
     nemochonk_cache_adapter.cpp
     nemochonk_coupled.cpp
     nemochonk_engine.cpp
+    nemochonk_lora.cpp
     nemochonk_provider.cpp
     nemochonk_runner.cpp
     nemochonk_speculative.cpp
@@ -89,7 +104,6 @@ gufo_extension_target(
     gufo_ext_cache
     gufo_ext_hip
     hip::host
-    roc::hipblaslt
     Threads::Threads
 )
 if(TARGET gufo_nemochonk_nano_hip)
@@ -110,7 +124,9 @@ if(TARGET gufo_nemochonk_nano_hip)
       hip/nemochonk_prefetch.hip
       hip/nemochonk_prefill.hip
       hip/nemochonk_sparse_gemv.hip
+      nemochonk_lora_kernel.hip
       vision/nemochonk_vision_encoder.hip
+      vision/nemochonk_vision_kernels.hip
   )
   target_compile_options(gufo_nemochonk_nano_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
@@ -160,6 +176,16 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
 )
 
+# GPU test of a whole prompt restored into a session that held another one:
+# the reply, its drafts included, is that of the session that ran the prompt.
+# Needs the model, so not a ctest:
+#   nemochonk_nano_restore_test --model GGUF --mtp MTP_GGUF
+gufo_extension_target(
+  NAME nemochonk_nano_restore_test
+  SOURCES tests/cache/nemochonk_restore_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip gufo_ext_runtime hip::host
+)
+
 # GPU tool: the vision path (decode, preprocessing, encoder) against the CPU
 # reference tests/oracle/nemochonk_vision_reference.py (official checkpoint,
 # mistral-common), and the encoder's speed. Needs the mmproj, so not a ctest.
@@ -189,6 +215,13 @@ if(TARGET nemochonk_nano_stream_kernels_test)
            COMMAND nemochonk_nano_stream_kernels_test)
   set_tests_properties(nemochonk_nano.stream_kernels PROPERTIES
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+  foreach(queues 1 2)
+    add_test(NAME nemochonk_nano.stream_queues_${queues}
+             COMMAND nemochonk_nano_stream_kernels_test --queues ${queues})
+    set_tests_properties(nemochonk_nano.stream_queues_${queues} PROPERTIES
+      ENVIRONMENT "GPU_MAX_HW_QUEUES=${queues}"
+      LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+  endforeach()
 endif()
 
 # GPU test: the prompt passes' GDP recurrence against the plain one, bit for
@@ -202,6 +235,32 @@ if(TARGET nemochonk_nano_recurrence_test)
   add_test(NAME nemochonk_nano.recurrence
            COMMAND nemochonk_nano_recurrence_test)
   set_tests_properties(nemochonk_nano.recurrence PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
+# GPU test: a launch whose inner waits give up reports it and leaves the next
+# launch right. Random inputs, no model.
+gufo_extension_target(
+  NAME nemochonk_nano_waits_test
+  SOURCES tests/nemochonk_waits_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_waits_test)
+  add_test(NAME nemochonk_nano.waits COMMAND nemochonk_nano_waits_test)
+  set_tests_properties(nemochonk_nano.waits PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
+# GPU test: decode products with a BF16 matrix's 12-bit copy, bit for bit.
+# Random inputs, no model.
+gufo_extension_target(
+  NAME nemochonk_nano_dense_test
+  SOURCES tests/nemochonk_dense_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_dense_test)
+  add_test(NAME nemochonk_nano.dense COMMAND nemochonk_nano_dense_test)
+  set_tests_properties(nemochonk_nano.dense PROPERTIES
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
 endif()
 
@@ -232,6 +291,22 @@ if(TARGET nemochonk_nano_activations_test)
   add_test(NAME nemochonk_nano.activations
            COMMAND nemochonk_nano_activations_test)
   set_tests_properties(nemochonk_nano.activations PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
+# GPU test: the vision encoder's kernels against FP64 loops. Random weights, no
+# model.
+gufo_extension_target(
+  NAME nemochonk_nano_vision_kernels_test
+  SOURCES tests/nemochonk_vision_kernels_test.hip
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_vision_kernels_test)
+  gufo_extension_hip_sources(nemochonk_nano_vision_kernels_test
+    SOURCES tests/nemochonk_vision_kernels_test.hip)
+  add_test(NAME nemochonk_nano.vision_kernels
+           COMMAND nemochonk_nano_vision_kernels_test)
+  set_tests_properties(nemochonk_nano.vision_kernels PROPERTIES
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
 endif()
 

@@ -100,7 +100,6 @@ pub struct GufoTextLaunch {
     pub draft_tokens_given: bool,
     pub min_draft_tokens_given: bool,
     pub draft_policy_given: bool,
-    pub lora_given: bool,
     pub tp_supported: bool,
     pub tp_world_size: u32,
     pub tp_rank: u32,
@@ -158,7 +157,6 @@ impl GufoTextLaunch {
             draft_tokens_given: self.draft_tokens_given,
             min_draft_tokens_given: self.min_draft_tokens_given,
             draft_policy_given: self.draft_policy_given,
-            lora_given: self.lora_given,
             tp: TpOptions {
                 supported: self.tp_supported,
                 world_size: self.tp_world_size,
@@ -192,13 +190,6 @@ type OpenTraceFn = unsafe extern "C" fn(
     write: GufoServeWriteFn,
     write_ctx: *mut c_void,
 ) -> bool;
-type SplitFn = unsafe extern "C" fn(
-    context: *mut c_void,
-    address: GufoServeBytes,
-    write_host: GufoServeWriteFn,
-    write_ctx: *mut c_void,
-    port: *mut u16,
-) -> bool;
 type SetDrafterFn = unsafe extern "C" fn(
     context: *mut c_void,
     drafter: GufoTextDrafter,
@@ -225,7 +216,6 @@ pub struct GufoTextHost {
     pub open_trace: Option<OpenTraceFn>,
     pub sampling_valid: Option<AskFn>,
     pub has_own_mtp: Option<AskFn>,
-    pub split_tp_address: Option<SplitFn>,
     pub set_drafter: Option<SetDrafterFn>,
     pub start_loading: Option<TellFn>,
     pub stop_loading: Option<TellFn>,
@@ -247,7 +237,6 @@ struct TextRef {
     open_trace: OpenTraceFn,
     sampling_valid: AskFn,
     has_own_mtp: AskFn,
-    split_tp_address: SplitFn,
     set_drafter: SetDrafterFn,
     start_loading: TellFn,
     stop_loading: TellFn,
@@ -278,7 +267,6 @@ impl TextRef {
             open_trace: text.open_trace?,
             sampling_valid: text.sampling_valid?,
             has_own_mtp: text.has_own_mtp?,
-            split_tp_address: text.split_tp_address?,
             set_drafter: text.set_drafter?,
             start_loading: text.start_loading?,
             stop_loading: text.stop_loading?,
@@ -341,19 +329,6 @@ impl TextHost for TextRef {
 
     fn has_own_mtp(&self) -> bool {
         self.ask(self.has_own_mtp)
-    }
-
-    fn split_tp_address(&self, address: &[u8]) -> Option<(Vec<u8>, u16)> {
-        let mut host = Vec::new();
-        let mut port = 0;
-        let write_ctx = (&raw mut host).cast();
-        let address = GufoServeBytes::new(address);
-        // SAFETY: as for `tell`, with `address`, `host` and `port` valid for
-        // the call.
-        let split = unsafe {
-            (self.split_tp_address)(self.context, address, append, write_ctx, &raw mut port)
-        };
-        split.then_some((host, port))
     }
 
     fn set_drafter(&self, draft: &Draft<'_>) {

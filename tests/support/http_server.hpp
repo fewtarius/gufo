@@ -17,8 +17,13 @@
 
 #include "src/formats/image/image.hpp"
 #include "src/serving/api/api_host.hpp"
-#include "src/serving/api/api_server.hpp"
-#include "src/serving/text/text_generation_backend.hpp"
+#include "tests/support/api_server.hpp"
+#include "tests/support/image_service.hpp"
+#include "tests/support/media_service.hpp"
+#include "tests/support/model_services.hpp"
+#include "tests/support/text/scripted_text.hpp"
+#include "tests/support/text/text_generation_backend.hpp"
+#include "tests/support/video_jobs.hpp"
 
 namespace gufo::server {
 
@@ -113,24 +118,31 @@ class HttpServer {
 public:
   HttpServer(std::string host, int port,
              std::shared_ptr<TextGenerationBackend> backend,
-             std::shared_ptr<VideoJobService> video_jobs = nullptr,
-             std::shared_ptr<TtsService> tts = nullptr,
-             std::shared_ptr<AsrService> asr = nullptr,
+             std::shared_ptr<VideoJobService> video = nullptr,
+             std::shared_ptr<AudioService> tts = nullptr,
+             std::shared_ptr<AudioService> asr = nullptr,
              HttpServerOptions options = {},
              std::shared_ptr<ImageService> images = nullptr,
              std::shared_ptr<EmbeddingService> embeddings = nullptr,
              std::shared_ptr<DecisionService> decisions = nullptr,
              std::shared_ptr<RerankService> rerank = nullptr,
              std::shared_ptr<MediaService> media = nullptr)
-      : routes_({.backend = std::move(backend),
-                 .video_jobs = std::move(video_jobs),
+      : text_(std::move(backend)),
+        embeddings_(std::move(embeddings)),
+        decisions_(std::move(decisions)),
+        rerank_(std::move(rerank)),
+        media_(std::move(media)),
+        images_(std::move(images)),
+        video_(std::move(video)),
+        routes_({.text = text_.get(),
                  .tts = std::move(tts),
                  .asr = std::move(asr),
-                 .images = std::move(images),
-                 .embeddings = std::move(embeddings),
-                 .decisions = std::move(decisions),
-                 .rerank = std::move(rerank),
-                 .media = std::move(media)},
+                 .embeddings = HostOf<GufoApiModelRunner>(embeddings_),
+                 .rerank = HostOf<GufoApiModelRunner>(rerank_),
+                 .decisions = HostOf<GufoApiDecisionRunner>(decisions_),
+                 .media = media_ ? media_->get() : nullptr,
+                 .images = images_ ? images_->get() : nullptr,
+                 .video = video_ ? video_->get() : nullptr},
                 {.max_request_body_bytes = options.max_request_body_bytes,
                  .max_connections = options.max_connections},
                 options.on_device_lost),
@@ -161,7 +173,19 @@ private:
     return config;
   }
 
+  template<class Host, class Service>
+  static Host HostOf(const std::shared_ptr<Service>& service) {
+    return service ? service->host() : Host{};
+  }
+
   // The server stops before what its routes use goes.
+  ScriptedText text_;
+  std::shared_ptr<EmbeddingService> embeddings_;
+  std::shared_ptr<DecisionService> decisions_;
+  std::shared_ptr<RerankService> rerank_;
+  std::shared_ptr<MediaService> media_;
+  std::shared_ptr<ImageService> images_;
+  std::shared_ptr<VideoJobService> video_;
   ApiHost routes_;
   ApiServer server_;
 };

@@ -74,6 +74,11 @@ public:
     return model_->AddLora(name, path);
   }
 
+  void SetLoraSchedule(const std::string& name,
+                       const ext::ImageLoraSchedule& schedule) override {
+    model_->SetLoraSchedule(name, schedule);
+  }
+
   std::vector<ext::ImageLora> ActiveLoras() const override {
     return model_->ActiveLoras();
   }

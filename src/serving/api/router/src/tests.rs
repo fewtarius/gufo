@@ -3,17 +3,13 @@
 
 use crate::app::{Api, Call, Entry, Methods, answer_call, route_of, routes};
 use crate::ffi::{
-    GUFO_API_IMAGE_OK, GUFO_API_RUN_INVALID, GUFO_API_RUN_OK, GufoApiCacheEvents, GufoApiCancel,
-    GufoApiDecisionRunner, GufoApiFloats, GufoApiHost, GufoApiImage, GufoApiImageMetrics,
-    GufoApiImageOptions, GufoApiImageRunner, GufoApiInputs, GufoApiJobs, GufoApiMediaRunner,
-    GufoApiModelFn, GufoApiModelRunner, GufoApiPixels, GufoApiReport, GufoApiRequestLog,
-    GufoApiSocketModels, GufoApiSpeechRunner, GufoApiTextRunner, GufoApiTranscriptionRunner,
-    GufoApiVideoRunner,
+    GUFO_API_RUN_INVALID, GUFO_API_RUN_OK, GufoApiCacheEvents, GufoApiCancel,
+    GufoApiDecisionRunner, GufoApiFloats, GufoApiHost, GufoApiInputs, GufoApiModelFn,
+    GufoApiModelRunner, GufoApiReport, GufoApiRequestLog,
 };
-use crate::host::{Host, Raised, view};
+use crate::host::{Host, Raised, bytes, view};
 use crate::reply::{Answer, Answered};
-use gufo_audio::clip::GufoTranscriptionRunner;
-use gufo_audio::speech::GufoSpeechRunner;
+use gufo_decision::GufoDecisionService;
 use gufo_embed::{Capability, GufoEmbedService, Prompts, Service};
 use gufo_embedding_request::GufoEmbeddingOptions;
 use gufo_ffi::testing::{OneRefusal, pause_refusal, refuse_nth};
@@ -21,8 +17,12 @@ use gufo_http_server::{
     GufoHttpBytesSink, GufoHttpServer, GufoHttpServerConfig, GufoHttpSliceView,
     gufo_http_server_port, gufo_http_server_run, gufo_http_server_stop,
 };
-use gufo_image_service::GufoImageService;
-use gufo_serve_host::ServedNames;
+use gufo_image_service::{
+    GufoImage, GufoImageAdapter, GufoImageAdapterInfo, GufoImageCancel, GufoImageHost,
+    GufoImageLoraFn, GufoImageMetrics, GufoImageModel, GufoImageOptions, GufoImagePixels,
+    GufoImageService,
+};
+use gufo_serve_host::{GufoServeBytes, GufoServeWriteFn, ServedNames};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use std::ffi::{c_int, c_void};
@@ -53,10 +53,12 @@ pub struct Gate {
     /// Whether the device is lost, and how often the server was told so.
     pub lost: AtomicBool,
     pub told: AtomicUsize,
+    /// The log waits at the gate with the next request's record.
+    pub hold_record: AtomicBool,
 }
 
 impl Gate {
-    fn hold(&self, held: bool) {
+    pub fn hold(&self, held: bool) {
         self.state.lock().unwrap().held = held;
         self.changed.notify_all();
     }
@@ -69,6 +71,11 @@ impl Gate {
         state.waiting -= 1;
         state.served += 1;
         self.changed.notify_all();
+    }
+
+    /// Waits until `count` calls wait at the gate.
+    pub fn wait_for(&self, count: usize) {
+        self.wait(|state| state.waiting == count);
     }
 
     fn wait(&self, ready: impl Fn(&State) -> bool) {
@@ -103,20 +110,19 @@ fn gated<'a>(host: &'a Host, _: &'a Call<'a>) -> Result<Answered<'a>, Raised> {
     Ok(Answer::ok(b"gated".to_vec()))
 }
 
-extern "C" fn device_lost(_: *mut c_void) -> c_int {
-    0
+extern "C" fn device_lost(_: *mut c_void, lost: bool) -> c_int {
+    lost.into()
 }
 
 /// The state of the gate, which is the context of a `Server`'s table.
 #[allow(unsafe_code)]
-extern "C" fn gate_lost(context: *mut c_void) -> c_int {
+extern "C" fn gate_lost(context: *mut c_void, _: bool) -> c_int {
     // SAFETY: as in `enter`.
     let gate = unsafe { &*context.cast::<Gate>() };
     let lost = gate.lost.load(Ordering::SeqCst);
     gate.told.fetch_add(usize::from(lost), Ordering::SeqCst);
     c_int::from(lost)
 }
-extern "C" fn jobs(_: *mut c_void, _: *mut GufoApiJobs) {}
 extern "C" fn ready(
     context: *mut c_void,
     model: GufoHttpBytesSink,
@@ -141,36 +147,19 @@ extern "C" fn log_enabled(_: *mut c_void, _: u32) -> c_int {
 extern "C" fn log(_: *mut c_void, _: u32, _: GufoHttpSliceView, _: GufoHttpSliceView) {}
 extern "C" fn log_request(_: *mut c_void, _: *const GufoApiRequestLog) {}
 
-pub const NO_SPEECH: GufoApiSpeechRunner =
-    GufoApiSpeechRunner { service: std::ptr::null(), runner: GufoSpeechRunner::NONE };
+extern "C" fn log_all(_: *mut c_void, _: u32) -> c_int {
+    1
+}
 
-pub const NO_MEDIA: GufoApiMediaRunner = GufoApiMediaRunner {
-    context: std::ptr::null_mut(),
-    jobs: std::ptr::null(),
-    capability: 0,
-    facts: None,
-    serves: None,
-    decode_image: None,
-    image_free: None,
-    decode_audio: None,
-    audio_free: None,
-    create_audio: None,
-    create_upscale: None,
-    create_interpolate: None,
-    create_object: None,
-    upscale: None,
-};
-pub const NO_VIDEO: GufoApiVideoRunner = GufoApiVideoRunner {
-    context: std::ptr::null_mut(),
-    jobs: std::ptr::null(),
-    serves: None,
-    preset: None,
-    duration_frames: None,
-    validate: None,
-    read_image_url: None,
-    is_image: None,
-    payload: None,
-};
+#[allow(unsafe_code)]
+extern "C" fn gate_record(context: *mut c_void, _: *const GufoApiRequestLog) {
+    // SAFETY: as in `enter`.
+    let gate = unsafe { &*context.cast::<Gate>() };
+    if gate.hold_record.swap(false, Ordering::SeqCst) {
+        gate.pass();
+    }
+}
+
 const NO_MODEL: GufoApiModelRunner = GufoApiModelRunner {
     service: std::ptr::null(),
     context: std::ptr::null_mut(),
@@ -202,11 +191,8 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         context,
         device_lost_message: view(b"lost"),
         device_lost: Some(device_lost),
-        jobs: Some(jobs),
         ready: Some(ready),
         models: Some(models),
-        props: None,
-        slots: None,
         metrics: None,
         embeddings: NO_MODEL,
         rerank: NO_MODEL,
@@ -214,55 +200,36 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         decisions: GufoApiDecisionRunner {
             service: std::ptr::null(),
             context: std::ptr::null_mut(),
+            images: false,
+            audio: false,
             parse: None,
             free: None,
             model: None,
             decide: None,
+            max_batch: 0,
+            decide_batch: None,
         },
-        media: NO_MEDIA,
-        video: NO_VIDEO,
-        speech: NO_SPEECH,
-        transcription: GufoApiTranscriptionRunner {
-            service: std::ptr::null(),
-            runner: GufoTranscriptionRunner::NONE,
-        },
-        text: GufoApiTextRunner::NONE,
+        media: std::ptr::null(),
+        video: std::ptr::null(),
+        speech: std::ptr::null(),
+        transcription: std::ptr::null(),
+        text: std::ptr::null(),
+        image_budget_bytes: 0,
         trace_enabled: None,
         trace_request: None,
         trace_response: None,
-        images: GufoApiImageRunner {
-            service: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            steps_default: 0,
-            image_new: None,
-            image_free: None,
-            load: None,
-            start_from_upload: None,
-            set: None,
-            validate: None,
-            run: None,
-            lost: None,
-            adapters: None,
-        },
+        images: std::ptr::null(),
         log_enabled: Some(log_enabled),
         log: Some(log),
         log_request: Some(log_request),
         cache_events: NO_CACHE_EVENTS,
-        voice_page: false,
-        sockets: GufoApiSocketModels {
-            context: std::ptr::null_mut(),
-            converses: false,
-            open_transcriber: None,
-            open_conversation: None,
-            close: None,
-        },
     }
 }
 
 pub struct Server {
     server: Arc<GufoHttpServer>,
     pub gate: Arc<Gate>,
-    port: u16,
+    pub port: u16,
     run: Option<JoinHandle<()>>,
 }
 
@@ -284,6 +251,8 @@ impl Server {
         let gate = Arc::new(Gate::default());
         let table = GufoApiHost {
             device_lost: Some(gate_lost),
+            log_enabled: Some(log_all),
+            log_request: Some(gate_record),
             ..table(Arc::as_ptr(&gate).cast_mut().cast())
         };
         let address = "127.0.0.1";
@@ -377,7 +346,7 @@ fn the_connection_limit_counts_running_handlers() {
         let server = Server::start(2);
         server.gate.hold(true);
         let held = [server.get(path), server.get(path)];
-        server.gate.wait(|state| state.waiting == 2);
+        server.gate.wait_for(2);
         for other in ROUTES {
             assert_eq!(status(server.get(other)), 503, "{other} beside {path}");
         }
@@ -395,7 +364,7 @@ fn a_client_that_leaves_keeps_its_place_until_the_handler_returns() {
         let server = Server::start(1);
         server.gate.hold(true);
         let client = server.get(path);
-        server.gate.wait(|state| state.waiting == 1);
+        server.gate.wait_for(1);
         client.shutdown(Shutdown::Both).unwrap();
         drop(client);
         std::thread::sleep(Duration::from_millis(50));
@@ -442,7 +411,7 @@ fn stopping_waits_for_running_handlers() {
         let mut server = Server::start(4);
         server.gate.hold(true);
         let client = server.get(path);
-        server.gate.wait(|state| state.waiting == 1);
+        server.gate.wait_for(1);
         server.stop();
         let run = server.run.take().unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -492,7 +461,7 @@ fn announced_bodies_that_never_arrive_use_no_memory() {
 }
 
 #[allow(unsafe_code)]
-extern "C" fn flagged(context: *mut c_void) -> c_int {
+extern "C" fn flagged(context: *mut c_void, _: bool) -> c_int {
     // SAFETY: the context is the test's flag.
     c_int::from(unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Relaxed))
 }
@@ -627,6 +596,74 @@ fn a_device_lost_during_a_request_replaces_its_answer() {
     assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
     let answer = embed(&service, answers_and_loses_device, new_inputs).unwrap();
     assert_eq!((answer.status, answer.error_code), (503, Some("device_lost".into())));
+}
+
+extern "C" fn not_ready(
+    _: *mut c_void,
+    _: GufoHttpBytesSink,
+    _: GufoHttpBytesSink,
+    _: *mut c_void,
+) -> c_int {
+    0
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn the_services_say_what_they_serve() {
+    let embed = |capability, name: &str, runner| -> GufoEmbedService {
+        let names = ServedNames::new([name.into(), b"alias".to_vec()]);
+        Service::new(capability, names, Prompts::default(), runner).into()
+    };
+    let unready = embed(Capability::Embedding, "e", Err(b"no model".to_vec()));
+    let ready = embed(Capability::Embedding, "e", Ok(()));
+    let rerank = embed(Capability::Rerank, "r", Ok(()));
+    let decision = gufo_decision::Service::new(ServedNames::new([b"d".to_vec()]), Vec::new());
+    let decision = GufoDecisionService::from(decision);
+    let facts = |edit: &dyn Fn(&mut GufoApiHost)| {
+        let mut table = table(std::ptr::null_mut());
+        table.ready = Some(not_ready);
+        edit(&mut table);
+        // SAFETY: the callbacks and the services outlive the host.
+        let host = unsafe { Host::new(&table) }.unwrap();
+        let mut models = Vec::new();
+        host.models(|model| {
+            let id = String::from_utf8_lossy(bytes(&model.id)).into_owned();
+            models.push(format!("{id} {}", model.modalities));
+        })
+        .unwrap();
+        let ready = host.ready().unwrap().map(|id| String::from_utf8(id).unwrap());
+        let metrics = String::from_utf8(host.metrics().unwrap()).unwrap();
+        let kind = ["gufo_embedding", "gufo_rerank"].into_iter().find(|k| metrics.contains(k));
+        assert_eq!(host.has_metrics(), kind.is_some());
+        (ready.unwrap_or_default(), models.join(","), kind.unwrap_or_default())
+    };
+    assert_eq!(facts(&|_| {}), (String::new(), String::new(), ""));
+    assert_eq!(
+        facts(&|table| table.embeddings.service = &raw const unready),
+        (String::new(), String::new(), "gufo_embedding")
+    );
+    let every = |table: &mut GufoApiHost| {
+        table.embeddings.service = &raw const ready;
+        table.rerank.service = &raw const rerank;
+        table.decisions.service = &raw const decision;
+        (table.decisions.images, table.decisions.audio) = (true, true);
+    };
+    assert_eq!(facts(&every), ("e".into(), "e 0,alias 0,r 0,alias 0,d 7".into(), "gufo_embedding"));
+    assert_eq!(
+        facts(&|table| {
+            every(table);
+            table.embeddings.service = &raw const unready;
+            (table.decisions.images, table.decisions.audio) = (false, false);
+        }),
+        ("r".into(), "r 0,alias 0,d 1".into(), "gufo_embedding")
+    );
+    for (images, audio, listed) in [(true, false, "d 3"), (false, true, "d 5")] {
+        let one = facts(&|table| {
+            table.decisions.service = &raw const decision;
+            (table.decisions.images, table.decisions.audio) = (images, audio);
+        });
+        assert_eq!(one.1, listed);
+    }
 }
 
 #[test]
@@ -775,8 +812,8 @@ pub fn refuse_each(host: &Host, path: &str, body: &str, status: u16) -> usize {
         let ((status, text), refused) = refuse_nth(nth, run);
         if !refused {
             assert_eq!((status, text.len()), (whole.0, whole.1.len()), "{start}");
-            // `created` is the time, and each video job has its own ID.
-            let varies = path.starts_with("/v1/images") || path == "/v1/videos";
+            // `created` is the time, and each job has its own ID.
+            let varies = path.starts_with("/v1/images") || path == "/v1/videos" || status == 202;
             assert!(text == whole.1 || varies, "{start}");
             return nth - 1;
         }
@@ -863,33 +900,8 @@ fn a_refused_allocation_raises_and_does_not_end_the_server() {
 const SIDE: i32 = 256;
 static PIXELS: [u8; 4 * 256 * 256] = [7; 4 * 256 * 256];
 
-struct NoAdapters;
-
-impl gufo_image_service::Model for NoAdapters {
-    fn capabilities(
-        &self,
-    ) -> Result<Option<gufo_image_service::Capabilities>, gufo_image_service::Raised> {
-        Ok(Some(gufo_image_service::Capabilities {
-            edits: true,
-            transparent_background: true,
-            guidance: true,
-            image_to_image: true,
-            inpainting: true,
-        }))
-    }
-
-    fn add_adapter(
-        &self,
-        _: usize,
-    ) -> Result<gufo_image_service::AdapterInfo, gufo_image_service::Raised> {
-        Err(gufo_image_service::Raised)
-    }
-
-    fn log(&self, _: &[u8]) {}
-}
-
 /// The handle is the memory of the pixels, which the service may change.
-extern "C" fn new_image() -> *mut GufoApiImage {
+extern "C" fn new_image() -> *mut GufoImage {
     let mut memory = Vec::new();
     if memory.try_reserve_exact(PIXELS.len()).is_err() {
         return std::ptr::null_mut();
@@ -899,66 +911,133 @@ extern "C" fn new_image() -> *mut GufoApiImage {
 }
 
 #[allow(unsafe_code)]
-unsafe extern "C" fn free_image(image: *mut GufoApiImage) {
+unsafe extern "C" fn free_image(image: *mut GufoImage) {
     // SAFETY: `new_image` made it.
     drop(unsafe { Box::from_raw(image.cast::<[u8; PIXELS.len()]>()) });
 }
 
 #[allow(unsafe_code)]
 unsafe extern "C" fn load_image(
-    image: *mut GufoApiImage,
+    image: *mut GufoImage,
     _: i32,
-    _: GufoHttpSliceView,
-    pixels: *mut GufoApiPixels,
-    _: GufoHttpBytesSink,
+    _: GufoServeBytes,
+    pixels: *mut GufoImagePixels,
+    _: GufoServeWriteFn,
     _: *mut c_void,
-) -> u32 {
+) -> c_int {
     // SAFETY: the caller passes valid pointers.
     unsafe {
         *pixels =
-            GufoApiPixels { width: SIDE, height: SIDE, data: image.cast(), len: PIXELS.len() };
+            GufoImagePixels { width: SIDE, height: SIDE, data: image.cast(), len: PIXELS.len() };
     }
-    GUFO_API_IMAGE_OK
+    0
 }
 
-extern "C" fn set_image(
-    _: *mut GufoApiImage,
-    _: *const GufoApiImageOptions,
-    _: GufoHttpBytesSink,
+extern "C" fn prepare_image(
     _: *mut c_void,
-) -> u32 {
-    GUFO_API_IMAGE_OK
-}
-
-extern "C" fn validate_image(
+    _: *mut GufoImage,
+    _: *const GufoImageOptions,
+    _: GufoServeWriteFn,
     _: *mut c_void,
-    _: *const GufoApiImage,
-    _: GufoHttpBytesSink,
-    _: *mut c_void,
-) -> u32 {
-    GUFO_API_IMAGE_OK
+) -> c_int {
+    0
 }
 
 #[allow(unsafe_code)]
 unsafe extern "C" fn run_image(
     _: *mut c_void,
-    image: *mut GufoApiImage,
+    image: *mut GufoImage,
     _: u64,
-    _: GufoHttpSliceView,
-    _: GufoApiCancel,
-    pixels: *mut GufoApiPixels,
-    _: *mut GufoApiImageMetrics,
-    error: GufoHttpBytesSink,
+    _: GufoServeBytes,
+    _: GufoImageCancel,
+    pixels: *mut GufoImagePixels,
+    _: *mut GufoImageMetrics,
+    write: GufoServeWriteFn,
     out: *mut c_void,
-) -> u32 {
+) -> c_int {
     // SAFETY: as above.
     unsafe {
-        load_image(image, 0, view(b""), pixels, error, out);
+        load_image(image, 0, GufoServeBytes::EMPTY, pixels, write, out);
     }
     // The png crate grows its buffer without asking; the service bounds the
     // image instead. The copy of the PNG falls into the same pause.
     pause_refusal(true);
-    GUFO_API_IMAGE_OK
+    0
+}
+
+extern "C" fn no_adapter(
+    _: *mut c_void,
+    _: *const GufoImageAdapter,
+    _: *mut GufoImageAdapterInfo,
+    _: GufoServeWriteFn,
+    _: *mut c_void,
+) -> c_int {
+    3
+}
+
+extern "C" fn no_active_adapters(
+    _: *mut c_void,
+    _: GufoImageLoraFn,
+    _: *mut c_void,
+    _: GufoServeWriteFn,
+    _: *mut c_void,
+) -> c_int {
+    0
+}
+
+extern "C" fn select_painter(_: *mut c_void, _: GufoServeWriteFn, _: *mut c_void) -> c_int {
+    0
+}
+
+/// `context` is the model.
+#[allow(unsafe_code)]
+unsafe extern "C" fn open_painter(
+    context: *mut c_void,
+    model: *mut GufoImageModel,
+    _: GufoServeWriteFn,
+    _: *mut c_void,
+) -> c_int {
+    // SAFETY: `painter` passes the model, and the service a place for it.
+    unsafe { model.write(*context.cast::<GufoImageModel>()) };
+    0
+}
+
+extern "C" fn no_line(_: GufoServeBytes) {}
+
+/// The service of a model whose device is lost or works.
+fn painter(lost: extern "C" fn(*mut c_void) -> bool) -> GufoImageService {
+    let mut model = GufoImageModel {
+        context: std::ptr::null_mut(),
+        declared: true,
+        edits: true,
+        transparent_background: true,
+        guidance: true,
+        image_to_image: true,
+        inpainting: true,
+        add_adapter: no_adapter,
+        active_loras: no_active_adapters,
+        lost,
+        image_new: new_image,
+        image_free: free_image,
+        load: load_image,
+        prepare: prepare_image,
+        run: run_image,
+    };
+    let host = GufoImageHost {
+        context: (&raw mut model).cast(),
+        select_provider: select_painter,
+        open_model: open_painter,
+        log: no_line,
+    };
+    let config = gufo_image_service::LaunchConfig {
+        model: b"",
+        names: ServedNames::new([b"m".to_vec()]),
+        adapters: gufo_image_service::Adapters::default(),
+        steps_default: 4,
+    };
+    // SAFETY: the callbacks are static, and `open_painter` finds the model.
+    #[allow(unsafe_code)]
+    unsafe { GufoImageService::open(&host, config) }.unwrap()
 }
 
 /// The service logs each image once it is encoded and handed over.
@@ -982,32 +1061,15 @@ extern "C" fn working(_: *mut c_void) -> bool {
 /// must still name the loss, not the cancellation.
 #[test]
 fn a_lost_device_comes_before_the_cancellation_of_an_image_request() {
-    let service: GufoImageService = gufo_image_service::Service::new(
-        ServedNames::new([b"m".to_vec()]),
-        gufo_image_service::Adapters::default(),
-        &NoAdapters,
-    )
-    .unwrap()
-    .into();
     let headers =
         HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
     for (state, status, text) in [
         (lost as extern "C" fn(*mut c_void) -> bool, 503, "lost"),
-        (working, 500, "image request cancelled"),
+        (working, 499, "image request cancelled"),
     ] {
         let mut table = table(std::ptr::null_mut());
-        table.images = GufoApiImageRunner {
-            service: &raw const service,
-            steps_default: 4,
-            image_new: Some(new_image),
-            image_free: Some(free_image),
-            set: Some(set_image),
-            validate: Some(validate_image),
-            // Neither request reaches the runner.
-            run: None,
-            lost: Some(state),
-            ..table.images
-        };
+        let service = painter(state);
+        table.images = &raw const service;
         // SAFETY: the callbacks are static, and the service outlives the host.
         #[allow(unsafe_code)]
         let host = unsafe { Host::new(&table) }.unwrap();
@@ -1038,26 +1100,10 @@ fn a_lost_device_comes_before_the_cancellation_of_an_image_request() {
 
 #[test]
 fn a_refused_allocation_raises_in_the_image_routes() {
-    let service: GufoImageService = gufo_image_service::Service::new(
-        ServedNames::new([b"m".to_vec()]),
-        gufo_image_service::Adapters::default(),
-        &NoAdapters,
-    )
-    .unwrap()
-    .into();
+    let service = painter(working);
     let mut table = table(std::ptr::null_mut());
     table.log = Some(log_image);
-    table.images = GufoApiImageRunner {
-        service: &raw const service,
-        steps_default: 4,
-        image_new: Some(new_image),
-        image_free: Some(free_image),
-        load: Some(load_image),
-        set: Some(set_image),
-        validate: Some(validate_image),
-        run: Some(run_image),
-        ..table.images
-    };
+    table.images = &raw const service;
     // SAFETY: the callbacks are static, and the service outlives the host.
     #[allow(unsafe_code)]
     let host = unsafe { Host::new(&table) }.unwrap();

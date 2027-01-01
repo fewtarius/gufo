@@ -46,6 +46,8 @@ pub struct GufoServeHost {
     pub load_completed: Option<
         unsafe extern "C" fn(context: *mut c_void, details: GufoServeBytes, gpu_loaded: bool),
     >,
+    /// What only this modality's launch needs, or null.
+    pub modality: *const c_void,
 }
 
 /// The shared server options of a command line. `log_level` is -1 without
@@ -115,6 +117,7 @@ pub struct HostRef {
     load_started: unsafe extern "C" fn(*mut c_void, GufoServeBytes, GufoServeBytes),
     open_runner: OpenFn,
     load_completed: unsafe extern "C" fn(*mut c_void, GufoServeBytes, bool),
+    modality: *const c_void,
 }
 
 impl HostRef {
@@ -136,7 +139,13 @@ impl HostRef {
             load_started: host.load_started?,
             open_runner: host.open_runner?,
             load_completed: host.load_completed?,
+            modality: host.modality,
         })
+    }
+
+    /// What only this modality's launch needs, or null.
+    pub fn modality(&self) -> *const c_void {
+        self.modality
     }
 }
 
@@ -163,6 +172,7 @@ impl LaunchHost for HostRef {
     }
 
     fn load_started(&self, kind: &str, artifact: &[u8]) {
+        gufo_peers::start(artifact);
         // SAFETY: as above, with ranges that outlive the call.
         unsafe {
             (self.load_started)(
@@ -174,12 +184,10 @@ impl LaunchHost for HostRef {
     }
 
     fn open_runner(&self, model: &[u8]) -> Result<Vec<u8>, OpenFailure> {
-        let mut text = Vec::new();
-        let write_ctx = (&raw mut text).cast();
-        // SAFETY: as above, with `model` and `text` valid for the call.
-        let opened = unsafe {
-            (self.open_runner)(self.context, GufoServeBytes::new(model), append, write_ctx)
-        };
+        // SAFETY: as above, with a range that outlives the call.
+        let (opened, text) = written(|write, write_ctx| unsafe {
+            (self.open_runner)(self.context, GufoServeBytes::new(model), write, write_ctx)
+        });
         match opened {
             OPENED => Ok(text),
             THREW => Err(OpenFailure::Threw(text)),
@@ -194,17 +202,35 @@ impl LaunchHost for HostRef {
     }
 }
 
-/// Appends to the `Vec<u8>` behind `context`.
+/// What C++ calls an allocation failure.
+pub const NO_MEMORY: &[u8] = b"std::bad_alloc";
+
+/// A copy of what a callback passed, or [`NO_MEMORY`].
+pub fn copy(bytes: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).map_err(|_| NO_MEMORY.to_vec())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// Keeps what a callback writes at once in the `Vec<u8>` behind `context`.
 #[allow(unsafe_code)]
-unsafe extern "C" fn append(context: *mut c_void, data: *const u8, len: usize) {
+unsafe extern "C" fn keep(context: *mut c_void, data: *const u8, len: usize) {
     gufo_ffi::guard((), || {
-        // SAFETY: `open_runner` passes this context, and the C++ side `len`
+        // SAFETY: `written` passes this context, and the callback `len`
         // readable bytes.
         let (out, bytes) = unsafe { (context.cast::<Vec<u8>>().as_mut(), input(data, len)) };
         if let (Some(out), Some(bytes)) = (out, bytes) {
-            out.extend_from_slice(bytes);
+            *out = copy(bytes).unwrap_or_else(|no_memory| no_memory);
         }
     });
+}
+
+/// Runs `call` with a writer and returns what was written as well.
+pub fn written<T>(call: impl FnOnce(GufoServeWriteFn, *mut c_void) -> T) -> (T, Vec<u8>) {
+    let mut text = Vec::new();
+    let result = call(keep, (&raw mut text).cast());
+    (result, text)
 }
 
 /// The served names in a C array, the primary one first; `None` for an

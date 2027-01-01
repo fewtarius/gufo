@@ -2,7 +2,7 @@
 #define GUFO_SERVING_TEXT_TEXT_SERVE_LAUNCH_HPP_
 
 // `gufo serve` for the text modality: its configuration and launcher,
-// run by `RunServer` (src/serving/launch/serve_launch.hpp).
+// run by `LoadedServer` (src/serving/launch/serve_launch.hpp).
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +14,8 @@
 #include "src/runtime/sampling/sampling.hpp"
 #include "src/runtime/sampling/text_sampling_defaults.hpp"
 #include "src/serving/launch/serve_config.hpp"
-#include "src/serving/text/inference_backend.hpp"
+#include "src/serving/text/model/cpp/scheduler_policy.hpp"
+#include "src/serving/text/model/cpp/text_model.hpp"
 
 namespace gufo::server {
 

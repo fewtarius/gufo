@@ -1,5 +1,6 @@
 #include "src/serving/api/model_service_host.hpp"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <span>
@@ -9,9 +10,8 @@
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
-#include "src/serving/decision/cpp/decision_service.hpp"
-#include "src/serving/embed/cpp/embedding_service.hpp"
-#include "src/serving/embed/cpp/rerank_service.hpp"
+#include "src/serving/embed/cpp/embed_runner.hpp"
+#include "src/serving/launch/serve_host/cpp/held_check.hpp"
 
 /// The inputs of one request, and what the runner made of them.
 struct GufoApiInputs {
@@ -35,12 +35,11 @@ using ext::EmbeddingStatus;
 using ext::RerankInput;
 using ext::RerankStatus;
 
-static_assert(GUFO_API_MAX_INPUT_TOKENS == EmbeddingService::kMaxInputTokens);
-static_assert(GUFO_API_MAX_DOCUMENTS == RerankService::kMaxDocuments);
-static_assert(GUFO_EMBEDDING_MAX_IMAGES == EmbeddingService::kMaxImages);
-static_assert(GUFO_EMBEDDING_MAX_AUDIO == EmbeddingService::kMaxAudio);
-static_assert(GUFO_EMBEDDING_MAX_VIDEOS == EmbeddingService::kMaxVideos);
-static_assert(GUFO_EMBEDDING_MAX_IMAGE_SOFT_TOKENS == kMaxImageSoftTokens);
+static_assert(GUFO_API_MAX_INPUT_TOKENS == ext::kMaxInputTokens);
+static_assert(GUFO_EMBEDDING_MAX_IMAGES == ext::kMaxImages);
+static_assert(GUFO_EMBEDDING_MAX_AUDIO == ext::kMaxAudio);
+static_assert(GUFO_EMBEDDING_MAX_VIDEOS == ext::kMaxVideos);
+static_assert(GUFO_EMBEDDING_MAX_IMAGE_SOFT_TOKENS == ext::kMaxImageSoftTokens);
 static_assert(static_cast<unsigned>(EmbeddingPart::Type::kText) ==
               GUFO_API_PART_TEXT);
 static_assert(static_cast<unsigned>(EmbeddingPart::Type::kImage) ==
@@ -104,12 +103,10 @@ int Allocating(const F& call) noexcept {
 }
 
 /// The parts that both kinds of model share.
-template<class Service>
-GufoApiModelRunner CommonRunner(const Service& service) {
+GufoApiModelRunner CommonRunner(void* runner, std::string_view backend) {
   GufoApiModelRunner host{};
-  host.service = service.service();
-  host.context = service.runner();
-  host.backend = Slice(service.backend_name());
+  host.context = runner;
+  host.backend = Slice(backend);
   host.inputs_new = [](std::size_t expected) noexcept -> GufoApiInputs* {
     try {
       auto inputs = std::make_unique<GufoApiInputs>();
@@ -141,14 +138,7 @@ GufoApiModelRunner CommonRunner(const Service& service) {
 }  // namespace
 
 std::function<bool()> Cancellation(GufoApiCancel cancel) {
-  if (cancel.retain == nullptr)
-    return [cancel] { return cancel.cancelled(cancel.context) != 0; };
-  // A runner may keep a copy of the check after the request ends.
-  const std::shared_ptr<const void> held(cancel.retain(cancel.context),
-                                         cancel.release);
-  return [cancelled = cancel.cancelled, held] {
-    return cancelled(held.get()) != 0;
-  };
+  return HeldCheck(cancel);
 }
 
 GufoEmbeddingOptions EmbeddingDefaults() {
@@ -167,8 +157,9 @@ GufoEmbeddingOptions EmbeddingDefaults() {
   };
 }
 
-GufoApiModelRunner EmbeddingHost(const EmbeddingService& service) {
-  auto host = CommonRunner(service);
+GufoApiModelRunner EmbeddingHost(ext::EmbeddingRunner* runner,
+                                 std::string_view backend) {
+  auto host = CommonRunner(runner, backend);
   host.embed = [](void* context, GufoApiInputs* inputs,
                   const GufoEmbeddingOptions* decoded, GufoApiCancel cancel,
                   GufoApiReport* report, GufoHttpBytesSink error,
@@ -209,8 +200,9 @@ GufoApiModelRunner EmbeddingHost(const EmbeddingService& service) {
   return host;
 }
 
-GufoApiModelRunner RerankHost(const RerankService& service) {
-  auto host = CommonRunner(service);
+GufoApiModelRunner RerankHost(ext::RerankRunner* runner,
+                              std::string_view backend) {
+  auto host = CommonRunner(runner, backend);
   host.rerank = [](void* context, GufoApiInputs* inputs,
                    GufoHttpSliceView instruction, bool truncate,
                    GufoApiCancel cancel, GufoApiReport* report,
@@ -245,10 +237,12 @@ GufoApiModelRunner RerankHost(const RerankService& service) {
   return host;
 }
 
-GufoApiDecisionRunner DecisionHost(const DecisionService& service) {
+GufoApiDecisionRunner DecisionHost(ext::DecisionRunner* runner) {
   GufoApiDecisionRunner host{};
-  host.service = service.service();
-  host.context = service.runner();
+  host.context = runner;
+  const auto media = runner->Media();
+  host.images = media.images;
+  host.audio = media.audio;
   host.parse = [](GufoHttpSliceView body, GufoApiDecision** request,
                   GufoHttpBytesSink error, void* out) noexcept -> int {
     return Ask(error, out, [&] {
@@ -268,13 +262,20 @@ GufoApiDecisionRunner DecisionHost(const DecisionService& service) {
     return 1;
   };
   host.decide = [](void* context, const GufoApiDecision* request,
-                   GufoHttpSliceView model, GufoHttpBytesSink reply,
-                   GufoHttpBytesSink error, void* out) noexcept -> int {
+                   GufoHttpSliceView model, double* milliseconds,
+                   GufoHttpBytesSink reply, GufoHttpBytesSink error,
+                   void* out) noexcept -> int {
     auto& runner = *static_cast<ext::DecisionRunner*>(context);
     return Ask(error, out, [&] {
       try {
+        const auto begin = std::chrono::steady_clock::now();
         auto result = runner.Decide(request->request);
-        result["model"] = std::string(Text(model));
+        if (milliseconds != nullptr)
+          *milliseconds = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        if (model.len != 0)
+          result["model"] = std::string(Text(model));
         Pass(reply, out, result.dump());
         return GUFO_API_DECIDE_ANSWERED;
       } catch (const std::invalid_argument& e) {
@@ -285,6 +286,52 @@ GufoApiDecisionRunner DecisionHost(const DecisionService& service) {
         return GUFO_API_DECIDE_FAILED;
       }
     });
+  };
+  host.max_batch = runner->MaxBatch();
+  host.decide_batch = [](void* context, const GufoApiDecision* const* requests,
+                         std::size_t count, GufoHttpSliceView model,
+                         GufoApiDecisionSink sink,
+                         void* answered) noexcept -> std::size_t {
+    std::vector<char> done;
+    const auto reply = [&](std::size_t index, int outcome,
+                           std::string_view text) {
+      if (index < done.size() && std::exchange(done[index], 1) == 0)
+        sink(answered, index, outcome,
+             reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+    };
+    const auto refuse = [&](std::size_t index, const std::exception_ptr& why) {
+      try {
+        std::rethrow_exception(why);
+      } catch (const std::invalid_argument& e) {
+        reply(index, GUFO_API_DECIDE_INVALID_REQUEST, e.what());
+      } catch (const std::exception& e) {
+        reply(index, GUFO_API_DECIDE_FAILED, e.what());
+      } catch (...) {
+        reply(index, GUFO_API_DECIDE_FAILED, "unknown failure");
+      }
+    };
+    try {
+      done.resize(count);
+      std::vector<const json::Value*> values;
+      for (std::size_t i = 0; i < count; ++i)
+        values.push_back(&requests[i]->request);
+      return static_cast<ext::DecisionRunner*>(context)->DecideBatch(
+          values, [&](std::size_t index, json::Value answer,
+                      const std::exception_ptr& failure) {
+            if (failure) {
+              refuse(index, failure);
+              return;
+            }
+            if (model.len != 0)
+              answer["model"] = std::string(Text(model));
+            reply(index, GUFO_API_DECIDE_ANSWERED, answer.dump());
+          });
+    } catch (...) {
+      const auto why = std::current_exception();
+      for (std::size_t i = 0; i < done.size(); ++i)
+        refuse(i, why);
+    }
+    return count;
   };
   return host;
 }

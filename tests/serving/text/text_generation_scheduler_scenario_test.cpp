@@ -2,10 +2,11 @@
 // with text_generation_scheduler_scenarios.golden: the order of runner calls,
 // the queue decisions, every result and the metrics.
 //
-// Everything runs on a clock the test owns. The scheduler reads
-// std::chrono::steady_clock, so this executable defines its now(), and
-// pthread_cond_clockwait(), which timed waits use. Time moves only when a
-// fake runner call or the test advances it, so times are exact too.
+// Everything runs on a clock the test owns. C++ code reads
+// std::chrono::steady_clock and Rust code clock_gettime(), so this executable
+// defines both, and what their timed waits use: pthread_cond_clockwait() and
+// the futex system call. Time moves only when a fake runner call or the test
+// advances it, so times are exact too.
 //
 // Requests are scripted from inside runner calls, which run on the
 // scheduler's thread: `At("advance 1 #2", ...)` runs its action when that
@@ -19,13 +20,20 @@
 // Not on Windows: its standard library reads the clock inline, so a test
 // cannot replace it.
 
+#include <dlfcn.h>
+#include <linux/futex.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstdarg>
 #include <ctime>
 
+#include "src/runtime/mem/ledger.hpp"
 #include "tests/serving/text/text_generation_scheduler_test_support.hpp"
 #include "tests/support/serve_scenario.hpp"
+#include "tests/support/temporary_directory.hpp"
 
 namespace {
 
@@ -42,6 +50,53 @@ std::atomic<std::uint64_t> capture_epoch{0};
 // Ends the captures under way inside the scheduler's poll, so its next pass
 // always finds them finished, never finishing between two of its steps.
 std::function<void()> settle_poll;
+// The thread that made the last runner call.
+std::atomic<std::thread::id> scheduler_id;
+
+// Holds the cache's own threads at their reads or writes of cache files.
+enum class DiskCall : std::uint8_t { kRead, kWrite };
+struct DiskHold {
+  std::mutex mutex;
+  std::condition_variable released;
+  std::string directory;
+  std::optional<DiskCall> call;
+  bool reached{false};
+
+  void Pass(DiskCall now, int file) {
+    std::unique_lock lock(mutex);
+    if (call != now || std::this_thread::get_id() == scheduler_id.load())
+      return;
+    std::array<char, 4096> path{};
+    const auto link = "/proc/self/fd/" + std::to_string(file);
+    const auto size = ::readlink(link.c_str(), path.data(), path.size());
+    if (size <= 0 ||
+        !std::string_view(path.data(), size).starts_with(directory))
+      return;
+    reached = true;
+    released.wait(lock, [&] { return call != now; });
+  }
+  void Hold(DiskCall kind) {
+    const std::lock_guard lock(mutex);
+    call = kind;
+    reached = false;
+  }
+  void Release() {
+    {
+      const std::lock_guard lock(mutex);
+      call.reset();
+    }
+    released.notify_all();
+  }
+  bool Reached() {
+    const std::lock_guard lock(mutex);
+    return reached;
+  }
+};
+// Never destroyed: a failing scenario exits while a call may still be held.
+DiskHold& disk_hold = *new DiskHold;
+std::atomic<bool> disk_watched{false};
+// The cache's syncs that this executable answered itself.
+std::atomic<int> skipped_syncs{0};
 
 void Pass(double milliseconds) {
   fake_now += static_cast<std::int64_t>(milliseconds * kMillisecond);
@@ -58,48 +113,166 @@ steady_clock::time_point steady_clock::now() noexcept {
 }  // namespace _V2
 }  // namespace std::chrono
 
-extern "C" int pthread_cond_clockwait(pthread_cond_t* condition,
-                                      pthread_mutex_t* mutex, clockid_t clock,
-                                      const timespec* until) {
-  if (clock != CLOCK_MONOTONIC)
-    return pthread_cond_timedwait(condition, mutex, until);
-  const std::int64_t deadline = until->tv_sec * 1'000'000'000 + until->tv_nsec;
+extern "C" ssize_t read(int file, void* output, size_t bytes) {
+  static const auto real = reinterpret_cast<ssize_t (*)(int, void*, size_t)>(
+      dlsym(RTLD_NEXT, "read"));
+  if (disk_watched)
+    disk_hold.Pass(DiskCall::kRead, file);
+  return real(file, output, bytes);
+}
+
+extern "C" ssize_t write(int file, const void* data, size_t bytes) {
+  static const auto real =
+      reinterpret_cast<ssize_t (*)(int, const void*, size_t)>(
+          dlsym(RTLD_NEXT, "write"));
+  if (disk_watched)
+    disk_hold.Pass(DiskCall::kWrite, file);
+  return real(file, data, bytes);
+}
+
+// No scenario needs its files to outlive a power loss. A real syncfs() waits
+// for every dirty page of the filesystem, those of other processes included:
+// beside a build that took longer than Until() waits.
+extern "C" int syncfs(int /*file*/) noexcept {
+  ++skipped_syncs;
+  return 0;
+}
+
+extern "C" int fsync(int /*file*/) {
+  ++skipped_syncs;
+  return 0;
+}
+
+namespace {
+
+/// Waits until `deadline` on the test's clock. `wait` waits for a short real
+/// time and says whether it was woken; `settle` runs a scheduler poll's
+/// settling. False when the deadline has passed.
+template<class Wait, class Settle>
+bool WaitUntil(std::int64_t deadline, const Wait& wait, const Settle& settle) {
   const std::int64_t remaining = deadline - fake_now.load();
   if (remaining <= 0)
-    return ETIMEDOUT;
+    return false;
   // The scheduler polls captures every millisecond. Such a wait ends without
   // moving the clock, so a scenario's times do not count polls.
-  const bool poll = remaining <= kMillisecond;
+  // So do the polls of the cache's threads, up to 2 ms apart, which no
+  // scenario may have to end by moving the clock.
+  const bool cache_poll = disk_watched && remaining <= 2 * kMillisecond &&
+                          std::this_thread::get_id() != scheduler_id.load();
+  const bool poll = cache_poll || remaining <= kMillisecond;
   if (!poll) {
     const std::lock_guard lock(parked_mutex);
     parked.insert(deadline);
   }
+  const bool woken = wait();
+  if (!poll) {
+    const std::lock_guard lock(parked_mutex);
+    parked.erase(parked.find(deadline));
+  }
+  if (woken)
+    return true;
+  if (poll) {
+    if (!cache_poll) {
+      ++capture_epoch;
+      if (settle_poll)
+        settle();
+    }
+    return false;
+  }
+  return fake_now.load() < deadline;
+}
+
+/// The real time a fifth of a millisecond from now.
+timespec Slice(clockid_t clock) {
   timespec slice{};
-  clock_gettime(CLOCK_REALTIME, &slice);
+  syscall(SYS_clock_gettime, clock, &slice);
   slice.tv_nsec += kMillisecond / 5;
   if (slice.tv_nsec >= 1'000'000'000) {
     slice.tv_nsec -= 1'000'000'000;
     ++slice.tv_sec;
   }
-  const int result = pthread_cond_timedwait(condition, mutex, &slice);
-  if (!poll) {
-    const std::lock_guard lock(parked_mutex);
-    parked.erase(parked.find(deadline));
+  return slice;
+}
+
+std::int64_t Nanoseconds(const timespec& time) {
+  return time.tv_sec * 1'000'000'000 + time.tv_nsec;
+}
+
+}  // namespace
+
+extern "C" int clock_gettime(clockid_t clock, timespec* time) noexcept {
+  if (clock != CLOCK_MONOTONIC)
+    return static_cast<int>(syscall(SYS_clock_gettime, clock, time));
+  const auto now = fake_now.load();
+  *time = {.tv_sec = now / 1'000'000'000, .tv_nsec = now % 1'000'000'000};
+  return 0;
+}
+
+extern "C" long syscall(long number, ...) noexcept {
+  static const auto real =
+      reinterpret_cast<long (*)(long, ...)>(dlsym(RTLD_NEXT, "syscall"));
+  std::array<long, 6> arguments{};
+  va_list list;
+  va_start(list, number);
+  for (auto& argument : arguments)
+    argument = va_arg(list, long);
+  va_end(list);
+  const auto call = [&] {
+    return real(number, arguments[0], arguments[1], arguments[2], arguments[3],
+                arguments[4], arguments[5]);
+  };
+  const auto* until = reinterpret_cast<const timespec*>(arguments[3]);
+  if (number != SYS_futex ||
+      arguments[1] != (FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG) ||
+      until == nullptr)
+    return call();
+  long result = 0;
+  int error = 0;
+  const bool waiting = WaitUntil(
+      Nanoseconds(*until),
+      [&] {
+        const timespec slice = Slice(CLOCK_MONOTONIC);
+        arguments[3] = reinterpret_cast<long>(&slice);
+        result = call();
+        error = errno;
+        return result == 0 || error != ETIMEDOUT;
+      },
+      [] { settle_poll(); });
+  if (!waiting) {
+    errno = ETIMEDOUT;
+    return -1;
   }
-  if (result != ETIMEDOUT)
-    return result;
-  if (poll) {
-    ++capture_epoch;
-    if (settle_poll) {
-      // A submission holds the scenario's gate before the queue's mutex.
-      pthread_mutex_unlock(mutex);
-      settle_poll();
-      pthread_mutex_lock(mutex);
-    }
+  // A wait whose slice ended goes on, as after a spurious wake-up.
+  if (result != 0 && error == ETIMEDOUT)
+    return 0;
+  errno = error;
+  return result;
+}
+
+extern "C" int pthread_cond_clockwait(pthread_cond_t* condition,
+                                      pthread_mutex_t* mutex, clockid_t clock,
+                                      const timespec* until) {
+  if (clock != CLOCK_MONOTONIC)
+    return pthread_cond_timedwait(condition, mutex, until);
+  const auto deadline = Nanoseconds(*until);
+  if (WaitUntil(
+          deadline,
+          [&] {
+            const timespec slice = Slice(CLOCK_REALTIME);
+            return pthread_cond_timedwait(condition, mutex, &slice) !=
+                   ETIMEDOUT;
+          },
+          [&] {
+            // A submission holds the scenario's gate before the mutex.
+            pthread_mutex_unlock(mutex);
+            settle_poll();
+            pthread_mutex_lock(mutex);
+          }))
+    return 0;
+  // The caller reads the clock again to see that the time is up.
+  if (fake_now.load() < deadline)
     next_reading = deadline;
-    return ETIMEDOUT;
-  }
-  return fake_now.load() >= deadline ? ETIMEDOUT : 0;
+  return ETIMEDOUT;
 }
 
 namespace {
@@ -120,7 +293,9 @@ void Until(const Ready& ready, std::string_view what) {
   for (int spin = 0; !ready(); ++spin) {
     if (spin == 100'000) {
       std::cerr << transcript.str() << "timed out: " << what << '\n';
-      std::exit(1);
+      // Not std::exit(): it destroys the globals here, which the threads of
+      // the scheduler and the cache still use.
+      std::_Exit(1);
     }
     std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
@@ -183,7 +358,6 @@ public:
   /// Held while the test's thread submits, so an action never sees a
   /// half-made submission.
   mutable std::recursive_mutex gate;
-  mutable std::atomic<std::thread::id> scheduler_thread;
   /// Ends the captures under way before the next call.
   std::function<void()> settle;
   /// Leaves the calls that only advance a decoder out of the transcript.
@@ -294,7 +468,7 @@ private:
   /// Logs a call and runs the action scripted for it, which may throw.
   void Step(const std::string& line, bool log = true) const {
     const std::lock_guard lock(gate);
-    scheduler_thread = std::this_thread::get_id();
+    scheduler_id = std::this_thread::get_id();
     if (settle)
       settle();
     if (log)
@@ -367,6 +541,7 @@ public:
     gufo::test::Section(name);
     control->incremental_text_is_exact = true;
     control->max_context = 8192;
+    scheduler_id = std::thread::id{};
   }
   ~Scenario() {
     released = true;
@@ -384,7 +559,7 @@ public:
           .pass_tokens = pass != 0 ? pass : unit};
     runner = std::make_shared<ScriptedRunner>(control, costs);
     runner->log_idle = log_idle;
-    auto pool = std::make_shared<TextRunnerPool>(runner, capacity);
+    pool = std::make_shared<TextRunnerPool>(runner, capacity, disk, ram);
     pool->SetHostSampler([this] {
       return gufo::ext::HostMemorySample{.available = host_available.load()};
     });
@@ -399,7 +574,7 @@ public:
   /// the scheduler makes itself does not wait.
   void KeepCheckpoints() {
     control->labeled_snapshot_callback = [this](TextRunnerToken label) {
-      if (std::this_thread::get_id() == runner->scheduler_thread.load()) {
+      if (std::this_thread::get_id() == scheduler_id.load()) {
         Line("  capture of " + std::to_string(label) + " by the scheduler");
         return;
       }
@@ -425,7 +600,7 @@ public:
           "the captures under way");
     };
     settle_poll = [this] {
-      if (std::this_thread::get_id() != runner->scheduler_thread.load())
+      if (std::this_thread::get_id() != scheduler_id.load())
         return;
       const std::lock_guard lock(runner->gate);
       runner->settle();
@@ -526,6 +701,16 @@ public:
     Line(line);
   }
 
+  /// Waits until `count` requests hold a session.
+  void UntilSessions(std::ptrdiff_t count) {
+    Until(
+        [&] {
+          return std::ranges::count_if(
+                     scheduler->SessionStates(),
+                     [](const auto& slot) { return slot.processing; }) == count;
+        },
+        "requests with a session");
+  }
   void UntilTerminal(TextRunnerToken label) {
     Until(
         [&] {
@@ -638,6 +823,9 @@ public:
   Costs costs;
   bool log_idle{false};
   std::atomic<std::uint64_t> host_available{std::uint64_t{64} << 30};
+  std::optional<gufo::server::TextRunnerDiskCacheOptions> disk;
+  gufo::server::TextRunnerRamCacheOptions ram;
+  std::shared_ptr<TextRunnerPool> pool;
   std::shared_ptr<ScriptedRunner> runner;
   std::map<TextRunnerToken, TextGenerationScheduler::Request> requests;
   std::unique_ptr<TextGenerationScheduler> scheduler;
@@ -1027,6 +1215,29 @@ void Cancellation() {
     });
     s.Submit(3, {.prompt = 12, .deadline = milliseconds(18)});
     s.UntilTerminal(3);
+    s.Results();
+    s.Invalidated();
+  }
+  {
+    // Each ends without a token, and its session is free for request 4.
+    Scenario s("cancelled in the last pass of a prompt");
+    s.control->snapshots = true;
+    s.Start(2, 4);
+    s.SettleCaptures();
+    s.At("prefill 1 at=4 n=2", [&] { s.Cancel(1); });
+    s.At("prefill 2 at=0 n=6", [&] { s.Disconnect(2); });
+    s.At("prefill 3 at=0 n=6", [&] { Pass(1000); });
+    s.At("prefill 1 at=0 n=4", [&] {
+      s.Submit(2, {.prompt = 6});
+      s.Submit(3, {.prompt = 6, .deadline = milliseconds(1000)});
+      s.Submit(4, {.prompt = 6, .max = 1});
+    });
+    s.At("prefill 4 at=0 n=4", [&] {
+      s.Slots();
+      s.Phases({1, 2, 3, 4});
+    });
+    s.Submit(1, {.prompt = 6});
+    s.UntilTerminal(1);
     s.Results();
     s.Invalidated();
   }
@@ -1523,6 +1734,207 @@ void Prefixes() {
   }
 }
 
+/// Checkpoints live on disk only: a session runs another prompt between a
+/// prompt and its repetition, and the RAM cache is off.
+class DiskScenario : public Scenario {
+public:
+  explicit DiskScenario(const std::string& name) : Scenario(name) {
+    control->snapshots = true;
+    control->fixed_rows = true;
+    disk = {.directory = directory_.path(),
+            .capacity_bytes = 1 << 28,
+            .min_checkpoint_step_tokens = 1};
+    ram.enabled = false;
+    disk_hold.directory = directory_.path().string();
+    disk_watched = true;
+  }
+  ~DiskScenario() {
+    disk_hold.Release();
+    released = true;
+    requests.clear();
+    scheduler.reset();
+    pool.reset();
+    disk_watched = false;
+  }
+  static std::vector<TextRunnerToken> Long(TextRunnerToken label) {
+    std::vector<TextRunnerToken> tokens(5000);
+    std::iota(tokens.begin(), tokens.end(), label * 10'000);
+    tokens.front() = label;
+    return tokens;
+  }
+  /// Lets the calling thread read files ahead, however little memory is free.
+  /// The figures are per thread, and the scheduler's asks for the read.
+  static void ReadAhead() {
+    static thread_local const gufo::mem::HostBudgetTesting budget{
+        std::uint64_t{64} << 30, 0};
+  }
+  void Hold(DiskCall call) { disk_hold.Hold(call); }
+  void UntilHeld() {
+    Until([] { return disk_hold.Reached(); }, "a held disk call");
+  }
+  /// Waits until the write of `prompt` has ended.
+  void UntilWritten(const std::vector<TextRunnerToken>& prompt) {
+    // A live session makes a write that is under way no gain, so only its ID
+    // finds it. IDs count up in the process: one allocated now ends them.
+    const auto pending = [&](std::uint64_t id) {
+      return pool->PendingPublication(prompt, nullptr, id).has_value();
+    };
+    const auto end =
+        gufo::cache::ExecutionHistory::AllocateCheckpointId().value;
+    for (std::uint64_t id = 1; id != end; ++id)
+      Until([&] { return !pending(id); }, "the disk write");
+  }
+
+private:
+  const ::TemporaryDirectory directory_{"gufo-scheduler-scenario"};
+};
+
+void DiskWaits() {
+  {
+    DiskScenario s("a prompt waits while its checkpoint is read from disk");
+    s.Start(2, 512);
+    s.SettleCaptures();
+    s.Submit(1, {.max = 1, .tokens = s.Long(1)});
+    s.Results();
+    s.UntilWritten(s.Long(1));
+    // Two short prompts, one after the other, take the sessions' places.
+    s.Submit(2, {.max = 1});
+    s.Results();
+    s.Submit(3, {.max = 1});
+    s.Results();
+    std::shared_ptr<const std::atomic<bool>> read;
+    s.At("advance 4 #0", [&] {
+      s.ReadAhead();
+      s.Hold(DiskCall::kRead);
+      s.Submit(1, {.max = 1, .tokens = s.Long(1)});
+    });
+    s.At("advance 4 #1", [&] {
+      s.UntilHeld();
+      read = s.pool->WarmDisk(s.Long(1), nullptr, 0);
+      s.Phases({1, 4});
+    });
+    s.At("advance 4 #3", [&] {
+      disk_hold.Release();
+      Until([&] { return read->load(); }, "the read");
+      Line("read");
+    });
+    s.Submit(4, {.max = 6});
+    s.UntilTerminal(4);
+    s.Results();
+  }
+  {
+    // The read ends only after each of them did.
+    DiskScenario s("stopped while a checkpoint is read from disk");
+    s.Start(4, 512);
+    s.SettleCaptures();
+    s.Submit(1, {.max = 1, .tokens = s.Long(1)});
+    s.Results();
+    s.UntilWritten(s.Long(1));
+    for (const TextRunnerToken label : {2, 3, 8, 9}) {
+      s.Submit(label, {.max = 1});
+      s.Results();
+    }
+    s.At("advance 4 #0", [&] {
+      s.ReadAhead();
+      s.Hold(DiskCall::kRead);
+      s.Submit(5, {.max = 1, .tokens = s.Long(1)});
+      s.Submit(6, {.max = 1, .tokens = s.Long(1)});
+      s.Submit(7,
+               {.max = 1, .deadline = milliseconds(1000), .tokens = s.Long(1)});
+    });
+    s.At("advance 4 #1", [&] {
+      s.UntilHeld();
+      s.Phases({4, 5, 6, 7});
+      s.Cancel(5);
+    });
+    s.At("advance 4 #2", [&] {
+      s.Phases({4, 5, 6, 7});
+      s.Disconnect(6);
+    });
+    s.At("advance 4 #3", [&] {
+      s.Phases({4, 5, 6, 7});
+      Pass(1000);
+    });
+    s.At("advance 4 #4", [&] {
+      s.Phases({4, 5, 6, 7});
+      disk_hold.Release();
+    });
+    s.Submit(4, {.max = 6});
+    s.UntilTerminal(4);
+    s.Results();
+  }
+  // Request 5 repeats a prompt whose only checkpoint is still being written.
+  const auto write = [](DiskScenario& s, std::size_t capacity = 2) {
+    s.Start(capacity, 512);
+    s.SettleCaptures();
+    s.At("advance 1 #0", [&] { s.Hold(DiskCall::kWrite); });
+    s.Submit(1, {.max = 1, .tokens = s.Long(1)});
+    s.Results();
+    s.UntilHeld();
+  };
+  const auto next_turn = [](DiskScenario& s, TextRunnerToken label = 5,
+                            std::optional<milliseconds> deadline = {}) {
+    auto tokens = s.Long(1);
+    tokens.push_back(7);
+    s.Submit(label,
+             {.max = 1, .deadline = deadline, .tokens = std::move(tokens)});
+  };
+  {
+    // Nothing runs meanwhile: the cache writes only beside idle sessions.
+    DiskScenario s("a prompt waits while its prefix is written to disk");
+    write(s);
+    next_turn(s);
+    const auto epoch = capture_epoch.load();
+    Until([&] { return capture_epoch > epoch + 2; }, "the scheduler's polls");
+    s.Phases({5});
+    disk_hold.Release();
+    s.Results();
+  }
+  {
+    // The write ends only after each of them did.
+    DiskScenario s("stopped while a prefix is written to disk");
+    write(s, 4);
+    // Each takes its session before the next arrives, so none is queued
+    // behind another.
+    next_turn(s, 5);
+    s.UntilSessions(1);
+    next_turn(s, 6);
+    s.UntilSessions(2);
+    next_turn(s, 7, milliseconds(1000));
+    s.UntilSessions(3);
+    const auto epoch = capture_epoch.load();
+    Until([&] { return capture_epoch > epoch + 2; }, "the scheduler's polls");
+    s.Phases({5, 6, 7});
+    s.Cancel(5);
+    s.UntilTerminal(5);
+    s.Phases({5, 6, 7});
+    s.Disconnect(6);
+    s.UntilTerminal(6);
+    s.Phases({5, 6, 7});
+    Pass(1000);
+    s.UntilTerminal(7);
+    disk_hold.Release();
+    s.Results();
+  }
+  {
+    // The write is still held when the wait ends; request 5 prefills again.
+    // The cache finds the write worth waiting for too, but its session's
+    // admission does not wait a second time.
+    DiskScenario s("a prompt waits for a write no longer than its prefill");
+    s.control->cost = gufo::cache::CostEstimate{
+        .d = 0.001, .ram_bytes_per_second = 1e9, .disk_bytes_per_second = 1e9};
+    write(s);
+    s.At("advance 4 #1", [&] { next_turn(s); });
+    s.At("advance 4 #3", [&] {
+      s.Phases({4, 5});
+      Pass(6000);
+    });
+    s.Submit(4, {.max = 6});
+    s.UntilTerminal(4);
+    s.Results();
+  }
+}
+
 void SharedState() {
   const auto counts = [](Scenario& s) {
     const auto state = s.scheduler->SharedStateSnapshot();
@@ -1603,7 +2015,12 @@ int main(int argc, char** argv) {
   Shutdown();
   ShutdownWaiting();
   Prefixes();
+  DiskWaits();
   SharedState();
+  if (skipped_syncs == 0) {
+    std::cerr << "the cache syncs in a way that this test does not replace\n";
+    return 1;
+  }
   return gufo::test::Finish(argc, argv,
                             "text_generation_scheduler_scenario_test",
                             GUFO_TEXT_SCHEDULER_SCENARIOS);

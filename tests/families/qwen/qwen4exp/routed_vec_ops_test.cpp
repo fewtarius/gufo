@@ -137,6 +137,11 @@ std::vector<float> Run(int type, const void* w, const std::vector<float>& x,
   return out;
 }
 
+/// Eight-row waves exist for Q6_K only.
+bool HasRoute(int type, int route) {
+  return type == kQ6K || route < 0 || ((route >> 8) & 0xF) != 8;
+}
+
 const int kRoutes[] = {-1,
                        (4 << 8) | (2 << 4),
                        (4 << 8) | (8 << 4),
@@ -187,6 +192,8 @@ int Test() {
         const auto x = Inputs(slots, seed);
         const auto want = Run(type, w, x, ids, kExperts, 0);
         for (const int route : kRoutes) {
+          if (!HasRoute(type, route))
+            continue;
           ++cases;
           const auto got = Run(type, w, x, ids, kExperts, route);
           if (std::memcmp(got.data(), want.data(),
@@ -639,6 +646,8 @@ int Bench(int reps, int only_slots) {
              {0, (4 << 8) | (2 << 4), (4 << 8) | (8 << 4), (8 << 8) | (2 << 4),
               (1 << 12) | (4 << 8) | (2 << 4), (1 << 12) | (4 << 8) | (8 << 4),
               (1 << 12) | (8 << 8) | (2 << 4)}) {
+          if (!HasRoute(type, route))
+            continue;
           hipEvent_t start;
           hipEvent_t stop;
           CheckHip(hipEventCreate(&start), "event");

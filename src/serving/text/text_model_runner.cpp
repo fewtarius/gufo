@@ -13,16 +13,15 @@
 #include <stdexcept>
 #include <utility>
 
+#include "gufo/text_scheduler.h"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/runtime/cache/ledger.hpp"
+#include "src/runtime/diagnostics/machine_inventory.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/serving/text/component_text_cache.hpp"
-#include "src/serving/text/generation_metrics.hpp"
-#if defined(ENGINE_ENABLE_HIP)
-#include "src/runtime/hip/expert_stream/store.hpp"
-#endif
+#include "src/serving/text/expert_cache_grant.hpp"
 
 namespace gufo::server {
 
@@ -134,6 +133,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
   if (!request.tools.empty() &&
       request.tool_choice != ChatRequest::ToolChoice::kNone) {
     std::vector<sampling::JsonConstraint::Tool> tools;
+    sampling::JsonConstraint::RequestWork work;
     const bool required =
         request.tool_choice == ChatRequest::ToolChoice::kRequired;
     const auto native_syntax = runner.ToolGrammarSyntax(request);
@@ -150,9 +150,9 @@ std::optional<ChatRequest> ConstrainChatRequest(
       const bool enforce = strict && strict->as_bool();
       auto schema = json::parse(tool.parameters_json);
       auto native = syntax ? sampling::JsonConstraint::ToolParameters(
-                                 schema, enforce, *syntax)
+                                 schema, enforce, *syntax, &work)
                            : sampling::JsonConstraint::ToolParameters(
-                                 schema, enforce, format);
+                                 schema, enforce, format, &work);
       tools.emplace_back(tool.name, std::move(native));
     }
     const bool parallel =
@@ -314,10 +314,16 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
               << state_count << " sessions at " << descriptor.max_context
               << "-token context need " << describe(per_request)
               << " each, but only " << describe(capacity)
-              << " of device memory is available, and "
+              << " of GPU memory is available, and "
               << describe(mem::StateReserveBytes(capacity))
               << " of that has to stay free for the page pool to grow a "
-                 "session without compacting; ";
+                 "session without compacting";
+      // The kernel charges GPU memory to two budgets. Weights in managed memory
+      // count only against the RAM one, so either can be the one that is short.
+      if (const auto gtt = diagnostics::QueryGtt())
+        message << "; GTT limit " << describe(gtt->total_bytes);
+      message << "; available RAM " << describe(ext::HostAvailableBytes())
+              << "; ";
       if (fitting == 0) {
         message << "no session fits at this context";
       } else {
@@ -587,93 +593,8 @@ struct TextRunnerPool::Impl {
                     host_headroom_bytes.load(std::memory_order_relaxed) / 2);
   }
 
-  // A streamed model's expert cache fills the host down to its own floor on
-  // purpose, so below the host reserve is its steady state, not pressure.
-  // Below that floor (or the free CMA pages), another process took the
-  // memory. Missing without streaming, and for a cache in the GPU's dedicated
-  // memory, which leaves the host alone and frees none of it: the host
-  // reserve applies.
-  std::optional<std::uint64_t> ExpertReserve(
-      const ext::HostMemorySample& sample) const {
-#if defined(ENGINE_ENABLE_HIP)
-    if (const auto* store = validated.resources.expert_cache.store;
-        store && !store->InDeviceMemory())
-      return std::max<std::uint64_t>(sample.cma_free, store->FloorBytes());
-#endif
-    (void)sample;
-    return std::nullopt;
-  }
-
-  // The store also stops at its floor of room under the cgroup
-  // (ext::HostAvailableBytes), which MemAvailable does not see. Folds that
-  // room into `sample.available`, so that measured against `reserve` a
-  // cgroup below the floor is pressure, and one with room is required to
-  // restore. The cgroup has no CMA pages: it is held to the floor itself.
-  ext::HostMemorySample ExpertSample(ext::HostMemorySample sample,
-                                     std::uint64_t reserve) const {
-#if defined(ENGINE_ENABLE_HIP)
-    const auto floor = validated.resources.expert_cache.store->FloorBytes();
-    const auto extra = reserve - std::min(reserve, floor);
-    if (sample.cgroup_available <
-        sample.available - std::min(sample.available, extra))
-      sample.available = sample.cgroup_available + extra;
-#else
-    (void)reserve;
-#endif
-    return sample;
-  }
-
-  // Under pressure the expert cache gives memory back first: its coldest
-  // experts cost less than the prompt cache's checkpoints, and it is the
-  // largest holder. It is restored to its grant once what it gave back is
-  // free again: more than the floor, the released bytes and a margin are
-  // available. Updates `sample` after a release.
-  void RelieveExperts(ext::HostMemorySample& sample, std::uint64_t reserve) {
-#if defined(ENGINE_ENABLE_HIP)
-    auto* store = validated.resources.expert_cache.store;
-    const std::uint64_t relief = ComponentTextCache::kHostPressureReliefBytes;
-    if (sample.available < reserve) {
-      const auto shortfall = reserve - sample.available;
-      const auto start = std::chrono::steady_clock::now();
-      const auto released = store->Release(shortfall + relief);
-      if (released || !expert_pressure_reported)
-        Logger::Warn(
-            "cache",
-            "schema=component-cache-v1 event=expert_cache_release "
-            "shortfall_bytes=" +
-                std::to_string(shortfall) + " released_bytes=" +
-                std::to_string(released) + " cache_bytes=" +
-                std::to_string(store->GetStats().cache_bytes) + " ms=" +
-                std::to_string(std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - start)
-                                   .count()) +
-                " floor_bytes=" + std::to_string(reserve) + " " +
-                ext::DescribeHostMemory(sample));
-      expert_pressure_reported = true;
-      if (released)
-        sample = ExpertSample(HostSample(), reserve);
-      return;
-    }
-    expert_pressure_reported = false;
-    // Restore also when Release held the cache without freeing anything (it
-    // was empty): Restore returns 0 when nothing is held back.
-    const auto released = store->ReleasedBytes();
-    if (sample.available > reserve + released + kExpertRestoreMarginBytes)
-      if (const auto raised = store->Restore())
-        Logger::Info("cache",
-                     "schema=component-cache-v1 event=expert_cache_restore "
-                     "raised_bytes=" +
-                         std::to_string(raised) + " " +
-                         ext::DescribeHostMemory(sample));
-#else
-    (void)sample;
-    (void)reserve;
-#endif
-  }
-  bool expert_pressure_reported{};
-  static constexpr std::uint64_t kExpertRestoreMarginBytes = std::uint64_t{256}
-                                                             << 20;
   ValidatedRunner validated;
+  ExpertCacheRelief expert_relief{validated.resources.expert_cache.store};
   // Declared before the cache: the cap outlives the sessions' regions.
   SharedStateCap shared_state_cap;
   std::unique_ptr<ComponentTextCache> component_cache;
@@ -1766,7 +1687,7 @@ void TextRunnerPool::Request::Advance() {
   impl_->CapturePromptSnapshot();
   impl_->state_reusable = false;
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
-  Metrics().decode_submission_rows.Observe(1);
+  gufo_text_metrics_decode_rows(1);
   impl_->runner->Advance(state, impl_->pending_selection->token);
   impl_->pending_selection.reset();
   impl_->state_reusable = true;
@@ -1799,7 +1720,7 @@ TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
   impl_->CapturePromptSnapshot();
   impl_->state_reusable = false;
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
-  Metrics().decode_submission_rows.Observe(1);
+  gufo_text_metrics_decode_rows(1);
   auto step = impl_->runner->DecodeStep(state, max_tokens, impl_->sampler);
   if (step.selections.size() > max_tokens ||
       (step.selections.empty() && !step.stop)) {
@@ -1990,10 +1911,11 @@ const TextModelRunner& TextRunnerPool::runner() const noexcept {
 void TextRunnerPool::Idle() const {
   impl_->validated.runner->Idle();
   auto sample = impl_->HostSample();
-  auto reserve = impl_->ExpertReserve(sample);
+  auto reserve = impl_->expert_relief.Reserve(sample);
   if (reserve) {
-    sample = impl_->ExpertSample(sample, *reserve);
-    impl_->RelieveExperts(sample, *reserve);
+    sample = impl_->expert_relief.Sample(sample, *reserve);
+    impl_->expert_relief.Relieve(sample, *reserve,
+                                 [this] { return impl_->HostSample(); });
   } else {
     // Relief acts on the same loss admission refuses on: memory this host lost
     // since the load, not the small drift the load's own later allocations and
@@ -2011,8 +1933,9 @@ void TextRunnerPool::Idle() const {
 
 std::optional<std::uint64_t> TextRunnerPool::AdmissionShortfall() const {
   const auto sample = impl_->HostSample();
-  if (const auto reserve = impl_->ExpertReserve(sample)) {
-    const auto available = impl_->ExpertSample(sample, *reserve).available;
+  if (const auto reserve = impl_->expert_relief.Reserve(sample)) {
+    const auto available =
+        impl_->expert_relief.Sample(sample, *reserve).available;
     const auto shortfall = available < *reserve ? *reserve - available : 0;
     if (shortfall <= *reserve / 2)
       return std::nullopt;
@@ -2124,8 +2047,7 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  Metrics().decode_submission_rows.Observe(
-      static_cast<double>(advances.size()));
+  gufo_text_metrics_decode_rows(static_cast<double>(advances.size()));
   impl_->validated.runner->AdvanceBatch(advances);
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (!failures[i]) {
@@ -2178,7 +2100,7 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  Metrics().decode_submission_rows.Observe(static_cast<double>(decodes.size()));
+  gufo_text_metrics_decode_rows(static_cast<double>(decodes.size()));
   auto steps = impl_->validated.runner->DecodeBatch(decodes);
   if (steps.size() != requests.size()) {
     throw std::runtime_error(
@@ -2392,9 +2314,11 @@ bool TextRunnerPool::AlignToLiveFrontier(
     std::shared_ptr<const TextPromptContext>& context,
     const std::vector<std::uint8_t>& selection,
     std::size_t& cache_prefix_tokens, bool chat_template) const {
+  // The limit is exclusive. MaxPromptTokens is below the context, and below the
+  // end of the shared state where that comes first.
   return impl_->component_cache->AlignToLiveFrontier(
-      prompt, context, cache_prefix_tokens,
-      impl_->validated.descriptor.max_context, chat_template, selection);
+      prompt, context, cache_prefix_tokens, MaxPromptTokens() + 1,
+      chat_template, selection);
 }
 
 }  // namespace gufo::server

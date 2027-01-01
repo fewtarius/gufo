@@ -35,9 +35,6 @@
       "profile.hpp": [
         "src/runtime/hip/profile.hpp",
         "src/runtime/sched/profile.hpp"
-      ],      "video.hpp": [
-        "src/cli/video/video.hpp",
-        "src/ext/video.hpp"
       ]
     }
   },
@@ -50,11 +47,11 @@
       "src/families/qwen/qwen4exp_engine/engine.cpp": 3100,
       "src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp": 3100,
       "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
-      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3038,
-      "src/runtime/constraint/json_constraint.cpp": 3497,
-      "src/serving/text/component_text_cache.cpp": 4694,
-      "src/serving/text/text_generation_scheduler.cpp": 3453,
-      "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340
+      "src/families/qwen/qwen4exp_engine/engine.cpp": 3100,
+      "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
+      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3132,
+      "src/serving/text/component_text_cache.cpp": 4634,
+      "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3341
     }
   }
 }

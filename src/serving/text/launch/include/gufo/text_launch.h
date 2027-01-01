@@ -90,9 +90,6 @@ typedef struct GufoTextLaunch {
   bool min_draft_tokens_given;
   bool draft_policy_given;
 
-  /* Any LoRA option. */
-  bool lora_given;
-
   /* TP=2. */
   bool tp_supported;
   uint32_t tp_world_size;
@@ -136,10 +133,6 @@ typedef struct GufoTextHost {
   bool (*sampling_valid)(void* context);
   /* Whether the model file carries an MTP block of its own. */
   bool (*has_own_mtp)(void* context);
-  /* Reads a TP address, HOST:PORT; false when it is none. */
-  bool (*split_tp_address)(void* context, GufoServeBytes address,
-                           GufoServeWriteFn write_host, void* write_ctx,
-                           uint16_t* port);
   /* The drafter the runner opens with. `off`: --speculative off. */
   void (*set_drafter)(void* context, GufoTextDrafter drafter, bool off,
                       GufoServeBytes model_path);

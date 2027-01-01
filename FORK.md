@@ -134,8 +134,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | File | Why |
 |---|---|
 | `src/ext/text.hpp` | The dialect contract carries the per-argument and per-call scan offsets the recovery path needs, and a `prefill_grid_tokens` capability. The offsets are live; `prefill_grid_tokens` is declared but unread, the checkpoint grid having moved to `prefill_alignment`. |
-| `src/cli/command_failure.hpp`, `src/cli/text/text_model.cpp`, `src/cli/transcribe/transcribe.cpp`, `src/cli/video/video.cpp`, `src/cli/dispatch/cpp/{speak,diagnose}_shim.cpp` | The Rust command line calls each one-shot command through a `noexcept` shim, so a command that throws (a drafter that cannot be opened, for one) aborted the process with a core dump. The shim reports the exception, on stderr or as the command's failure reason, and exits 1 instead. `serve` keeps terminating, which its process handlers report. |
-| `src/cli/diagnose/diagnose.cpp`, `src/cli/dispatch/src/machine.rs` | `GUFO_SUPPORTED_HIP_ARCHITECTURES` admits the RDNA 3 `gfx11xx` and `gfx12xx` parts beside the RDNA 3.5 APUs, so the inventory reports them as supported and the check names the set it accepts. |
+| `src/runtime/diagnostics/gpu_architecture.hpp`, `src/runtime/diagnostics/machine_inventory/src/{arch,compatibility,inventory}.rs`, `src/cli/src/diagnose/machine.rs` | `GUFO_SUPPORTED_HIP_ARCHITECTURES` admits the RDNA 3 `gfx11xx` and `gfx12xx` parts beside the RDNA 3.5 APUs, so the inventory reports them as supported and the check names the set it accepts. The C++ rule lives in `gpu_architecture.hpp`; the Rust reader and the compatibility wording carry the same set, and `gpu_architecture_test` pins the case-insensitive PCI-id lookup. |
 | `src/serving/text/text_model_runner.cpp` | An automatic RAM budget that the host narrows serves without RAM checkpoints instead of refusing to start; only an explicit `--cache-ram-bytes` refuses. `--cache-ram-bytes` itself is parsed by the Rust command line in `src/cli/dispatch`. |
 | `src/models/qwen/hip/dflash.hpp`, `src/models/qwen/hip/dflash/{executor.cpp,model.cpp}` | Device-side target-context injection, a rewind of the injected frontier, a persistent snapshot of that frontier, and a creation overload for a target that is not a `QwenGpuModel`. A BF16 draft artifact's block matrices are quantized to Q8_0 on device at load: the same proposal round reads them all, and on Laguna's 2.1 GB drafter that read is 30.9 vs 29.0 tok/s (same accepted drafts). |
 | `src/models/qwen/dflash_weights.{hpp,cpp}` | DFlash v1 weight loading. The Laguna drafter is a v1 model. |
@@ -159,7 +158,7 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `src/runtime/hip/memory_fault.{hpp,cpp}`, `address_space.{hpp,cpp}`, `scratch_arena.{hpp,cpp}`, `state_{lendable_range,page_pool,region,shared_page}.{hpp,cpp}` | The GPU memory fault reporter: ROCr's system event handler (`hsa_amd_register_system_event_handler`, resolved from the loaded ROCr) logs the faulting address, its reason bits, the gufo buffer that owns it (state region geometry and page state, parked slot, scratch arena page and set, pool scratch slot, lendable page), the `/proc/self/maps` VMA and host memory. Owner lookups take try_lock. `PagePool::ForDevice` and the qwen4exp `Executor::Create` install it. |
 | `src/models/embedding_gemma2/extension.cmake` | Links `gufo_npu`, which the NPU encoder, audio tower and vision tower it compiles call. |
 | `src/platform/npu/CMakeLists.txt` | A GPU-only tree (no XRT under `AUTO`, or `GUFO_ENABLE_NPU=OFF`) builds no backend module to load, and probing reports no device. |
-| `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, and the link fixes below. A model's own suites register in its own `tests/CMakeLists.txt`. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` and `gufo_mem_hip` link `gufo_logging`, because the runtime diagnostics above live in those libraries. `gufo_diagnostics` carries `src/cli/extension_diagnostics.cpp` and links `gufo_ext_runtime`, because `src/cli/diagnose/diagnose.cpp` calls it and every target that links the diagnostics library needs the symbols. `platform_publish_test` links `gufo_platform`, which owns both `publish.cpp` and the `os_info.cpp` leaf whose `RandomU64` its Windows branch calls. |
+| `CMakeLists.txt` | The KV codec in `gufo_core` (`src/runtime/quant/kv_codec`), its test, and the link fixes below. A model's own suites register in its own `tests/CMakeLists.txt`. `GUFO_ENABLE_NPU` defaults to `AUTO`: the NPU module builds where XRT is present and a host without it builds the rest of the tree unchanged, because this fork's own models run on the GPU. `ON` requires XRT; `OFF` builds a GPU-only tree. `gufo_cache_hip` and `gufo_mem_hip` link `gufo_logging`, because the runtime diagnostics above live in those libraries. `gufo_diagnostics` now carries `src/serving/program/model/cpp/diagnose.cpp`, the C++ half of the Rust diagnostics command, and `src/cli/extension_diagnostics.cpp` is gone with v0.46.0's Rust move. `platform_publish_test` links `gufo_platform`, which owns both `publish.cpp` and the `os_info.cpp` leaf whose `RandomU64` its Windows branch calls. |
 | `cmake/GufoNpuDesigns.cmake` | `find_program` also looks in `<GUFO_XRT_INCLUDE_DIR>/../bin` for `xclbinutil`, which aiecc runs as its last step. A Linux XRT install keeps it out of `PATH`, so the design build failed on any host configured without XRT's bin directory exported. |
 | `cmake/GufoExtensionDiscovery.cmake`, `tests/extensions/discovery_test.py` | A lock-mode selection excludes an extension whose manifest leaves out the platform, as discovery does, instead of failing the configure: `extensions.lock` names `laguna`, which is Linux-only, and the Windows release package builds from the lock. An explicit `-DGUFO_EXTENSIONS=` selection still refuses one. |
 | `tools/ci/source-layout.json` | The duplicate names the fork's own files share with upstream's (`profile.hpp`, `ledger.*`, `adapter.hpp`, ...) and the size caps for the fork-edited sources that sit above the limit. |
@@ -170,6 +169,54 @@ and self-contained; `git diff v0.40.0 -- src` lists the whole of the change.
 | `src/models/deepseek41flash/{runner.cpp,tool_calls.cpp}`, `kernels/rocm/mmq/{common.hip.hpp,ds41_ggml_stubs.h,vendors/hip.h}`, `dspark_sampler.hpp` | Compiler-warning and diagnostics fixes: `static inline` helpers in the vendored headers, the `logprobs` and `terminal_logprobs` defaults in the runner's stop paths, and the tool-dialect hooks. |
 | `src/models/qwen/tests/qwen27b/CMakeLists.txt` | The serving test drives the Qwen model directly, so it links `gufo_qwen_hip` and `gufo_qwen_vision`, and follows the serving API drift. |
 | `extensions.lock` | Adds `laguna` to upstream's shipped selection. Every other entry is upstream's. |
+
+### What the v0.46.0 merge needed
+
+v0.46.0 is the largest Rust move yet: the text request path, the request
+scheduler (with its C ABI in `src/serving/text/scheduler`), the media services,
+the program/model host and the diagnostics reports were rewritten in Rust.
+Eleven C++ files the fork had edited were deleted upstream and their carries
+were re-homed:
+
+- `src/serving/text/text_generation_scheduler.cpp` (and its headers):
+  `LogStateWait` gained a level and `state_preempted` is logged at `kWarn`;
+  `ReportCaptureStall` reports a capture parked over 60 s once. Both are now in
+  `src/serving/text/scheduler/src/` (`log.rs` gains `Level::Warn`, `state.rs`,
+  `finish.rs`, `worker.rs` + `request.rs` fields), together with
+  `cache_snapshot_ms=` in the generation log (`backend/src/result.rs`).
+- `src/runtime/diagnostics/{system_inventory,compatibility,fingerprint,artifact_validator,gpu_architecture}.*`
+  and `src/cli/diagnose/diagnose.cpp`: the wider GPU set and the 8ce7ccbeb fixes
+  (unknown PCI id leaves the architecture empty; case-insensitive lookup) are
+  in `machine_inventory/src/arch.rs`, `inventory.rs` and `compatibility.rs`, and
+  the `machine_inventory_test` cross-check now compares against the fork's
+  `gpu_architecture.hpp` rule. The machine goldens and the diagnostic-artifact
+  goldens were regenerated for the wider set (gfx1100 is supported).
+- `src/cli/command_failure.hpp` and the `noexcept` shims (`src/cli/text/`,
+  `src/cli/transcribe/`, `src/cli/video/`, `src/cli/dispatch/cpp/`) are gone:
+  upstream's Rust dispatcher passes the result through `GufoCliOut` and reports
+  failures itself, so the guard has no caller left. `src/cli/command_failure.hpp`
+  was removed with them.
+- `src/serving/text/generation_metrics.hpp` and `scheduled_text_request.hpp` are
+  superseded by `backend/src/result.rs` and the scheduler's ABI.
+
+Other merge repairs: `qwen4exp_engine/rocm/device_model.cpp` had four
+`allocations.push_back(ptr)` restored by the auto-merge where the fork uses
+`Track(ptr)` (a packed-arena slice must not be recorded for its own `hipFree`);
+`src/models/qwen/hip/arena.cpp` keeps the fork's MoE scratch inside upstream's
+new `TakeBuffers`, and its `Count` path; `dflash/model.cpp` re-applies the v1
+support and the BF16->Q8_0 requant onto the new `DeviceWeights` accounting;
+`text_model_runner.cpp` keeps the settled-reserve helpers beside upstream's
+`ExpertCacheRelief`; `video_jobs` takes the `Ending` guard (which subsumes the
+fork's publish-after-change fix); `src/runtime/hip/bandwidth.cpp` keeps the
+error-checked transfers and RAII cleanup while the statistics move to Rust;
+`managed_alloc_test` gains the `hipFree` its fake HIP lacked.
+
+`tests/runtime/hip/uncounted_allocations.json` grew the qwen engine's entries
+(`PackBlockMatrix`'s requant, `prefill_chunk.cpp`'s profile slab, one more
+snapshot plane). Four clang-format violations remain in files untouched by the
+merge (`rr_gemm.hpp`, `host_pressure*`, `video_jobs_scenario_test.cpp`); they
+are the host clang-format 20 disagreeing with the pinned one, as AGENTS.md
+notes.
 
 ### What the v0.45.0 merge needed
 

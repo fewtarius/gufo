@@ -4,8 +4,7 @@
 /* What a `gufo serve` launcher written in Rust needs from the C++ server
  * around it (ServeLaunchContext): the provider options, the checks and
  * process setup every modality shares, the model runner, stderr and the model
- * load log. The
- * launchers' own functions, such as gufo_embed_launch, take it. */
+ * load log. A GufoServeLaunch or a launcher's own function takes it. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -66,7 +65,22 @@ typedef struct GufoServeHost {
    * weights load later. */
   void (*load_completed)(void* context, GufoServeBytes details,
                          bool gpu_loaded);
+  /* What only this modality's launch needs, as its header says, or null. */
+  const void* modality;
 } GufoServeHost;
+
+/* A launch whose Rust caller owns the service it starts. */
+typedef struct GufoServeLaunch {
+  void* context;
+  /* Runs the launch, once. Sets `service` when the server should start, to
+   * the type its modality has; otherwise returns the exit status after the
+   * error was reported. */
+  int32_t (*launch)(void* context, const GufoServeHost* host,
+                    const void** service);
+  /* Drops the service: no request runs any more, and the runner is still
+   * loaded. */
+  void (*release)(void* context);
+} GufoServeLaunch;
 
 /* The server options every modality shares. */
 typedef struct GufoServeServerOptions {

@@ -10,8 +10,8 @@
 /// Tokens one dense vector projection takes per launch.
 constexpr int MMVQ_MAX_BATCH_SIZE = 8;
 
-/// Rows one wide gated routed projection takes per launch.
-constexpr int MMVQ_MAX_ROUTED_BATCH = 64;
+/// Q4_K/Q5_K verification: 16 sessions of up to 8 rows each.
+constexpr int MMVQ_MAX_ROUTED_BATCH = 128;
 
 /// Rows of one grouped Q8_0 gate/up launch (mul_mat_vec_moe_gated).
 constexpr int MMVQ_MAX_Q8_0_GATED_BATCH = 16;

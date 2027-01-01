@@ -11,8 +11,8 @@ MIT). `UD-Q2_K_XL` is more accurate than `UD-IQ2_XXS` and decodes slower;
 
 - **Strix Halo (128 GiB):** run `UD-IQ2_XXS` (`deepseek41`), streamed, with
   DSpark ([command](#run)).
-- **Gorgon Halo (192 GiB) or [two Strix Halo machines](../two-machines/README.md):**
-  run `UD-Q2_K_XL` (`deepseek41-q2`, [command](#run)).
+- **Gorgon Halo (192 GiB) or [two machines](../two-machines/README.md):**
+  run `UD-Q2_K_XL` (`deepseek41-q2`, [command](#run)); one of each also runs `UD-Q4_K_XL`.
 
 ## Files
 
@@ -34,10 +34,10 @@ to use Unsloth's 189 GiB `MXFP8` table with `UD-IQ2_XXS`, link it there ([ROCm n
 gufo model install deepseek41-q2  # any model ID; adds DSpark and the image projector
 ```
 
-The backbone is larger than a 128 GiB system's memory, so Gufo keeps its dense
-weights resident and reads routed experts from the SSD into a cache that fills
-the free memory. Put the files on a fast NVMe drive. `--expert-cache-bytes N`
-caps the cache to leave memory for other work.
+The backbone is larger than a 128 GiB system's memory, so Gufo keeps its dense weights
+resident and reads routed experts from the SSD into a cache that fills the free memory. Put
+the files on a fast NVMe drive. `--expert-cache-bytes N` caps the cache.
+[`--stream-experts=false`](nemochonk-nano.md#systems-with-64-gb-of-memory) never streams.
 
 Downloads can leave a file scattered on the drive. Rewriting each file once speeds
 up expert reads (as of December 2026, 3.40 to 3.67 GiB/s on Strix Halo). Stop Gufo
@@ -74,12 +74,12 @@ gufo serve llm --model $M --stream-experts --sessions 1
 ```
 
 `gufo serve` [downloads](README.md#model-files) a model that isn't installed; install
-these beforehand to rewrite the files before the first start. The model ID also loads
-the DSpark drafter and the image projector. Add
-`--cache-disk ./cache` to keep prompt-cache checkpoints across restarts, and
-[`--lora`](../lora.md) for GGUF text adapters. With **DSpark** the drafter proposes
-tokens and the model keeps only the ones it agrees with; **AR**
-(`--speculative off`) produces one token per step.
+these beforehand to rewrite the files before the first start. The model ID also loads the
+DSpark drafter and the image projector. Add `--cache-disk ./cache` to keep prompt-cache
+checkpoints across restarts, and [`--lora`](../lora.md) for GGUF text adapters. With
+**DSpark** the drafter proposes tokens and the model keeps only the ones it agrees with;
+**AR** (`--speculative off`) produces one token per step. Both modes repeat a seeded
+request's text beside other requests, except at [some prompt lengths](https://github.com/gufo-org/gufo/issues/2723).
 
 ## Thinking
 

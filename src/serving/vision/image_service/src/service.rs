@@ -1,8 +1,7 @@
 //! What a server is: its names, its model's capabilities and its adapters.
 
-use crate::adapters::{Adapter, Adapters, Listing, listings};
+use crate::adapters::{Adapter, Adapters, Listing, Schedule, listings};
 use crate::gate::Gate;
-use crate::generate::Raised;
 use crate::request::{Background, Request};
 use crate::{Failure, invalid};
 use gufo_serve_host::ServedNames;
@@ -37,12 +36,16 @@ pub struct AdapterInfo {
     pub max_rank: i32,
 }
 
-/// The runner, while a service starts.
+/// The loaded model, while a service starts.
 pub trait Model {
     /// `None` when it declares none.
-    fn capabilities(&self) -> Result<Option<Capabilities>, Raised>;
-    /// Registers the adapter at `index`.
-    fn add_adapter(&self, index: usize) -> Result<AdapterInfo, Raised>;
+    fn capabilities(&self) -> Option<Capabilities>;
+    /// Registers an adapter, with the schedule it was distilled for if any.
+    fn add_adapter(
+        &self,
+        adapter: &Adapter,
+        schedule: Option<&Schedule>,
+    ) -> Result<AdapterInfo, Failure>;
     fn log(&self, line: &[u8]);
 }
 
@@ -51,6 +54,8 @@ pub struct Service {
     names: ServedNames,
     capabilities: Option<Capabilities>,
     adapters: Vec<Adapter>,
+    /// What the model said of each adapter.
+    infos: Vec<AdapterInfo>,
     /// Names and scales a request without adapters gets, in order.
     defaults: Vec<(Vec<u8>, f32)>,
     pub(crate) gate: Gate,
@@ -62,15 +67,19 @@ impl Service {
         adapters: Adapters<'_>,
         model: &impl Model,
     ) -> Result<Self, Failure> {
-        if names.primary.is_empty() {
-            return invalid("image model ID must not be empty");
-        }
-        let capabilities = model.capabilities()?;
+        let capabilities = model.capabilities();
         adapters.check()?;
-        for (index, Adapter { name, file, .. }) in adapters.files.iter().enumerate() {
-            let info = model.add_adapter(index)?;
-            let numbers =
+        let mut infos = Vec::new();
+        for adapter in &adapters.files {
+            let Adapter { name, file, .. } = adapter;
+            let schedule = adapters.schedules.iter().find(|(owner, _)| owner == name);
+            let schedule = schedule.map(|(_, schedule)| schedule);
+            let info = model.add_adapter(adapter, schedule)?;
+            let mut numbers =
                 format!(" targets={} rank={}-{}", info.targets, info.min_rank, info.max_rank);
+            if let Some(schedule) = schedule {
+                numbers += &format!(" schedule_steps={}", schedule.sigmas.len());
+            }
             model.log(
                 &[
                     b"event=lora_registered name=",
@@ -83,6 +92,7 @@ impl Service {
                 ]
                 .concat(),
             );
+            infos.push(info);
         }
         let defaults = adapters.defaults.iter().map(|lora| (lora.name.to_vec(), lora.scale));
         Ok(Self {
@@ -90,6 +100,7 @@ impl Service {
             capabilities,
             defaults: defaults.collect(),
             adapters: adapters.files,
+            infos,
             gate: Gate::default(),
         })
     }
@@ -114,6 +125,11 @@ impl Service {
 
     pub fn default_adapters(&self) -> &[(Vec<u8>, f32)] {
         &self.defaults
+    }
+
+    /// What the model said of each of [`Service::adapters`].
+    pub fn adapter_infos(&self) -> &[AdapterInfo] {
+        &self.infos
     }
 
     pub fn listings(&self) -> Vec<Listing> {

@@ -3,23 +3,18 @@
 use crate::app::{Api, Call, answer_call};
 use crate::host::{Host, Raised, bytes, view};
 use crate::reply::{Broken, Ended};
-use gufo_audio::clip::GufoTranscriptionRunner;
-use gufo_audio::speech::GufoSpeechRunner;
-use gufo_audio::{GufoAudioConversation, GufoAudioService, GufoAudioTranscriber};
-use gufo_chat_request::GufoChatSampling;
-use gufo_chat_response::{GufoChatFinishReason, GufoChatMetrics};
+use gufo_audio::GufoAudioService;
 use gufo_decision::GufoDecisionService;
 use gufo_embed::GufoEmbedService;
 use gufo_embedding_request::GufoEmbeddingOptions;
 use gufo_ffi::guard;
-use gufo_generation_parse::GufoGenerationConfig;
 use gufo_http_server::{
-    GufoHttpBytesSink, GufoHttpServer, GufoHttpServerConfig, GufoHttpSliceView, GufoWsSession,
+    GufoHttpBytesSink, GufoHttpServer, GufoHttpServerConfig, GufoHttpSliceView,
 };
 use gufo_image_service::GufoImageService;
-use gufo_media_service::GufoMediaJobs;
+use gufo_media_service::GufoMediaService;
+use gufo_text_backend::Backend;
 use gufo_video_jobs::GufoVideoJobs;
-use gufo_video_parameters::GufoVideoParameters;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use std::ffi::{c_int, c_void};
 use std::io::Read;
@@ -34,14 +29,6 @@ pub const GUFO_API_LOG_INFO: u32 = 1;
 pub const GUFO_API_LOG_ERROR: u32 = 3;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GufoApiJobs {
-    pub counted: bool,
-    pub queued: u64,
-    pub running: u64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GufoApiModel {
     pub id: GufoHttpSliceView,
@@ -51,49 +38,6 @@ pub struct GufoApiModel {
     pub capability: GufoHttpSliceView,
     pub gufo: GufoHttpSliceView,
     pub modalities: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiProps {
-    pub model: GufoHttpSliceView,
-    pub model_path: GufoHttpSliceView,
-    pub build_info: GufoHttpSliceView,
-    pub slots: usize,
-    pub shared_state: bool,
-    pub max_prompt_tokens: usize,
-    pub context: usize,
-    pub images: bool,
-    pub temperature: f64,
-    pub top_k: f64,
-    pub top_p: f64,
-    pub min_p: f64,
-    pub seed: f64,
-    pub repeat_penalty: f64,
-    pub repeat_last_n: f64,
-    pub frequency_penalty: f64,
-    pub presence_penalty: f64,
-    pub max_tokens: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiSlot {
-    pub model: GufoHttpSliceView,
-    pub context: usize,
-    pub processing: bool,
-    pub speculative: bool,
-    pub request: u64,
-    pub prompt_tokens: usize,
-    pub cached_prompt_tokens: usize,
-    pub processed_prompt_tokens: usize,
-    pub generated_tokens: usize,
-    pub remaining_tokens: usize,
-    pub prefill_ms: f64,
-    pub decode_ms: f64,
-    pub draft_rounds: usize,
-    pub draft_tokens: usize,
-    pub draft_accepted_tokens: usize,
 }
 
 #[repr(C)]
@@ -110,8 +54,6 @@ pub struct GufoApiRequestLog {
 }
 
 pub type GufoApiModelFn = Option<extern "C" fn(out: *mut c_void, model: *const GufoApiModel)>;
-pub type GufoApiPropsFn = Option<extern "C" fn(out: *mut c_void, props: *const GufoApiProps)>;
-pub type GufoApiSlotFn = Option<extern "C" fn(out: *mut c_void, slot: *const GufoApiSlot)>;
 
 pub const GUFO_API_PART_TEXT: u32 = 0;
 pub const GUFO_API_PART_IMAGE: u32 = 1;
@@ -231,11 +173,23 @@ pub struct GufoApiDecision {
     _private: [u8; 0],
 }
 
+pub type GufoApiDecisionSink = Option<
+    unsafe extern "C" fn(
+        answered: *mut c_void,
+        index: usize,
+        outcome: c_int,
+        text: *const u8,
+        len: usize,
+    ),
+>;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GufoApiDecisionRunner {
     pub service: *const GufoDecisionService,
     pub context: *mut c_void,
+    pub images: bool,
+    pub audio: bool,
     pub parse: Option<
         unsafe extern "C" fn(
             body: GufoHttpSliceView,
@@ -256,779 +210,23 @@ pub struct GufoApiDecisionRunner {
             context: *mut c_void,
             request: *const GufoApiDecision,
             model: GufoHttpSliceView,
+            milliseconds: *mut f64,
             reply: GufoHttpBytesSink,
             error: GufoHttpBytesSink,
             out: *mut c_void,
         ) -> c_int,
     >,
-}
-
-/// An image request and its images, owned by C++.
-#[repr(C)]
-pub struct GufoApiImage {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct GufoApiPixels {
-    pub width: i32,
-    pub height: i32,
-    pub data: *mut u8,
-    pub len: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiImageLora {
-    pub name: GufoHttpSliceView,
-    pub scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiImageOptions {
-    pub prompt: GufoHttpSliceView,
-    pub negative_prompt: GufoHttpSliceView,
-    pub width: i32,
-    pub height: i32,
-    pub steps: i32,
-    pub background: u32,
-    pub strength: f64,
-    pub has_guidance: bool,
-    pub guidance_scale: f32,
-    pub loras: *const GufoApiImageLora,
-    pub loras_len: usize,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GufoApiImageMetrics {
-    pub prompt_ms: f64,
-    pub denoise_ms: f64,
-    pub vae_ms: f64,
-    pub total_ms: f64,
-    pub lora_ms: f64,
-    pub resident_weight_bytes: usize,
-    pub steps: i32,
-    pub has_guidance: bool,
-    pub guidance_scale: f32,
-}
-
-pub const GUFO_API_IMAGE_OK: u32 = 0;
-pub const GUFO_API_IMAGE_INVALID: u32 = 1;
-pub const GUFO_API_IMAGE_NO_GPU_MEMORY: u32 = 2;
-pub const GUFO_API_IMAGE_FAILED: u32 = 3;
-pub const GUFO_API_IMAGE_NOT_BASE64: u32 = 4;
-pub const GUFO_API_IMAGE_DEVICE_LOST: u32 = 5;
-pub const GUFO_API_IMAGE_UNKNOWN: u32 = 6;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiImageAdapter {
-    pub name: GufoHttpSliceView,
-    pub format: GufoHttpSliceView,
-    pub targets: usize,
-    pub min_rank: i32,
-    pub max_rank: i32,
-    pub default_scale: *const f32,
-    pub active_scale: *const f32,
-}
-
-pub type GufoApiImageAdapterFn =
-    Option<unsafe extern "C" fn(out: *mut c_void, adapter: *const GufoApiImageAdapter)>;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiImageRunner {
-    pub service: *const GufoImageService,
-    pub context: *mut c_void,
-    pub steps_default: i32,
-    pub image_new: Option<unsafe extern "C" fn() -> *mut GufoApiImage>,
-    pub image_free: Option<unsafe extern "C" fn(image: *mut GufoApiImage)>,
-    pub load: Option<
-        unsafe extern "C" fn(
-            image: *mut GufoApiImage,
-            source: i32,
-            bytes: GufoHttpSliceView,
-            pixels: *mut GufoApiPixels,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> u32,
-    >,
-    pub start_from_upload: Option<unsafe extern "C" fn(image: *mut GufoApiImage) -> bool>,
-    pub set: Option<
-        unsafe extern "C" fn(
-            image: *mut GufoApiImage,
-            options: *const GufoApiImageOptions,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> u32,
-    >,
-    pub validate: Option<
+    pub max_batch: usize,
+    pub decide_batch: Option<
         unsafe extern "C" fn(
             context: *mut c_void,
-            image: *const GufoApiImage,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> u32,
+            requests: *const *const GufoApiDecision,
+            count: usize,
+            model: GufoHttpSliceView,
+            answer: GufoApiDecisionSink,
+            answered: *mut c_void,
+        ) -> usize,
     >,
-    pub run: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            image: *mut GufoApiImage,
-            seed: u64,
-            prompt: GufoHttpSliceView,
-            cancel: GufoApiCancel,
-            pixels: *mut GufoApiPixels,
-            metrics: *mut GufoApiImageMetrics,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> u32,
-    >,
-    pub lost: Option<unsafe extern "C" fn(context: *mut c_void) -> bool>,
-    pub adapters: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            adapter: GufoApiImageAdapterFn,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-}
-
-pub const GUFO_API_AUDIO_GENERATION: u32 = 0;
-pub const GUFO_API_FRAME_POSTPROCESS: u32 = 1;
-pub const GUFO_API_OBJECT_GENERATION: u32 = 2;
-
-pub const GUFO_API_MEDIA_UNSUPPORTED: u32 = 0;
-pub const GUFO_API_MEDIA_REQUIRED: u32 = 2;
-
-pub const GUFO_API_OPTION_BOOLEAN: u32 = 0;
-pub const GUFO_API_OPTION_INTEGER: u32 = 1;
-pub const GUFO_API_OPTION_NUMBER: u32 = 2;
-pub const GUFO_API_OPTION_STRING: u32 = 3;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiMediaOption {
-    pub name: GufoHttpSliceView,
-    pub kind: u32,
-    pub boolean: bool,
-    pub integer: i64,
-    pub number: f64,
-    pub text: GufoHttpSliceView,
-}
-
-#[repr(C)]
-pub struct GufoApiMediaFacts {
-    pub model: GufoHttpSliceView,
-    pub prompt: u32,
-    pub image: u32,
-    pub video: u32,
-    pub reference_audio: u32,
-    pub seed: bool,
-    pub steps: bool,
-    pub guidance: bool,
-    pub interpolate: bool,
-    pub formats: *const GufoHttpSliceView,
-    pub formats_len: usize,
-    pub factors: *const i32,
-    pub factors_len: usize,
-    pub max_width: i32,
-    pub max_height: i32,
-    pub options: *const GufoApiMediaOption,
-    pub options_len: usize,
-}
-
-/// Opaque; the C++ side owns the decoded pixels.
-#[repr(C)]
-pub struct GufoApiMediaImage {
-    private: [u8; 0],
-}
-
-/// Opaque; the C++ side owns the decoded samples.
-#[repr(C)]
-pub struct GufoApiMediaAudio {
-    private: [u8; 0],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiMediaVideo {
-    pub bytes: GufoHttpSliceView,
-    pub job: GufoHttpSliceView,
-}
-
-#[repr(C)]
-pub struct GufoApiMediaJobRequest {
-    pub suffix: GufoHttpSliceView,
-    pub check_only: bool,
-    pub video: GufoApiMediaVideo,
-    pub options: *const GufoApiMediaOption,
-    pub options_len: usize,
-}
-
-#[repr(C)]
-pub struct GufoApiAudioJob {
-    pub music: bool,
-    pub prompt: GufoHttpSliceView,
-    pub negative_prompt: GufoHttpSliceView,
-    pub lyrics: GufoHttpSliceView,
-    pub language: *const GufoHttpSliceView,
-    pub bpm: *const f64,
-    pub key: *const GufoHttpSliceView,
-    pub beats_per_bar: *const i32,
-    pub duration: *const f64,
-    pub score: GufoHttpSliceView,
-    pub score_format: GufoHttpSliceView,
-    pub plan_only: bool,
-    pub guidance: *const f32,
-    pub steps: *const i32,
-    pub seed: *const u64,
-    pub response_format: GufoHttpSliceView,
-    pub image: *mut GufoApiMediaImage,
-    pub reference_audio: *mut GufoApiMediaAudio,
-}
-
-#[repr(C)]
-pub struct GufoApiObjectJob {
-    pub prompt: GufoHttpSliceView,
-    pub image: *mut GufoApiMediaImage,
-    pub seed: *const u64,
-    pub steps: *const i32,
-    pub guidance: *const f32,
-    pub format: GufoHttpSliceView,
-}
-
-pub type GufoApiMediaFactsFn = extern "C" fn(out: *mut c_void, facts: *const GufoApiMediaFacts);
-pub type GufoApiMediaRefuseFn = extern "C" fn(
-    out: *mut c_void,
-    status: c_int,
-    param: GufoHttpSliceView,
-    message: GufoHttpSliceView,
-    code: GufoHttpSliceView,
-);
-pub type GufoApiMediaCreatedFn = extern "C" fn(
-    out: *mut c_void,
-    id: GufoHttpSliceView,
-    created_at: i64,
-    metadata: GufoHttpSliceView,
-);
-pub type GufoApiMediaPngFn =
-    extern "C" fn(out: *mut c_void, width: i32, height: i32, png: GufoHttpSliceView);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiMediaRunner {
-    pub context: *mut c_void,
-    pub jobs: *const GufoMediaJobs,
-    pub capability: u32,
-    pub facts: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            facts: GufoApiMediaFactsFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub serves:
-        Option<unsafe extern "C" fn(context: *mut c_void, model: GufoHttpSliceView) -> bool>,
-    pub decode_image: Option<
-        unsafe extern "C" fn(
-            bytes: GufoHttpSliceView,
-            width: *mut i32,
-            height: *mut i32,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ) -> *mut GufoApiMediaImage,
-    >,
-    pub image_free: Option<unsafe extern "C" fn(image: *mut GufoApiMediaImage)>,
-    pub decode_audio: Option<
-        unsafe extern "C" fn(
-            bytes: GufoHttpSliceView,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ) -> *mut GufoApiMediaAudio,
-    >,
-    pub audio_free: Option<unsafe extern "C" fn(audio: *mut GufoApiMediaAudio)>,
-    pub create_audio: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            request: *const GufoApiMediaJobRequest,
-            job: *const GufoApiAudioJob,
-            created: GufoApiMediaCreatedFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub create_upscale: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            request: *const GufoApiMediaJobRequest,
-            factor: i32,
-            created: GufoApiMediaCreatedFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub create_interpolate: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            request: *const GufoApiMediaJobRequest,
-            fps: *const f64,
-            multiplier: *const f64,
-            created: GufoApiMediaCreatedFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub create_object: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            request: *const GufoApiMediaJobRequest,
-            job: *const GufoApiObjectJob,
-            created: GufoApiMediaCreatedFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub upscale: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            image: *const GufoApiMediaImage,
-            factor: i32,
-            options: *const GufoApiMediaOption,
-            options_len: usize,
-            cancel: GufoApiCancel,
-            png: GufoApiMediaPngFn,
-            refuse: GufoApiMediaRefuseFn,
-            out: *mut c_void,
-        ),
-    >,
-}
-
-pub type GufoApiVideoParametersFn =
-    unsafe extern "C" fn(out: *mut c_void, parameters: *const GufoVideoParameters);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiVideoRunner {
-    pub context: *mut c_void,
-    pub jobs: *const GufoVideoJobs,
-    pub serves:
-        Option<unsafe extern "C" fn(context: *mut c_void, model: GufoHttpSliceView) -> bool>,
-    pub preset: Option<
-        unsafe extern "C" fn(
-            name: GufoHttpSliceView,
-            parameters: GufoApiVideoParametersFn,
-            message: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-    pub duration_frames: Option<
-        unsafe extern "C" fn(
-            seconds: GufoHttpSliceView,
-            frames: *mut i32,
-            message: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-    pub validate: Option<
-        unsafe extern "C" fn(
-            parameters: *const GufoVideoParameters,
-            message: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-    pub read_image_url: Option<
-        unsafe extern "C" fn(
-            url: GufoHttpSliceView,
-            bytes: GufoHttpBytesSink,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-    pub is_image: Option<unsafe extern "C" fn(bytes: GufoHttpSliceView) -> bool>,
-    pub payload: Option<
-        unsafe extern "C" fn(
-            prompt: GufoHttpSliceView,
-            parameters: *const GufoVideoParameters,
-            seed: u64,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> *mut c_void,
-    >,
-}
-
-/// Transcription, without a service unless the server hears.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiTranscriptionRunner {
-    pub service: *const GufoAudioService,
-    pub runner: GufoTranscriptionRunner,
-}
-
-/// Speech, without a service unless the server speaks.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiSpeechRunner {
-    pub service: *const GufoAudioService,
-    pub runner: GufoSpeechRunner,
-}
-
-pub const GUFO_API_END_OK: u32 = 0;
-pub const GUFO_API_END_MISSING: u32 = 1;
-pub const GUFO_API_END_STREAMS: u32 = 2;
-pub const GUFO_API_END_REJECTED: u32 = 3;
-pub const GUFO_API_END_TOO_LONG: u32 = 4;
-pub const GUFO_API_END_INVALID: u32 = 5;
-pub const GUFO_API_END_GENERATION: u32 = 6;
-pub const GUFO_API_END_THREW: u32 = 7;
-pub const GUFO_API_END_UNKNOWN: u32 = 8;
-
-pub const GUFO_API_CHAT_COUNT: u32 = 0;
-pub const GUFO_API_CHAT_COUNT_RESPONSES: u32 = 1;
-pub const GUFO_API_CHAT_COUNT_MESSAGES: u32 = 2;
-pub const GUFO_API_CHAT_RENDER: u32 = 3;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiTextEnded {
-    pub end: u32,
-    pub text: GufoHttpSliceView,
-    pub status: c_int,
-    pub code: GufoHttpSliceView,
-    pub retryable: bool,
-    pub has_required_bytes: bool,
-    pub has_remaining_bytes: bool,
-    pub required_bytes: u64,
-    pub remaining_bytes: u64,
-    pub count: u64,
-    pub tokens: *const u32,
-}
-
-pub type GufoApiTextEndedFn = extern "C" fn(out: *mut c_void, ended: *const GufoApiTextEnded);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiLora {
-    pub id: u32,
-    pub scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiLoraListing {
-    pub id: u64,
-    pub path: GufoHttpSliceView,
-    pub scale: f32,
-    pub task_name: GufoHttpSliceView,
-    pub prompt_prefix: GufoHttpSliceView,
-    pub steering: GufoHttpSliceView,
-}
-
-pub type GufoApiLoraFn = extern "C" fn(out: *mut c_void, adapter: *const GufoApiLoraListing);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiCompletion {
-    pub prompt: GufoHttpSliceView,
-    pub max_tokens: u32,
-    pub sampling: *const GufoChatSampling,
-    pub stops: *const GufoHttpSliceView,
-    pub stops_len: usize,
-    pub lora: *const GufoApiLora,
-    pub lora_len: usize,
-    pub cache_prompt: bool,
-    pub cache_persist: bool,
-    pub cache_capture: bool,
-    pub stream: bool,
-    pub return_progress: bool,
-    pub ignore_eos: bool,
-    pub has_logprobs: bool,
-    pub top_logprobs: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiCompleted {
-    pub text: GufoHttpSliceView,
-    pub limited: bool,
-    pub matched: bool,
-    pub cancelled: bool,
-    pub stop_sequence: GufoHttpSliceView,
-    pub prompt_tokens: u64,
-    pub cached_prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub ttft_ms: f64,
-    pub mean_inter_token_ms: f64,
-    pub max_inter_token_ms: f64,
-    pub timings: GufoHttpSliceView,
-    pub usage: GufoHttpSliceView,
-    pub log_details: GufoHttpSliceView,
-}
-
-pub type GufoApiCompletedFn = extern "C" fn(out: *mut c_void, completed: *const GufoApiCompleted);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiCaller {
-    pub request_id: GufoHttpSliceView,
-    pub client: GufoHttpSliceView,
-}
-
-/// The text model, without a context unless the server has one.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiTextRunner {
-    pub context: *mut c_void,
-    pub lora_count: usize,
-    pub serves_model:
-        Option<unsafe extern "C" fn(context: *mut c_void, name: GufoHttpSliceView) -> c_int>,
-    pub check_sampling: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            options: *const GufoChatSampling,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub complete: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            caller: *const GufoApiCaller,
-            request: *const GufoApiCompletion,
-            cancel: GufoApiCancel,
-            completed: GufoApiCompletedFn,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub tokenize: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            caller: *const GufoApiCaller,
-            text: GufoHttpSliceView,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub chat: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            caller: *const GufoApiCaller,
-            chat_use: u32,
-            body: GufoHttpSliceView,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub list_lora: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            adapter: GufoApiLoraFn,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub replace_lora: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            lora: *const GufoApiLora,
-            len: usize,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub start_chat: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            caller: *const GufoApiCaller,
-            api: u32,
-            body: GufoHttpSliceView,
-            cancel: GufoApiCancel,
-            started: *mut GufoApiStarted,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub start_completion: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            caller: *const GufoApiCaller,
-            request: *const GufoApiCompletion,
-            cancel: GufoApiCancel,
-            started: *mut GufoApiStarted,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub run: Option<
-        unsafe extern "C" fn(
-            generation: *mut GufoApiGeneration,
-            events: *const GufoApiGenerationEvents,
-            generated: *mut GufoApiGenerated,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub record: Option<unsafe extern "C" fn(generation: *const GufoApiGeneration)>,
-    pub parse_failure: Option<
-        unsafe extern "C" fn(
-            generation: *mut GufoApiGeneration,
-            ended: GufoApiTextEndedFn,
-            out: *mut c_void,
-        ),
-    >,
-    pub cancel: Option<unsafe extern "C" fn(generation: *mut GufoApiGeneration)>,
-    pub release: Option<unsafe extern "C" fn(generation: *mut GufoApiGeneration)>,
-}
-
-/// A request that the text model has admitted, with its result.
-#[repr(C)]
-pub struct GufoApiGeneration {
-    _private: [u8; 0],
-}
-
-pub const GUFO_API_BODY_CHAT: u32 = 0;
-pub const GUFO_API_BODY_RESPONSES: u32 = 1;
-pub const GUFO_API_BODY_MESSAGES: u32 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiToolNamespace {
-    pub tool: GufoHttpSliceView,
-    pub name: GufoHttpSliceView,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiStarted {
-    pub generation: *mut GufoApiGeneration,
-    pub model: GufoHttpSliceView,
-    pub stream: bool,
-    pub include_usage: bool,
-    pub return_progress: bool,
-    pub cache_persist: bool,
-    pub parallel_tool_calls: bool,
-    pub has_logprobs: bool,
-    pub top_logprobs: u32,
-    pub tool_choice: u32,
-    pub forced_tool: GufoHttpSliceView,
-    pub tools: *const GufoHttpSliceView,
-    pub tools_len: usize,
-    pub namespaces: *const GufoApiToolNamespace,
-    pub namespaces_len: usize,
-    pub parse: *const GufoGenerationConfig,
-}
-
-impl GufoApiStarted {
-    pub const NONE: Self = Self {
-        generation: std::ptr::null_mut(),
-        model: EMPTY,
-        stream: false,
-        include_usage: false,
-        return_progress: false,
-        cache_persist: false,
-        parallel_tool_calls: false,
-        has_logprobs: false,
-        top_logprobs: 0,
-        tool_choice: 0,
-        forced_tool: EMPTY,
-        tools: std::ptr::null(),
-        tools_len: 0,
-        namespaces: std::ptr::null(),
-        namespaces_len: 0,
-        parse: std::ptr::null(),
-    };
-}
-
-const EMPTY: GufoHttpSliceView = GufoHttpSliceView { data: std::ptr::null(), len: 0 };
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiLogprob {
-    pub token: GufoHttpSliceView,
-    pub logprob: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiTokenLogprobs {
-    pub entries: *const GufoApiLogprob,
-    pub len: usize,
-}
-
-#[repr(C)]
-pub struct GufoApiGenerationEvents {
-    pub call: *mut c_void,
-    pub start: Option<unsafe extern "C" fn(call: *mut c_void) -> bool>,
-    pub piece: Option<
-        unsafe extern "C" fn(
-            call: *mut c_void,
-            text: GufoHttpSliceView,
-            logprobs: *const GufoApiTokenLogprobs,
-        ) -> bool,
-    >,
-    pub progress: Option<
-        unsafe extern "C" fn(
-            call: *mut c_void,
-            total: usize,
-            cached: usize,
-            processed: usize,
-            time_ms: i64,
-        ) -> bool,
-    >,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiGenerated {
-    pub text: GufoHttpSliceView,
-    pub stop_sequence: GufoHttpSliceView,
-    pub finish_reason: GufoChatFinishReason,
-    pub cancelled: bool,
-    pub logprobs: *const GufoApiTokenLogprobs,
-    pub logprobs_len: usize,
-    pub metrics: *const GufoChatMetrics,
-    pub log_details: GufoHttpSliceView,
-    pub usage: GufoHttpSliceView,
-}
-
-impl GufoApiGenerated {
-    pub const NONE: Self = Self {
-        text: EMPTY,
-        stop_sequence: EMPTY,
-        finish_reason: GufoChatFinishReason::Stop,
-        cancelled: false,
-        logprobs: std::ptr::null(),
-        logprobs_len: 0,
-        metrics: std::ptr::null(),
-        log_details: EMPTY,
-        usage: EMPTY,
-    };
-}
-
-impl GufoApiTextRunner {
-    pub const NONE: Self = Self {
-        context: std::ptr::null_mut(),
-        lora_count: 0,
-        serves_model: None,
-        check_sampling: None,
-        complete: None,
-        tokenize: None,
-        chat: None,
-        list_lora: None,
-        replace_lora: None,
-        start_chat: None,
-        start_completion: None,
-        run: None,
-        record: None,
-        parse_failure: None,
-        cancel: None,
-        release: None,
-    };
 }
 
 pub const GUFO_API_CACHE_STORED: u32 = 0;
@@ -1136,43 +334,12 @@ pub struct GufoApiCacheEvents {
     pub wait: Option<unsafe extern "C" fn(log: *mut c_void, after: u64, milliseconds: u32)>,
 }
 
-/// The models behind the realtime socket.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GufoApiSocketModels {
-    pub context: *mut c_void,
-    pub converses: bool,
-    pub open_transcriber: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            session: *const GufoWsSession,
-            id: GufoHttpSliceView,
-            transcriber: *mut GufoAudioTranscriber,
-        ) -> *mut c_void,
-    >,
-    pub open_conversation: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            id: GufoHttpSliceView,
-            conversation: *mut GufoAudioConversation,
-        ) -> *mut c_void,
-    >,
-    pub close: Option<
-        unsafe extern "C" fn(
-            model: *mut c_void,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GufoApiHost {
     pub context: *mut c_void,
     pub device_lost_message: GufoHttpSliceView,
-    pub device_lost: Option<unsafe extern "C" fn(context: *mut c_void) -> c_int>,
-    pub jobs: Option<unsafe extern "C" fn(context: *mut c_void, jobs: *mut GufoApiJobs)>,
+    pub device_lost: Option<unsafe extern "C" fn(context: *mut c_void, lost: bool) -> c_int>,
     pub ready: Option<
         unsafe extern "C" fn(
             context: *mut c_void,
@@ -1189,22 +356,6 @@ pub struct GufoApiHost {
             out: *mut c_void,
         ) -> c_int,
     >,
-    pub props: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            props: GufoApiPropsFn,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
-    pub slots: Option<
-        unsafe extern "C" fn(
-            context: *mut c_void,
-            slot: GufoApiSlotFn,
-            error: GufoHttpBytesSink,
-            out: *mut c_void,
-        ) -> c_int,
-    >,
     pub metrics: Option<
         unsafe extern "C" fn(
             context: *mut c_void,
@@ -1217,12 +368,13 @@ pub struct GufoApiHost {
     pub rerank: GufoApiModelRunner,
     pub embedding_defaults: GufoEmbeddingOptions,
     pub decisions: GufoApiDecisionRunner,
-    pub images: GufoApiImageRunner,
-    pub media: GufoApiMediaRunner,
-    pub video: GufoApiVideoRunner,
-    pub speech: GufoApiSpeechRunner,
-    pub transcription: GufoApiTranscriptionRunner,
-    pub text: GufoApiTextRunner,
+    pub images: *const GufoImageService,
+    pub media: *const GufoMediaService,
+    pub video: *const GufoVideoJobs,
+    pub speech: *const GufoAudioService,
+    pub transcription: *const GufoAudioService,
+    pub text: *const Backend,
+    pub image_budget_bytes: usize,
     pub trace_enabled: Option<unsafe extern "C" fn(context: *mut c_void) -> c_int>,
     pub trace_request: Option<
         unsafe extern "C" fn(
@@ -1255,8 +407,22 @@ pub struct GufoApiHost {
     pub log_request:
         Option<unsafe extern "C" fn(context: *mut c_void, request: *const GufoApiRequestLog)>,
     pub cache_events: GufoApiCacheEvents,
-    pub voice_page: bool,
-    pub sockets: GufoApiSocketModels,
+}
+
+/// Binds and listens; the error is the message to show.
+///
+/// # Safety
+/// `config`'s address is valid for the call; `host`'s callbacks and context
+/// stay valid until the server is dropped, for calls from any thread.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn start(
+    config: &GufoHttpServerConfig,
+    host: &GufoApiHost,
+) -> Result<GufoHttpServer, String> {
+    // SAFETY: as the caller guarantees.
+    let host = unsafe { Host::new(host) }.ok_or("missing server callback")?;
+    // SAFETY: as the caller guarantees.
+    unsafe { GufoHttpServer::with_application(config, Arc::new(Api::new(host))) }
 }
 
 /// # Safety
@@ -1274,18 +440,9 @@ pub unsafe extern "C" fn gufo_api_server_start(
     guard(std::ptr::null_mut(), || {
         // SAFETY: the caller passes null or valid pointers.
         let (config, host) = unsafe { (config.as_ref(), host.as_ref()) };
-        let started = match config.zip(host) {
-            None => Err("null server config".to_string()),
-            Some((config, host)) => {
-                // SAFETY: the caller keeps the callbacks and context valid
-                // for the server's lifetime, on every thread.
-                let host = unsafe { Host::new(host) };
-                host.ok_or_else(|| "missing server callback".to_string()).and_then(|host| {
-                    // SAFETY: the caller guarantees the configured address.
-                    unsafe { GufoHttpServer::with_application(config, Arc::new(Api::new(host))) }
-                })
-            }
-        };
+        let started = config.zip(host).ok_or_else(|| "null server config".to_owned());
+        // SAFETY: as the caller guarantees for `start`.
+        let started = started.and_then(|(config, host)| unsafe { start(config, host) });
         match started {
             Ok(server) => gufo_ffi::try_box(server),
             Err(message) => {

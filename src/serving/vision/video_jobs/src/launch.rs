@@ -1,23 +1,37 @@
 //! `gufo serve video` after parsing: the checks, the start of the job service
 //! and what users read when one of them fails.
 
-use gufo_serve_host::{Exit, LaunchHost, OpenFailure};
+use crate::os;
+use crate::service::Options;
+use gufo_serve_host::{Exit, LaunchHost};
 
 /// The command line of a server.
 pub struct LaunchConfig<'a> {
     pub model: &'a [u8],
-    pub ttl_seconds: u64,
+    /// `video-jobs` without one.
+    pub root: Option<&'a [u8]>,
+    /// An hour without one.
+    pub ttl_seconds: Option<u64>,
+    /// Video's canonical names select presets, so every name of the command
+    /// line is another one of the root model (#957).
+    pub aliases: Vec<Vec<u8>>,
+    /// How many LoRAs the model runs with.
+    pub loras: usize,
 }
 
-/// Starts the job service, which the host opens and keeps, or returns the
-/// exit status after the error was reported. A job loads the model, not the
-/// launch.
-pub fn launch(host: &impl LaunchHost, config: &LaunchConfig<'_>) -> Result<(), Exit> {
+/// Starts the job service with `open`, or returns the exit status after the
+/// error was reported. A job loads the model, not the launch.
+pub(crate) fn launch<S>(
+    host: &impl LaunchHost,
+    config: LaunchConfig<'_>,
+    open: impl FnOnce(Options, Vec<Vec<u8>>) -> Result<S, Vec<u8>>,
+) -> Result<S, Exit> {
     // No provider options: the job service has none to pass on.
     if !host.prepare_server("video") {
         return Err(Exit::USAGE);
     }
-    if config.ttl_seconds == 0 || i64::try_from(config.ttl_seconds).is_err() {
+    let ttl = i64::try_from(config.ttl_seconds.unwrap_or(3600)).unwrap_or(0);
+    if ttl == 0 {
         host.print_error(b"Error: --ttl must be a positive duration");
         return Err(Exit::USAGE);
     }
@@ -29,14 +43,21 @@ pub fn launch(host: &impl LaunchHost, config: &LaunchConfig<'_>) -> Result<(), E
         return Err(Exit::CHECKED);
     }
     host.load_started("video_inventory", config.model);
-    if let Err(OpenFailure::Refused(reason) | OpenFailure::Threw(reason)) =
-        host.open_runner(config.model)
-    {
+    let options = Options {
+        storage_root: os::path(config.root.unwrap_or(b"video-jobs")),
+        queue_capacity: 1,
+        artifact_ttl: ttl,
+    };
+    let service = open(options, config.aliases).map_err(|reason| {
         host.print_error(&[b"Error enabling MiniMax H3 video service: ", &reason[..]].concat());
-        return Err(Exit::FAILED);
+        Exit::FAILED
+    })?;
+    let mut details = String::from("model=minimax-h3 sessions=1 queue_capacity=1 weights=lazy");
+    if config.loras > 0 {
+        details.push_str(&format!(" loras={}", config.loras));
     }
-    host.load_completed(b"model=minimax-h3 sessions=1 queue_capacity=1 weights=lazy", false);
-    Ok(())
+    host.load_completed(details.as_bytes(), false);
+    Ok(service)
 }
 
 #[cfg(test)]
@@ -77,8 +98,7 @@ mod tests {
             self.say(format!("started {kind}"));
         }
         fn open_runner(&self, _: &[u8]) -> Result<Vec<u8>, OpenFailure> {
-            self.say("open".to_owned());
-            if self.refused { Err(OpenFailure::Refused(b"no".to_vec())) } else { Ok(Vec::new()) }
+            unreachable!("the launch opens the service itself")
         }
         fn load_completed(&self, details: &[u8], gpu_loaded: bool) {
             assert!(!gpu_loaded);
@@ -86,8 +106,25 @@ mod tests {
         }
     }
 
-    fn start(server: &Server, model: &str, ttl_seconds: u64) -> (Result<(), Exit>, Vec<String>) {
-        let result = launch(server, &LaunchConfig { model: model.as_bytes(), ttl_seconds });
+    fn start(
+        server: &Server,
+        model: &str,
+        ttl_seconds: u64,
+        loras: usize,
+    ) -> (Result<(), Exit>, Vec<String>) {
+        let config = LaunchConfig {
+            model: model.as_bytes(),
+            root: None,
+            ttl_seconds: Some(ttl_seconds),
+            aliases: vec![b"alias".to_vec()],
+            loras,
+        };
+        let result = launch(server, config, |options, aliases| {
+            assert_eq!(options.storage_root, std::path::Path::new("video-jobs"));
+            assert_eq!((options.queue_capacity, options.artifact_ttl), (1, 1));
+            assert_eq!(aliases, [b"alias"]);
+            if server.refused { Err(b"no".to_vec()) } else { Ok(()) }
+        });
         (result, server.log.take())
     }
 
@@ -114,8 +151,10 @@ mod tests {
                 "completed model=minimax-h3 sessions=1 queue_capacity=1 weights=lazy",
             ),
         ] {
-            let (answer, log) = start(&server, path, seconds);
+            let (answer, log) = start(&server, path, seconds, 0);
             assert_eq!((answer, log.last().map(String::as_str)), (result, Some(last)));
         }
+        let (_, log) = start(&Server::default(), "/m", 1, 2);
+        assert!(log.last().is_some_and(|line| line.ends_with(" weights=lazy loras=2")));
     }
 }

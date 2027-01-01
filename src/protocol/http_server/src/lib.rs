@@ -20,7 +20,7 @@ use std::time::Duration;
 use gufo_ffi::{guard, guard_or, input};
 
 pub use application::{Application, BoxError, Exchange, HandlerRequest, Reply, ReplyFuture};
-pub use bridge::{GufoHttpCancel, GufoHttpResponder, HeartbeatCallback, ResponseBody};
+pub use bridge::{Delivered, GufoHttpCancel, GufoHttpResponder, ResponseBody, SentCallback};
 pub use listener::GufoHttpServer;
 pub use loading::GufoLoadingResponder;
 pub use platform::is_listen_address;
@@ -135,7 +135,6 @@ gufo_ffi::export_free! {
 /// # Safety
 /// `cancel` must be null, borrowed for this call, or retained and still owned.
 #[allow(unsafe_code)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gufo_http_cancel_is_cancelled(cancel: *const GufoHttpCancel) -> c_int {
     guard(0, || {
         if cancel.is_null() {
@@ -149,7 +148,6 @@ pub unsafe extern "C" fn gufo_http_cancel_is_cancelled(cancel: *const GufoHttpCa
 /// # Safety
 /// `cancel` must be null, borrowed for this call, or retained and still owned.
 #[allow(unsafe_code)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gufo_http_cancel_retain(
     cancel: *const GufoHttpCancel,
 ) -> *const GufoHttpCancel {
@@ -166,7 +164,6 @@ pub unsafe extern "C" fn gufo_http_cancel_retain(
 /// # Safety
 /// `cancel` must be null or a reference owned through `gufo_http_cancel_retain`.
 #[allow(unsafe_code)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gufo_http_cancel_release(cancel: *const GufoHttpCancel) {
     guard((), || {
         if !cancel.is_null() {
@@ -210,20 +207,6 @@ mod tests {
         assert!(shutdown.send(true).is_ok());
         assert!(requests.iter().all(GufoHttpCancel::is_cancelled));
     }
-}
-
-/// # Safety
-/// `session` must be null or valid.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gufo_ws_session_is_closed(session: *const GufoWsSession) -> c_int {
-    guard(1, || {
-        if session.is_null() {
-            return 1;
-        }
-        // SAFETY: caller guarantees `session` is valid.
-        c_int::from(unsafe { &*session }.is_closed())
-    })
 }
 
 /// # Safety

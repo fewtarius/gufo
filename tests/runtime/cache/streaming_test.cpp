@@ -23,7 +23,7 @@ using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
 struct Directory {
-  TemporaryDirectory owner{"gufo-streaming-test"};
+  TemporaryDirectory owner{"gufo-streaming-test", MemoryDirectory()};
   fs::path path{owner.path()};
 };
 struct Guard final : MutationGuard {
@@ -326,6 +326,41 @@ void RestoreReadsLargeFilesInPieces() {
                             reported.emplace(private_file, id);
                           }));
   assert(reported && !reported->first && reported->second == file);
+  for (auto position : fixture.adapter.Positions(*destination))
+    assert(position.valid_rows == 0);
+}
+// The last file of a checkpoint, read in several pieces: its checksum is
+// compared after its last piece was handed over. With staging for two pieces,
+// that piece is read only once every other file was copied, so no later read
+// can notice the failure. The restore must still wait for the result.
+void RestoreRejectsDamageInTheLastFile() {
+  constexpr std::size_t kPiece = 8;
+  constexpr std::size_t kStaging = 2 * kPiece;
+  Directory dir;
+  ResourceLedger ledger{{1 << 22, 1 << 21, kStaging, 4096}};
+  DiskStore disk(ledger, dir.path, 1 << 20);
+  StreamedStore streams(ledger, disk, kStaging, Allocate, Lease, kPiece);
+  Fixture fixture(ledger, 1, 0, 43);
+  auto sources = fixture.Sources();
+  TransferTiming written;
+  streams.Write(Id(100), fixture.manifest, sources, written);
+  const auto last = fixture.manifest.components.back().private_state;
+  assert(last && last->bytes == 4 * kPiece);
+  // A byte of the state itself; the first half holds the row counts, which
+  // the adapter checks.
+  Corrupt(dir.path / "v2/private" / DiskFileName(last->file), 31);
+  auto destination = fixture.adapter.CreateSlot(fixture.guard);
+  TransferTiming failed;
+  std::optional<std::pair<bool, DiskFileId>> reported;
+  bool fallback{};
+  const bool restored = streams.Restore(
+      {1}, fixture.manifest.compatibility, fixture.adapter, *destination,
+      failed, {}, [&] { fallback = true; },
+      [&](bool private_file, DiskFileId id) {
+        reported.emplace(private_file, id);
+      });
+  assert(!restored && fallback);
+  assert(reported && reported->first && reported->second == last->file);
   for (auto position : fixture.adapter.Positions(*destination))
     assert(position.valid_rows == 0);
 }
@@ -1117,6 +1152,58 @@ void FirstPromptAnchorSurvivesBehindUnspacedCheckpoint() {
            disk.Open({4}));
   }
 }
+// A demotion or a learned boundary skipped the disk spacing check, so the next
+// turn may not extend it. It must not replace the queued prompt checkpoint for
+// which its neighbours were refused, near or far (#2575). With no room a
+// demotion is skipped, and a learned boundary displaces the oldest write.
+void UnspacedJobKeepsQueuedPrompts() {
+  enum class Job { kSpaced, kDemoted, kLearned };
+  for (const auto kind : {Job::kSpaced, Job::kDemoted, Job::kLearned})
+    for (const unsigned depth : {49, 56})
+      for (const bool full : {false, true}) {
+        Directory dir;
+        ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+        DiskStore disk(ledger, dir.path, 1 << 20);
+        StreamedStore streams(ledger, disk, 16, Allocate, Lease);
+        Fixture active(ledger, 1, 120), anchor(ledger, 2, 30),
+            prompt(ledger, 3, 60, 48), latest(ledger, 4, 90, depth);
+        active.manifest.compatibility[1] = 1;
+        if (kind == Job::kLearned)
+          latest.manifest.purpose = CheckpointPurpose::kLearned;
+        std::atomic<bool> idle{}, started{};
+        PersistenceQueue queue(
+            ledger, streams, full ? 3 : 4, 4096,
+            [&] {
+              started = true;
+              return idle.load();
+            },
+            {}, {}, std::chrono::hours(1));
+        assert(queue.TrySubmit(PersistenceJob(ledger, Id(1000), active.manifest,
+                                              active.Sources())));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!started && std::chrono::steady_clock::now() < deadline)
+          std::this_thread::yield();
+        assert(started);
+        assert(queue.TrySubmit(PersistenceJob(ledger, Id(1001), anchor.manifest,
+                                              anchor.Sources())));
+        assert(queue.TrySubmit(PersistenceJob(ledger, Id(1002), prompt.manifest,
+                                              prompt.Sources())));
+        const bool spaced = kind == Job::kSpaced;
+        const bool accepted = !full || kind != Job::kDemoted;
+        const bool displaces = full && kind == Job::kLearned;
+        assert(queue.TrySubmit(PersistenceJob(
+                   ledger, Id(1003), latest.manifest, latest.Sources(), {},
+                   kind == Job::kDemoted)) == accepted);
+        assert(queue.Stats().superseded == (spaced || displaces));
+        idle = true;
+        queue.Drain();
+        assert(disk.Open({1}));
+        assert(bool(disk.Open({2})) == !displaces);
+        assert(bool(disk.Open({3})) == !spaced);
+        assert(bool(disk.Open({4})) == accepted);
+      }
+}
 // A capture of `child` that inherits `parent`'s chunk files while the
 // parent's write is still queued, as ComponentTextCache's captures do: its own
 // sources cover the rest, and it depends on the parent's shared sources.
@@ -1821,6 +1908,7 @@ int main() {
   RestoreGroupsAdjacentFilesWithinStaging();
   RestoreReadsGroupsInParallel();
   RestoreReadsLargeFilesInPieces();
+  RestoreRejectsDamageInTheLastFile();
   LiveRowsStreamWithoutWholeHistoryBacking();
   BorrowedSourcesWaitWithoutBlockingForeground();
   LiveBorrowedSourcesPublishFromSlot();
@@ -1833,6 +1921,7 @@ int main() {
   NewestPendingFrontierSurvives();
   FirstPendingAnchorSurvivesCoalescing();
   FirstPromptAnchorSurvivesBehindUnspacedCheckpoint();
+  UnspacedJobKeepsQueuedPrompts();
   DependentWriteWaitsForItsAncestor();
   FailedAncestorFailsItsDependents();
   DiscardedAncestorHandsSourcesToItsDependent();

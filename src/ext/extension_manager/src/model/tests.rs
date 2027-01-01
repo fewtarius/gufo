@@ -4,9 +4,8 @@ use super::catalog::{self, Catalog, safe_relative_path};
 use super::store::{self, Installed};
 use super::*;
 use crate::error::{Error, parse};
-use crate::fs;
-use crate::host::env;
 use crate::host::test::{Script, blob};
+use gufo_testing::{TempDir, env};
 use std::path::{Path, PathBuf};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -74,14 +73,14 @@ fn drafting(dflash: &str, mtp: &str) -> String {
 }
 
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     _env: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
         let lock = env::lock();
-        let root = fs::scratch(name);
+        let root = TempDir::new(name);
         env::set("GUFO_MODELS_DIR", Some(&root.join("models")));
         env::set("GUFO_EXTENSIONS_DIR", Some(&root.join("extensions")));
         Fixture { root, _env: lock }
@@ -96,7 +95,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         env::set("GUFO_MODELS_DIR", None);
         env::set("GUFO_EXTENSIONS_DIR", None);
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -615,6 +613,33 @@ fn the_default_draft_model_is_reported_first() {
 }
 
 #[test]
+fn the_model_is_found_in_every_spelling() {
+    let _fixture = Fixture::new("model-spellings");
+    let host = &mut Script::default();
+    let config = config(&format!("[{}]", drafting("default", "optional")));
+    assert_eq!(run_with(host, &config, &["install", "d"]), 0, "{}", host.err_text());
+    for (words, prefix) in [
+        (&[&b"--model"[..], b"d"][..], &b""[..]),
+        (&[b"--model=d"], b"--model="),
+        (&[b"-m", b"d"], b""),
+        (&[b"-m=d"], b"-m="),
+        (&[b"-md"], b"-m"),
+    ] {
+        let args = [&[&b"gufo"[..], b"serve"], words].concat();
+        let mut path = None;
+        resolve_arguments(host, &config, &args, false, &mut |event| {
+            if let Found::Replace(index, value) = event {
+                assert_eq!(index, args.len() - 1);
+                path = value.strip_prefix(prefix).map(<[u8]>::to_vec);
+            }
+        })
+        .unwrap();
+        let path = path.expect("the model is found");
+        assert!(std::fs::metadata(crate::fs::path(&path)).is_ok(), "{words:?}");
+    }
+}
+
+#[test]
 fn a_component_the_extension_keeps_from_a_command_is_not_reported() {
     let fixture = Fixture::new("model-commands");
     let (host, config) = (&mut Script::default(), config("[]"));
@@ -714,6 +739,30 @@ fn ensure_installs_a_missing_model_once() {
     let host = &mut Script::default();
     ensure(host, &config, b"d", b"--mtp-model").unwrap();
     assert_eq!(installed(host), ["--dflash-model", "--mmproj", "--mtp-model"]);
+}
+
+#[test]
+fn a_component_without_an_option_is_only_installed_by_role() {
+    let _fixture = Fixture::new("model-optionless");
+    let model = drafting("default", "optional").replacen(r#""option":"--mtp-model","#, "", 1);
+    let config = config(&format!("[{model}]"));
+    let host = &mut Script::default();
+    ensure(host, &config, b"d", b"").unwrap();
+    assert!(host.out_text().contains(": weights, dflash, mmproj ("));
+
+    let host = &mut Script::default();
+    assert_eq!(run_with(host, &config, &["install", "d", "--component", "mtp"]), 0);
+    let out = host.out_text();
+    assert!(out.contains("mtp") && !out.contains("mtp.gguf"), "{out}");
+    let mut options = resolved_options(host, &config, "d");
+    options.sort();
+    assert_eq!(options, ["--dflash-model", "--mmproj"]);
+
+    let directory = model.replacen(r#""role":"mtp","#, r#""role":"mtp","entry":".","#, 1);
+    assert_eq!(
+        message(parse_one(&directory)),
+        "model d: component mtp: without an option, name the entry the model looks for"
+    );
 }
 
 #[test]

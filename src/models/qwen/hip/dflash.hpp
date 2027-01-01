@@ -168,14 +168,16 @@ private:
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
 
-  /// The work both Create overloads share.
+  /// The work both Create overloads share. With `counter`, the weights are
+  /// only requested from it: such a model has its shapes and must not be run.
   [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> CreateImpl(
       std::shared_ptr<const core::GgufReader> dflash_reader,
       std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
       std::uint32_t target_num_layers,
       const models::QwenTensorRef& token_embedding,
       const models::QwenTensorRef& output,
-      std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg);
+      std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg,
+      CountingSink* counter);
 
   std::shared_ptr<const core::GgufReader> dflash_reader_;
   std::shared_ptr<const QwenGpuModel> target_model_;

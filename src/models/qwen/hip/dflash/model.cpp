@@ -409,7 +409,7 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
                     target_config.vocab_size, target_config.num_layers,
                     target_model->GetWeights().token_embd,
                     target_model->GetWeights().output, std::move(target_model),
-                    error_msg);
+                    error_msg, counter);
 }
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
@@ -426,7 +426,7 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
   }
   return CreateImpl(std::move(dflash_reader), target_hidden_size,
                     target_vocab_size, target_num_layers, token_embedding,
-                    output, nullptr, error_msg);
+                    output, nullptr, error_msg, nullptr);
 }
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
@@ -435,7 +435,8 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
     std::uint32_t target_num_layers,
     const models::QwenTensorRef& token_embedding,
     const models::QwenTensorRef& output,
-    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg) {
+    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg,
+    CountingSink* counter) {
   if (dflash_reader == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "DFlash reader is required";
